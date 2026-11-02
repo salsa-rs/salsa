@@ -85,8 +85,10 @@ where
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
         loop {
+            // A successful cold fetch has a value. Only a persisted query can still
+            // need a fallible lazy decode before handing that value to the caller.
             if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot)
-                && memo.value().is_some()
+                && (!C::PERSIST || memo.value().is_some())
             {
                 return memo;
             }
