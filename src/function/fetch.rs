@@ -46,7 +46,9 @@ where
         let _span =
             crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
-        let (memo, memo_value) = self.refresh_memo(db, zalsa, zalsa_local, id);
+        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
+        // SAFETY: A successful refresh verifies the memo and materializes its value.
+        let memo_value = unsafe { memo.resident_value().unwrap_unchecked() };
 
         self.eviction.record_use(id);
 
@@ -62,7 +64,7 @@ where
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-    ) -> (&'db Memo<C>, &'db C::Output<'db>) {
+    ) -> &'db Memo<C> {
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
@@ -81,12 +83,12 @@ where
         zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> (&'db Memo<C>, &'db C::Output<'db>) {
+    ) -> &'db Memo<C> {
         loop {
             if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot)
-                && let Some(value) = memo.value()
+                && memo.value().is_some()
             {
-                return (memo, value);
+                return memo;
             }
 
             // A different thread may have finished the query while we waited.
@@ -102,7 +104,7 @@ where
         zalsa: &'db Zalsa,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Option<(&'db Memo<C>, &'db C::Output<'db>)> {
+    ) -> Option<&'db Memo<C>> {
         let memo = slot.get::<Memo<C>>()?;
 
         if !memo.has_value() {
@@ -115,8 +117,9 @@ where
             &memo.header,
             #[cfg(feature = "detailed-trace")]
             true,
-        ) {
-            Some((memo, memo.value()?))
+        ) && memo.materialize_if_cached()
+        {
+            Some(memo)
         } else {
             None
         }
