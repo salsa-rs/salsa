@@ -5,7 +5,7 @@ use crate::function::memo::Memo;
 use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
+use crate::zalsa::{MemoIngredientIndex, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Cancelled, DatabaseKeyIndex, Id};
 
@@ -13,6 +13,25 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
+    /// Looks up a current, already materialized result for cache housekeeping.
+    pub fn get_if_cached<'db>(
+        &'db self,
+        db: &'db C::DbView,
+        id: Id,
+    ) -> Option<&'db C::Output<'db>> {
+        let zalsa = db.zalsa();
+        db.zalsa_local()
+            .report_untracked_read(zalsa.current_revision());
+        let memo =
+            self.get_memo_from_table_for(zalsa, id, self.memo_ingredient_index(zalsa, id))?;
+        if memo.header.verified_at.load() != zalsa.current_revision()
+            || memo.header.may_be_provisional()
+        {
+            return None;
+        }
+        memo.resident_value()
+    }
+
     #[inline]
     pub fn fetch<'db>(
         &'db self,
@@ -27,10 +46,7 @@ where
         let _span =
             crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
-
-        // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
-        let memo_value = unsafe { memo.value().unwrap_unchecked() };
+        let (memo, memo_value) = self.refresh_memo(db, zalsa, zalsa_local, id);
 
         self.eviction.record_use(id);
 
@@ -46,7 +62,7 @@ where
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-    ) -> &'db Memo<C> {
+    ) -> (&'db Memo<C>, &'db C::Output<'db>) {
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
@@ -65,10 +81,12 @@ where
         zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> &'db Memo<C> {
+    ) -> (&'db Memo<C>, &'db C::Output<'db>) {
         loop {
-            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
-                return memo;
+            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot)
+                && let Some(value) = memo.value()
+            {
+                return (memo, value);
             }
 
             // A different thread may have finished the query while we waited.
@@ -84,19 +102,24 @@ where
         zalsa: &'db Zalsa,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Option<&'db Memo<C>> {
+    ) -> Option<(&'db Memo<C>, &'db C::Output<'db>)> {
         let memo = slot.get::<Memo<C>>()?;
 
-        memo.value.as_ref()?;
+        if !memo.has_value() {
+            return None;
+        }
 
-        self.shallow_verify_final_memo(
+        if self.shallow_verify_final_memo(
             zalsa,
             id,
             &memo.header,
             #[cfg(feature = "detailed-trace")]
             true,
-        )
-        .then_some(memo)
+        ) {
+            Some((memo, memo.value()?))
+        } else {
+            None
+        }
     }
 
     fn fetch_cold<'db>(
@@ -134,7 +157,7 @@ where
         let opt_old_memo = slot.get::<Memo<C>>();
 
         if let Some(old_memo) = opt_old_memo
-            && old_memo.value.is_some()
+            && old_memo.has_value()
             && old_memo.header.verify_memo(
                 db.into(),
                 &claim_guard,
@@ -186,7 +209,7 @@ where
                 if let Some(memo) = last_provisional_memo {
                     let revisions = &memo.header.revisions;
                     // Don't replace a poisoned memo from this execution with a new initial value.
-                    if memo.value.is_none() {
+                    if !memo.has_value() {
                         Cancelled::PropagatedPanic.throw();
                     }
 
