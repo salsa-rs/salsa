@@ -18,6 +18,8 @@ pub(super) struct MemoEntries {
     /// array of [`MemoEntry`]s. Each entry holds an atomic memo pointer.
     /// The array is at least two-byte aligned, so its address is even.
     ///
+    /// # Inline encoding
+    ///
     /// With bit 0 set, the pointer encodes a boxed memo's address and memo index.
     /// The most significant bits are on the left.
     ///
@@ -26,23 +28,27 @@ pub(super) struct MemoEntries {
     /// 32-bit  [ address bits 31..4 ][ index bits 2..0 ][ 1 ]
     /// ```
     ///
-    /// On 64-bit targets the index must be at most 127 and the memo pointer's
-    /// top byte must be zero. Heap pointers on [x86-64 Linux] and
-    /// [x64 Windows] normally have a zero top byte because user-space
-    /// addresses fit in 56 bits.
+    /// On 64-bit targets, shifting the address left by 8 bits makes room for
+    /// the marker and an index from 0 to 127. The top byte must be zero so
+    /// the shift doesn't discard any address bits.
+    ///
+    /// On 32-bit targets, the address must be 16-byte aligned. Its four low
+    /// bits are then zero and can hold the marker and an index from 0 to 7.
+    ///
+    /// For example, index 3 and address `0x1230` encode as `0x123007` on
+    /// 64-bit and `0x1237` on 32-bit.
+    ///
+    /// If the address or index can't be encoded, Salsa stores the original
+    /// memo pointer in the array, preserving any tag set by the allocator.
+    ///
+    /// # Heap pointers on 64-bit platforms
+    ///
+    /// Heap pointers on [x86-64 Linux] and [x64 Windows] normally have a
+    /// zero top byte because user-space addresses fit in 56 bits.
     ///
     /// [AArch64 Linux] allows a tag in the top byte. [Android] uses this
     /// for heap pointers on supported devices. [Apple's hardware memory tagging]
     /// also uses high pointer bits when enabled.
-    ///
-    /// On 32-bit targets the index must be at most 7 and the pointer must
-    /// be 16-byte aligned so its low four bits are zero.
-    ///
-    /// If the index or pointer fails these checks, Salsa stores the original pointer in
-    /// the array, preserving any tag set by the allocator.
-    ///
-    /// For example, index 3 and address `0x1230` encode as `0x123007` on
-    /// 64-bit and `0x1237` on 32-bit.
     ///
     /// [x86-64 Linux]: https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space
     /// [x64 Windows]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces
