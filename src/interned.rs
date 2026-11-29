@@ -947,7 +947,7 @@ where
     /// Note that this is not "leaking" since no dependency edge is required.
     #[inline]
     pub fn fields<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
-        Self::fields_by_id(zalsa, s.as_id())
+        Self::fields_by_id(zalsa, AsId::as_id(&s))
     }
 
     #[inline]
