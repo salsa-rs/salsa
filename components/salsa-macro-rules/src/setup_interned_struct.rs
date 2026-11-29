@@ -322,7 +322,7 @@ macro_rules! setup_interned_struct {
                         $Db: ?Sized + $zalsa::Database,
                     {
                         let zalsa = db.zalsa();
-                        let fields = $Configuration::ingredient(zalsa).fields(zalsa, self);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::fields(zalsa, self);
                         $zalsa::return_mode_expression!(
                             $field_option,
                             $field_ty,
@@ -345,7 +345,7 @@ macro_rules! setup_interned_struct {
                         {
                             $zalsa::with_attached_database(|db| {
                                 let zalsa = db.zalsa();
-                                let fields = $Configuration::ingredient(zalsa).fields(zalsa, this);
+                                let fields = $zalsa_struct::IngredientImpl::<$Configuration>::fields(zalsa, this);
                                 let mut f = f.debug_struct(stringify!($Struct));
                                 $(
                                     let f = f.field(stringify!($field_id), &fields.$field_index);
@@ -369,7 +369,7 @@ macro_rules! setup_interned_struct {
                         {
                             $zalsa::with_attached_database(|db| {
                                 let zalsa = db.zalsa();
-                                let fields = $Configuration::ingredient(zalsa).fields(zalsa, this);
+                                let fields = $zalsa_struct::IngredientImpl::<$Configuration>::fields(zalsa, this);
                                 let mut f = f.debug_struct(stringify!($Struct));
                                 $(
                                     let f = f.field(stringify!($field_id), &fields.$field_index);

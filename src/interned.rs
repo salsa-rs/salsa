@@ -939,6 +939,15 @@ where
     /// Lookup the data for an interned value based on its ID.
     #[inline]
     pub fn data<'db>(&'db self, zalsa: &'db Zalsa, id: Id) -> &'db C::Fields<'db> {
+        Self::fields(zalsa, C::Struct::from_id(id))
+    }
+
+    /// Lookup the fields from an interned struct.
+    ///
+    /// Note that this is not "leaking" since no dependency edge is required.
+    #[inline]
+    pub fn fields<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
+        let id = s.as_id();
         let value = zalsa.table().get::<Value<C>>(id);
         value.assert_validated(zalsa.current_revision());
 
@@ -954,14 +963,6 @@ where
         // in the current revision, as checked by the assertion above, which ensures that
         // they are not reused while being accessed. Non-reusable values are never reused.
         unsafe { Self::from_internal_data(&*value.fields.get()) }
-    }
-
-    /// Lookup the fields from an interned struct.
-    ///
-    /// Note that this is not "leaking" since no dependency edge is required.
-    #[inline]
-    pub fn fields<'db>(&'db self, zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
-        self.data(zalsa, AsId::as_id(&s))
     }
 
     pub fn reset(&mut self, zalsa_mut: &mut Zalsa) {
