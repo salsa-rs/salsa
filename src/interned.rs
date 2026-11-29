@@ -939,7 +939,7 @@ where
     /// Lookup the data for an interned value based on its ID.
     #[inline]
     pub fn data<'db>(&'db self, zalsa: &'db Zalsa, id: Id) -> &'db C::Fields<'db> {
-        Self::fields(zalsa, C::Struct::from_id(id))
+        Self::fields_by_id(zalsa, id)
     }
 
     /// Lookup the fields from an interned struct.
@@ -947,7 +947,11 @@ where
     /// Note that this is not "leaking" since no dependency edge is required.
     #[inline]
     pub fn fields<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
-        let id = s.as_id();
+        Self::fields_by_id(zalsa, s.as_id())
+    }
+
+    #[inline]
+    fn fields_by_id(zalsa: &Zalsa, id: Id) -> &C::Fields<'_> {
         let value = zalsa.table().get::<Value<C>>(id);
         value.assert_validated(zalsa.current_revision());
 
