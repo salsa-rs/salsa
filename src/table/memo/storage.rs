@@ -123,12 +123,16 @@ impl MemoTableWithTypes<'_> {
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, MemoEntry::default);
 
+        // Every slot starts out null. If the key holds memo A inline for
+        // query 3, copy A's pointer into slot 3 (`inline.index()`).
         if let Some(inline) = previous {
             *entries[inline.index()].atomic_memo.get_mut() = inline.memo_ptr();
         }
 
-        // A replacement at the same index can also require promotion if its
-        // address no longer fits. Return the old pointer to the caller.
+        // Write the pointer to the new memo B into the requested slot (`index`).
+        // If B is for query 5, A stays in slot 3 and `old` is null.
+        // If B is for query 3 but B's address can't be encoded inline,
+        // `mem::replace` returns the pointer to A that we just copied.
         let old = mem::replace(entries[index].atomic_memo.get_mut(), memo.as_ptr());
         let array = Box::into_raw(entries.into_boxed_slice());
 
