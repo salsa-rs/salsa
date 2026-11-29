@@ -206,6 +206,7 @@ impl Entries<'_> {
 
 impl MemoTableWithTypesMut<'_> {
     /// Removes the memos in index order and transfers ownership of each to `f`.
+    /// If `f` panics, drops the remaining memos without invoking `f` again.
     ///
     /// # Safety
     ///
@@ -214,13 +215,12 @@ impl MemoTableWithTypesMut<'_> {
         &mut self,
         mut f: impl FnMut(MemoIngredientIndex, Box<dyn Memo>),
     ) {
-        let word = self.memos.entries.word.get_mut();
+        let word = mem::replace(self.memos.entries.word.get_mut(), ptr::null_mut());
         if word.is_null() {
             return;
         }
 
-        if let Some(inline) = InlineMemo::from_word(*word) {
-            *word = ptr::null_mut();
+        if let Some(inline) = InlineMemo::from_word(word) {
             let index = inline.index();
             let type_ = &self.types.types[index];
             let memo = NonNull::new(inline.memo_ptr()).unwrap();
@@ -231,22 +231,33 @@ impl MemoTableWithTypesMut<'_> {
             return;
         }
 
-        let array = ptr::slice_from_raw_parts_mut(*word, self.types.len());
-        // SAFETY: We have exclusive access to the published array. The type
-        // list gives its original length and the concrete type at each index.
-        let entries = unsafe { &mut *array };
-        for (index, (entry, type_)) in entries.iter_mut().zip(&self.types.types).enumerate() {
-            // SAFETY: The types match and the caller guarantees no outstanding borrows.
-            if let Some(memo) = unsafe { entry.take(type_) } {
-                f(MemoIngredientIndex::from_usize(index), memo);
+        let array = ptr::slice_from_raw_parts_mut(word, self.types.len());
+        // SAFETY: We detached the boxed slice with its original length.
+        let mut entries = unsafe { Box::from_raw(array) };
+        let memos = entries
+            .iter_mut()
+            .zip(&self.types.types)
+            .enumerate()
+            .filter_map(|(index, (entry, type_))| {
+                // SAFETY: The registered type matches and no readers remain.
+                let memo = unsafe { entry.take(type_) }?;
+                Some((MemoIngredientIndex::from_usize(index), memo))
+            });
+
+        // The box frees the array on unwind, but its entries hold raw pointers.
+        // Finish taking and dropping those memos if a callback or destructor panics.
+        struct DropRemaining<I: Iterator>(I);
+
+        impl<I: Iterator> Drop for DropRemaining<I> {
+            fn drop(&mut self) {
+                self.0.by_ref().for_each(drop);
             }
         }
 
-        // Keep the allocation attached until the last callback returns so the
-        // caller's drop guard can clean up the remaining memos if one panics.
-        *word = ptr::null_mut();
-        // SAFETY: We detached the boxed slice with its original length.
-        unsafe { drop(Box::from_raw(array)) };
+        let mut remaining = DropRemaining(memos);
+        for (index, memo) in &mut remaining.0 {
+            f(index, memo);
+        }
     }
 }
 
