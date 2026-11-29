@@ -1,17 +1,7 @@
-//! Stores the memos attached to one Salsa struct instance.
+//! Storage for query memos attached to Salsa structs.
 //!
-//! Suppose the tracked functions `parse` and `line_count` have memo indices
-//! 3 and 5 for the Salsa struct type `File`. Each file has its own memo
-//! table. After `parse(db, file)`, the table can store the memo pointer
-//! and index 3 inline. If either doesn't fit, it uses a pointer array.
-//!
-//! When `line_count(db, file)` also stores a memo, Salsa needs the array.
-//! If the `parse` pointer was inline, Salsa copies it to entry 3 and puts
-//! the `line_count` pointer in entry 5. This promotion preserves the
-//! address of the boxed `parse` memo so readers can keep borrowing it.
-//!
-//! Clearing the table requires exclusive access and transfers ownership
-//! of each boxed memo to the caller.
+//! For example, if `File` is a Salsa input and `parse` is a tracked function,
+//! Salsa stores the memo for `parse(db, file)` in that file's memo table.
 
 use std::mem;
 use std::ptr::{self, NonNull};
