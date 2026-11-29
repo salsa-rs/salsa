@@ -272,7 +272,11 @@ impl<'a> MemoTableWithTypes<'a> {
     ) -> Option<NonNull<M>> {
         let index = memo_ingredient_index.as_usize();
         let memo = self.entries().get(index)?;
-        let type_ = &self.types.types[index];
+        let type_ = self
+            .types
+            .types
+            .get(index)
+            .expect("occupied slot must have a registered memo type");
 
         // Verify that we are casting to the correct type.
         if type_.type_id != TypeId::of::<M>() {
@@ -296,7 +300,11 @@ impl<'a> MemoTableWithTypes<'a> {
     ) -> Option<ErasedMemo<'a>> {
         let index = memo_ingredient_index.as_usize();
         let memo = self.entries().get(index)?;
-        let type_ = &self.types.types[index];
+        let type_ = self
+            .types
+            .types
+            .get(index)
+            .expect("occupied slot must have a registered memo type");
 
         // SAFETY: `insert` type-checks and release-publishes a pointer to the memo allocation's
         // base address, with spatial provenance covering the allocation, paired with `type_`; the
