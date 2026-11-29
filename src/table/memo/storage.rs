@@ -47,25 +47,59 @@ impl MemoTableWithTypes<'_> {
     }
 
     pub(super) fn store(&self, index: usize, memo: NonNull<DummyMemo>) -> *mut DummyMemo {
-        loop {
-            let previous = match self.entries() {
-                Entries::Empty => None,
-                Entries::Inline(inline) => Some(inline),
-                Entries::Array(entries) => {
-                    return entries[index]
-                        .atomic_memo
-                        .swap(memo.as_ptr(), Ordering::AcqRel);
-                }
-            };
+        match self.try_store(index, memo) {
+            Ok(old) => old,
+            Err(reason) => self.store_slow(index, memo, reason),
+        }
+    }
 
-            if previous.is_none_or(|inline| inline.index() == index)
-                && let Some(new) = InlineMemo::encode(index, memo)
+    /// Try an array swap or one inline compare-exchange.
+    #[inline]
+    fn try_store(
+        &self,
+        index: usize,
+        memo: NonNull<DummyMemo>,
+    ) -> Result<*mut DummyMemo, SlowStore> {
+        let previous = match self.entries() {
+            Entries::Empty => None,
+            Entries::Inline(inline) if inline.index() == index => Some(inline),
+            Entries::Inline(inline) => return Err(SlowStore::Promote(Some(inline))),
+            Entries::Array(entries) => {
+                return Ok(entries[index]
+                    .atomic_memo
+                    .swap(memo.as_ptr(), Ordering::AcqRel));
+            }
+        };
+
+        let new = InlineMemo::encode(index, memo).ok_or(SlowStore::Promote(previous))?;
+
+        // Keep the first insertion separate so it can return null without
+        // decoding a displaced memo.
+        match previous {
+            None if self.publish(None, new.word) => Ok(ptr::null_mut()),
+            Some(inline) if self.publish(previous, new.word) => Ok(inline.memo_ptr()),
+            _ => Err(SlowStore::Retry),
+        }
+    }
+
+    /// Keep allocation and retries off the uncontended inline and array paths.
+    #[cold]
+    fn store_slow(
+        &self,
+        index: usize,
+        memo: NonNull<DummyMemo>,
+        mut reason: SlowStore,
+    ) -> *mut DummyMemo {
+        loop {
+            if let SlowStore::Promote(previous) = reason
+                && let Ok(old) = self.promote(previous, index, memo)
             {
-                if self.publish(previous, new.word) {
-                    return previous.map_or(ptr::null_mut(), InlineMemo::memo_ptr);
-                }
-            } else if let Ok(old) = self.promote(previous, index, memo) {
                 return old;
+            }
+
+            match self.try_store(index, memo) {
+                Ok(old) => return old,
+                Err(next) => reason = next,
             }
         }
     }
@@ -104,8 +138,8 @@ impl MemoTableWithTypes<'_> {
 
     /// Publish only if the table still contains the observed inline memo or
     /// is still empty. Displaced memos stay alive for the revision, so their
-    /// addresses cannot be reused. On failure, the retry in `store` acquires
-    /// the current word through `entries`.
+    /// addresses cannot be reused. After a failed exchange, `try_store`
+    /// acquires the current word through `entries`.
     fn publish(&self, previous: Option<InlineMemo>, new: *mut MemoEntry) -> bool {
         let expected = previous.map_or(ptr::null_mut(), |inline| inline.word);
         self.memos
@@ -114,6 +148,13 @@ impl MemoTableWithTypes<'_> {
             .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
+}
+
+enum SlowStore {
+    /// Another writer changed the word. Reload it before trying again.
+    Retry,
+    /// The entry needs an array. Keep the observed word for publication.
+    Promote(Option<InlineMemo>),
 }
 
 /// A borrowed view of the occupied entries. Only the atomic word is stored in the key.
