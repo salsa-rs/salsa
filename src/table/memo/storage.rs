@@ -1,15 +1,17 @@
 //! Stores the memos attached to one Salsa struct instance.
 //!
-//! For example, `parse` and `line_count` might both be tracked functions
-//! on `File`. Each file has its own memo table. If only `parse` runs on
-//! one file, its table can store the memo pointer and query index inline.
-//! A file with results for both functions needs a pointer array. The table
-//! also uses an array if the first pointer or index can't be encoded inline.
+//! Suppose the tracked functions `parse` and `line_count` have memo indices
+//! 3 and 5 for the Salsa struct type `File`. Each file has its own memo
+//! table. After `parse(db, file)`, the table can store the memo pointer
+//! and index 3 inline. If either doesn't fit, it uses a pointer array.
 //!
-//! Promotion copies the inline pointer into its query's array slot. The
-//! boxed memo stays at the same address, so concurrent readers can keep
-//! borrowing it. Clearing the table requires exclusive access and returns
-//! ownership of each boxed memo to the caller.
+//! When `line_count(db, file)` also stores a memo, Salsa needs the array.
+//! If the `parse` pointer was inline, Salsa copies it to entry 3 and puts
+//! the `line_count` pointer in entry 5. This promotion preserves the
+//! address of the boxed `parse` memo so readers can keep borrowing it.
+//!
+//! Clearing the table requires exclusive access and transfers ownership
+//! of each boxed memo to the caller.
 
 use std::mem;
 use std::ptr::{self, NonNull};
@@ -21,10 +23,10 @@ use crate::zalsa::MemoIngredientIndex;
 #[derive(Default)]
 pub(super) struct MemoEntries {
     /// A null pointer means the table is empty. A non-null pointer with bit 0
-    /// clear points to an array with one entry per registered query. Array
+    /// clear points to an array with one entry per registered memo index. Array
     /// pointers are at least two-byte aligned, so bit 0 is always clear.
     ///
-    /// With bit 0 set, the pointer encodes a boxed memo's address and query index.
+    /// With bit 0 set, the pointer encodes a boxed memo's address and memo index.
     /// The most significant bits are on the left.
     ///
     /// ```text
@@ -151,15 +153,15 @@ impl MemoTableWithTypes<'_> {
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, MemoEntry::default);
 
-        // Every slot starts out null. If the table holds memo A inline for
-        // query 3, copy A's pointer into slot 3 (`inline.index()`).
+        // All array entries start out null. If the table holds the pointer
+        // to memo A inline at index 3, copy it to entry 3 (`inline.index()`).
         if let Some(inline) = previous {
             *entries[inline.index()].atomic_memo.get_mut() = inline.memo_ptr();
         }
 
-        // Write the pointer to the new memo B into the requested slot (`index`).
-        // If B is for query 5, A stays in slot 3 and `old` is null.
-        // If B is for query 3 but B's address can't be encoded inline,
+        // Write the pointer to the new memo B at the requested `index`.
+        // If `index` is 5, entry 3 still points to A and `old` is null.
+        // If `index` is 3 but B's address can't be encoded inline,
         // `mem::replace` returns the pointer to A that we just copied.
         let old = mem::replace(entries[index].atomic_memo.get_mut(), memo.as_ptr());
         let array = Box::into_raw(entries.into_boxed_slice());
@@ -176,9 +178,9 @@ impl MemoTableWithTypes<'_> {
 
     /// Install `new` only if the table still matches `previous` (`None` means empty).
     ///
-    /// Suppose we copy A's pointer into slot 3 of a new array. Another writer
-    /// then replaces A with C. Publishing our array would put A back in slot 3
-    /// and lose C. The comparison checks both the slot and A's address.
+    /// Suppose we copy A's pointer into entry 3 of a new array. Another writer
+    /// then replaces A with C. Publishing our array would put A back at index 3
+    /// and lose C. The comparison checks both the memo index and A's address.
     /// The function ingredient keeps A allocated until the next revision, so
     /// neither C nor a later replacement can reuse A's address and pass that check.
     ///
@@ -200,9 +202,9 @@ enum SlowStore {
     /// array. Read the table again to decide how to store the new memo.
     Retry,
 
-    /// The new memo needs a second slot or can't be encoded inline.
-    /// For `Some(inline)`, copy the existing memo pointer into its original
-    /// slot and install the array only if that memo is still inline.
+    /// The new memo has a different index or can't be encoded inline.
+    /// For `Some(inline)`, copy the existing memo pointer to the same index
+    /// in the array. Install the array only if that memo is still inline.
     /// For `None`, install the array only if the table is still empty.
     Promote(Option<InlineMemo>),
 }
@@ -255,7 +257,7 @@ impl Entries<'_> {
 }
 
 impl MemoTableWithTypesMut<'_> {
-    /// Removes the memos in index order and transfers ownership of each to `f`.
+    /// Clears the table and passes each boxed memo to `f` in memo index order.
     /// If `f` panics, drops the remaining memos without invoking `f` again.
     ///
     /// # Safety
@@ -329,7 +331,7 @@ const TAG_BITS: u32 = if cfg!(target_pointer_width = "32") {
 const TAG_MASK: usize = (1 << TAG_BITS) - 1;
 const MAX_INLINE_INDEX: usize = (1 << (TAG_BITS - 1)) - 1;
 
-/// A tagged memo pointer. Lookup and promotion decode the query index and
+/// A tagged memo pointer. Lookup and promotion decode the memo index and
 /// address from this pointer. Publication compares the tag and address together.
 #[derive(Clone, Copy)]
 pub(super) struct InlineMemo {

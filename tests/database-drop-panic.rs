@@ -37,7 +37,7 @@ fn database_drop_cleans_up_memos_on_unwind() {
     second(&db, key);
 
     // Whichever result drops first panics. The other must still drop,
-    // and Miri checks that the two-slot array is freed as well.
+    // and Miri checks that the pointer array is freed as well.
     assert!(catch_unwind(AssertUnwindSafe(|| drop(db))).is_err());
     assert_eq!(DROPS.load(Ordering::Relaxed), 2);
 }

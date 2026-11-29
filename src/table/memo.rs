@@ -16,22 +16,24 @@ mod storage;
 /// Dereferencing the result requires a live, aligned allocation of the same concrete type.
 pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 
-/// Memoized results of tracked function calls for one Salsa struct instance.
+/// The memos attached to one Salsa struct instance.
 /// For functions that intern their arguments, the table belongs to the
 /// interned struct that represents those arguments.
 ///
-/// Each table stores one atomic pointer. For a single memo, Salsa tags the
-/// memo pointer with its query index. If the address or index can't be
-/// encoded, or a second query caches a result, the atomic pointer points
-/// to an array with one entry per registered query. The boxed memo stays
-/// at its original address so concurrent readers can keep borrowing it.
+/// The instance's [`Id`](crate::Id) selects the table. A tracked function's
+/// memo index ([`MemoIngredientIndex`]) selects an entry in that table.
+/// All instances of the same struct type use the same memo indices.
+///
+/// The table can store one memo pointer and its index inline. If either
+/// doesn't fit or a second index is used, the table allocates an array
+/// with one entry per registered memo index.
 ///
 /// # Safety invariant
 ///
 /// The type at each index determines how to drop that memo. The number of
 /// types determines the length of the boxed slice to free.
 ///
-/// A page is a block of slots for one ingredient. Each slot has its own
+/// A page is a block of slots for one struct ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
 /// `Arc<MemoTableTypes>`. Insertion, lookup and page destruction use the
 /// page's `Arc`. Slot reuse and memory reporting use the ingredient's `Arc`.
@@ -56,37 +58,24 @@ pub trait Memo: Any + Send + Sync {
     fn memory_usage(&self) -> crate::database::MemoInfo;
 }
 
-/// Data for a memoized entry.
-/// This is a type-erased `Box<M>`, where `M` is the type of memo associated
-/// with that particular ingredient index.
+/// One entry in a memo table's pointer array.
 ///
-/// # Implementation note
-///
-/// Every entry is associated with some ingredient that has been added to the database.
-/// That ingredient has a fixed type of values that it produces etc.
-/// Therefore, once a given entry goes from `Empty` to `Full`,
-/// the type-id associated with that entry should never change.
-///
-/// We take advantage of this and use an `AtomicPtr` to store the actual memo.
-/// This allows us to store into the memo-entry without acquiring a write-lock.
-/// However, using `AtomicPtr` means we cannot use a `Box<dyn Any>` or any other wide pointer.
-/// We store an erased pointer and use the registered type at this index to
-/// recover the boxed memo in [`MemoEntry::take`].
+/// The concrete memo type is fixed for each memo index. Storing a thin,
+/// type-erased pointer lets a writer replace it atomically. [`MemoEntry::take`]
+/// uses the registered type to recover the boxed memo.
 #[derive(Default, Debug)]
 struct MemoEntry {
-    /// An [`AtomicPtr`][] to a `Box<M>` for the erased memo type `M`
+    /// Null for an empty entry, otherwise a pointer to the boxed memo.
     atomic_memo: AtomicPtr<DummyMemo>,
 }
 
-/// Type metadata for one memo-table slot.
-///
-/// Both fields describe the slot's concrete memo type, and the slot stores only that type.
+/// The concrete memo type registered at one memo index.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoEntryType {
-    /// The `type_id` of the erased memo type `M`
+    /// Identifies the concrete memo type for insertion and typed lookup.
     type_id: TypeId,
 
-    /// A type-coercion function for the erased memo type `M`.
+    /// Restores the concrete memo type's vtable for access as `dyn Memo`.
     to_dyn_fn: ToDynMemo,
 }
 
@@ -148,6 +137,7 @@ impl Memo for DummyMemo {
     }
 }
 
+/// Memo types registered for one struct ingredient, in memo index order.
 #[derive(Default)]
 pub struct MemoTableTypes {
     types: Vec<MemoEntryType>,
@@ -192,22 +182,22 @@ impl MemoTableTypes {
     }
 }
 
-/// Pairs an instance's memo table with the type list shared by all instances
-/// of the same Salsa struct type.
-/// The type list determines the concrete memo type at each index and the length of the entry array.
+/// Borrows a Salsa struct instance's memo table and the memo types
+/// registered for its struct ingredient.
 pub struct MemoTableWithTypes<'a> {
     types: &'a MemoTableTypes,
     memos: &'a MemoTable,
 }
 
-/// A memo table slot whose observed allocations remain valid for shared access for `'a`.
+/// One memo index in an instance's table. Any memo read from this slot
+/// remains valid for shared access for `'a`, even after replacement.
 pub(crate) struct MemoSlot<'a> {
     table: MemoTableWithTypes<'a>,
     memo_ingredient_index: MemoIngredientIndex,
 }
 
 impl<'a> MemoSlot<'a> {
-    /// Creates a memo slot with an allocation-lifetime guarantee.
+    /// Selects a memo slot in `table`.
     ///
     /// # Safety
     ///
@@ -233,7 +223,7 @@ impl<'a> MemoSlot<'a> {
     pub(crate) fn get<M: Memo>(&self) -> Option<&'a M> {
         let memo = self.table.get(self.memo_ingredient_index)?;
         // SAFETY: The table checks the type and the caller of `new` guarantees
-        // the allocation remains valid even when the slot is replaced.
+        // the allocation remains valid even when the memo is replaced.
         Some(unsafe { memo.as_ref() })
     }
 
@@ -314,7 +304,7 @@ impl<'a> MemoTableWithTypes<'a> {
         Some(unsafe { ErasedMemo::from_raw_parts(memo, type_.to_dyn_fn, type_.type_id) })
     }
 
-    /// Returns the heap size of the entry array in bytes and the memory usage of each memo.
+    /// Returns the size of the pointer array in bytes and the memory usage of each memo.
     ///
     /// # Safety
     ///
@@ -362,9 +352,8 @@ impl MemoTableWithTypesMut<'_> {
         }
     }
 
-    /// To drop an entry, we need its type, so we don't implement `Drop`, and instead have this method.
-    ///
-    /// Note that calling this multiple times is safe, dropping an uninitialized entry is a no-op.
+    /// Drops the boxed memos using their registered types and frees the pointer
+    /// array, if any. Dropping an empty table is a no-op.
     ///
     /// # Safety
     ///

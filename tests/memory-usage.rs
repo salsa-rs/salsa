@@ -141,7 +141,7 @@ fn test() {
     );
 
     // These metadata sizes assume the top byte of each memo address is zero.
-    // A tagged heap pointer can force a single memo into a heap-allocated array.
+    // A nonzero top byte requires a pointer array even for a single memo.
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     expect![[r#"
         [
