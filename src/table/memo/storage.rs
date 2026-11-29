@@ -1,9 +1,10 @@
-//! Stores and looks up a key's memos by query index.
+//! Stores the memos attached to one Salsa struct instance.
 //!
-//! Many queries can accept the same key, but often only one caches a result.
-//! To avoid allocating a pointer array for that case, the table stores the
-//! first memo's pointer and query index together in the key. If they don't
-//! fit, or a second query caches a result, the table allocates an array.
+//! For example, `parse` and `line_count` might both be tracked functions
+//! on `File`. Each file has its own memo table. If only `parse` runs on
+//! one file, its table can store the memo pointer and query index inline.
+//! A file with results for both functions needs a pointer array. The table
+//! also uses an array if the first pointer or index can't be encoded inline.
 //!
 //! Promotion copies the inline pointer into its query's array slot. The
 //! boxed memo stays at the same address, so concurrent readers can keep
@@ -150,7 +151,7 @@ impl MemoTableWithTypes<'_> {
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, MemoEntry::default);
 
-        // Every slot starts out null. If the key holds memo A inline for
+        // Every slot starts out null. If the table holds memo A inline for
         // query 3, copy A's pointer into slot 3 (`inline.index()`).
         if let Some(inline) = previous {
             *entries[inline.index()].atomic_memo.get_mut() = inline.memo_ptr();
@@ -206,7 +207,7 @@ enum SlowStore {
     Promote(Option<InlineMemo>),
 }
 
-/// A borrowed view of the memo table obtained by loading the key's atomic pointer.
+/// A borrowed view of the entries obtained by loading the memo table's atomic pointer.
 pub(super) enum Entries<'a> {
     Empty,
     Inline(InlineMemo),

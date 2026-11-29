@@ -16,11 +16,11 @@ mod storage;
 /// Dereferencing the result requires a live, aligned allocation of the same concrete type.
 pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 
-/// The "memo table" stores the memoized results of tracked function calls.
-/// Every tracked function must take a salsa struct as its first argument
-/// and memo tables are attached to those salsa structs as auxiliary data.
+/// Memoized results of tracked function calls for one Salsa struct instance.
+/// For functions that intern their arguments, the table belongs to the
+/// interned struct that represents those arguments.
 ///
-/// Each key stores one atomic pointer. For a single memo, Salsa tags the
+/// Each table stores one atomic pointer. For a single memo, Salsa tags the
 /// memo pointer with its query index. If the address or index can't be
 /// encoded, or a second query caches a result, the atomic pointer points
 /// to an array with one entry per registered query. The boxed memo stays
@@ -192,7 +192,8 @@ impl MemoTableTypes {
     }
 }
 
-/// Borrows one key's memo table and the memo types shared by all keys of its ingredient.
+/// Pairs an instance's memo table with the type list shared by all instances
+/// of the same Salsa struct type.
 /// The type list determines the concrete memo type at each index and the length of the entry array.
 pub struct MemoTableWithTypes<'a> {
     types: &'a MemoTableTypes,
