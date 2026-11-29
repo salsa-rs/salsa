@@ -75,11 +75,15 @@ impl MemoTableWithTypes<'_> {
 
         // Keep the first insertion separate so it can return null without
         // decoding a displaced memo.
-        match previous {
-            None if self.publish(None, new.word) => Ok(ptr::null_mut()),
-            Some(inline) if self.publish(previous, new.word) => Ok(inline.memo_ptr()),
-            _ => Err(SlowStore::Retry),
+        if let Some(inline) = previous {
+            if self.publish(Some(inline), new.word) {
+                return Ok(inline.memo_ptr());
+            }
+        } else if self.publish(None, new.word) {
+            return Ok(ptr::null_mut());
         }
+
+        Err(SlowStore::Retry)
     }
 
     /// Keep allocation and retries off the uncontended inline and array paths.
