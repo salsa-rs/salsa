@@ -1,5 +1,5 @@
-//! Storage for a key's erased memo pointers. Only this module can access the
-//! encoded word. The borrowed table views supply the registered array length.
+//! Storage for a key's erased memo pointers. Only this module interprets the
+//! key's atomic pointer. The borrowed table views supply the array length.
 
 use std::mem;
 use std::ptr::{self, NonNull};
@@ -10,10 +10,11 @@ use crate::zalsa::MemoIngredientIndex;
 
 #[derive(Default)]
 pub(super) struct MemoEntries {
-    /// Null means empty. A non-null word with bit 0 clear points to an array
-    /// with one entry per registered query. Array pointers are at least two-byte aligned.
+    /// A null pointer means the table is empty. A non-null pointer with bit 0
+    /// clear points to an array with one entry per registered query. Array
+    /// pointers are at least two-byte aligned, so bit 0 is always clear.
     ///
-    /// With bit 0 set, the word holds one boxed memo's address and query index.
+    /// With bit 0 set, the pointer encodes a boxed memo's address and query index.
     /// The most significant bits are on the left.
     ///
     /// ```text
@@ -146,10 +147,17 @@ impl MemoTableWithTypes<'_> {
         Err(())
     }
 
-    /// Publish only if the table still contains the observed inline memo or
-    /// is still empty. Displaced memos stay alive for the revision, so their
-    /// addresses cannot be reused. After a failed exchange, `try_store`
-    /// acquires the current word through `entries`.
+    /// Install `new` only if the table still matches `previous` (`None` means empty).
+    ///
+    /// Suppose we copy A's pointer into slot 3 of a new array. Another writer
+    /// then replaces A with C. Publishing our array would put A back in slot 3
+    /// and lose C. The comparison checks both the slot and A's address.
+    /// The function ingredient keeps A allocated until the next revision, so
+    /// neither C nor a later replacement can reuse A's address and pass that check.
+    ///
+    /// On failure we ignore the pointer returned by `compare_exchange`, so
+    /// `Relaxed` suffices. On retry, `try_store` calls `entries`, whose `Acquire`
+    /// load makes the other writer's initialization visible.
     fn publish(&self, previous: Option<InlineMemo>, new: *mut MemoEntry) -> bool {
         let expected = previous.map_or(ptr::null_mut(), |inline| inline.word);
         self.memos
@@ -161,13 +169,18 @@ impl MemoTableWithTypes<'_> {
 }
 
 enum SlowStore {
-    /// Another writer changed the word. Reload it before trying again.
+    /// Another writer inserted or replaced an inline memo, or installed an
+    /// array. Read the table again to decide how to store the new memo.
     Retry,
-    /// The entry needs an array. Keep the observed word for publication.
+
+    /// The new memo needs a second slot or can't be encoded inline.
+    /// For `Some(inline)`, copy the existing memo pointer into its original
+    /// slot and install the array only if that memo is still inline.
+    /// For `None`, install the array only if the table is still empty.
     Promote(Option<InlineMemo>),
 }
 
-/// A borrowed view of the occupied entries. Only the atomic word is stored in the key.
+/// A borrowed view of the memo table obtained by loading the key's atomic pointer.
 pub(super) enum Entries<'a> {
     Empty,
     Inline(InlineMemo),
@@ -289,8 +302,8 @@ const TAG_BITS: u32 = if cfg!(target_pointer_width = "32") {
 const TAG_MASK: usize = (1 << TAG_BITS) - 1;
 const MAX_INLINE_INDEX: usize = (1 << (TAG_BITS - 1)) - 1;
 
-/// Retains the tagged pointer so comparison, lookup and promotion all use
-/// the same observation of the atomic word.
+/// A tagged memo pointer. Lookup and promotion decode the query index and
+/// address from this pointer. Publication compares the tag and address together.
 #[derive(Clone, Copy)]
 pub(super) struct InlineMemo {
     word: *mut MemoEntry,

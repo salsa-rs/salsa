@@ -20,10 +20,11 @@ pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 /// Every tracked function must take a salsa struct as its first argument
 /// and memo tables are attached to those salsa structs as auxiliary data.
 ///
-/// The first memo's pointer and query index share one atomic word. If either
-/// doesn't fit, or a second query caches a result, the word points to an array
-/// with one entry per registered query. The boxed memo stays at its original
-/// address so concurrent readers can keep borrowing it.
+/// Each key stores one atomic pointer. For a single memo, Salsa tags the
+/// memo pointer with its query index. If the address or index can't be
+/// encoded, or a second query caches a result, the atomic pointer points
+/// to an array with one entry per registered query. The boxed memo stays
+/// at its original address so concurrent readers can keep borrowing it.
 ///
 /// # Safety invariant
 ///
