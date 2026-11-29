@@ -1,5 +1,14 @@
-//! Storage for a key's erased memo pointers. Only this module interprets the
-//! key's atomic pointer. The borrowed table views supply the array length.
+//! Stores and looks up a key's memos by query index.
+//!
+//! Many queries can accept the same key, but often only one caches a result.
+//! To avoid allocating a pointer array for that case, the table stores the
+//! first memo's pointer and query index together in the key. If they don't
+//! fit, or a second query caches a result, the table allocates an array.
+//!
+//! Promotion copies the inline pointer into its query's array slot. The
+//! boxed memo stays at the same address, so concurrent readers can keep
+//! borrowing it. Clearing the table requires exclusive access and returns
+//! ownership of each boxed memo to the caller.
 
 use std::mem;
 use std::ptr::{self, NonNull};
@@ -22,28 +31,45 @@ pub(super) struct MemoEntries {
     /// 32-bit  [ address bits 31..4 ][ index bits 2..0 ][ 1 ]
     /// ```
     ///
-    /// On 64-bit targets the memo address must have a zero top byte and the
-    /// index must be at most 127. On 32-bit targets the memo address must be
-    /// 16-byte aligned and the index at most 7. Otherwise we use the array.
+    /// On 64-bit targets the index must be at most 127 and the memo pointer's
+    /// top byte must be zero. Heap pointers on [x86-64 Linux] and
+    /// [x64 Windows] normally have a zero top byte because user-space
+    /// addresses fit in 56 bits.
+    ///
+    /// [AArch64 Linux] allows a tag in the top byte. [Android] uses this
+    /// for heap pointers on supported devices. [Apple's hardware memory tagging]
+    /// also uses high pointer bits when enabled.
+    ///
+    /// On 32-bit targets the index must be at most 7 and the pointer must
+    /// be 16-byte aligned so its low four bits are zero.
+    ///
+    /// We check each pointer and index before encoding them. If either
+    /// doesn't fit, the array stores the original pointer, including any tag.
     ///
     /// For example, index 3 and address `0x1230` encode as `0x123007` on
     /// 64-bit and `0x1237` on 32-bit.
-    word: AtomicPtr<MemoEntry>,
+    ///
+    /// [x86-64 Linux]: https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space
+    /// [x64 Windows]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces
+    /// [AArch64 Linux]: https://docs.kernel.org/arch/arm64/tagged-pointers.html
+    /// [Android]: https://source.android.com/docs/security/test/tagged-pointers
+    /// [Apple's hardware memory tagging]: https://developer.apple.com/videos/play/meet-with-apple/206/
+    storage_ptr: AtomicPtr<MemoEntry>,
 }
 
 impl MemoTableWithTypes<'_> {
     #[inline]
     pub(super) fn entries(&self) -> Entries<'_> {
-        let word = self.memos.entries.word.load(Ordering::Acquire);
+        let storage_ptr = self.memos.entries.storage_ptr.load(Ordering::Acquire);
 
-        if word.is_null() {
+        if storage_ptr.is_null() {
             Entries::Empty
-        } else if let Some(inline) = InlineMemo::from_word(word) {
+        } else if let Some(inline) = InlineMemo::from_storage_ptr(storage_ptr) {
             Entries::Inline(inline)
         } else {
             // SAFETY: Acquire observes the initialized array. Its length is
             // fixed by the type list and it stays allocated under shared access.
-            Entries::Array(unsafe { std::slice::from_raw_parts(word, self.types.len()) })
+            Entries::Array(unsafe { std::slice::from_raw_parts(storage_ptr, self.types.len()) })
         }
     }
 
@@ -77,10 +103,10 @@ impl MemoTableWithTypes<'_> {
         // Keep the first insertion separate so it can return null without
         // decoding a displaced memo.
         if let Some(inline) = previous {
-            if self.publish(Some(inline), new.word) {
+            if self.publish(Some(inline), new.tagged_ptr) {
                 return Ok(inline.memo_ptr());
             }
-        } else if self.publish(None, new.word) {
+        } else if self.publish(None, new.tagged_ptr) {
             return Ok(ptr::null_mut());
         }
 
@@ -159,10 +185,10 @@ impl MemoTableWithTypes<'_> {
     /// `Relaxed` suffices. On retry, `try_store` calls `entries`, whose `Acquire`
     /// load makes the other writer's initialization visible.
     fn publish(&self, previous: Option<InlineMemo>, new: *mut MemoEntry) -> bool {
-        let expected = previous.map_or(ptr::null_mut(), |inline| inline.word);
+        let expected = previous.map_or(ptr::null_mut(), |inline| inline.tagged_ptr);
         self.memos
             .entries
-            .word
+            .storage_ptr
             .compare_exchange(expected, new, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
     }
@@ -238,12 +264,12 @@ impl MemoTableWithTypesMut<'_> {
         &mut self,
         mut f: impl FnMut(MemoIngredientIndex, Box<dyn Memo>),
     ) {
-        let word = mem::replace(self.memos.entries.word.get_mut(), ptr::null_mut());
-        if word.is_null() {
+        let storage_ptr = mem::replace(self.memos.entries.storage_ptr.get_mut(), ptr::null_mut());
+        if storage_ptr.is_null() {
             return;
         }
 
-        if let Some(inline) = InlineMemo::from_word(word) {
+        if let Some(inline) = InlineMemo::from_storage_ptr(storage_ptr) {
             let index = inline.index();
             let type_ = &self.types.types[index];
             let memo = NonNull::new(inline.memo_ptr()).unwrap();
@@ -254,7 +280,7 @@ impl MemoTableWithTypesMut<'_> {
             return;
         }
 
-        let array = ptr::slice_from_raw_parts_mut(word, self.types.len());
+        let array = ptr::slice_from_raw_parts_mut(storage_ptr, self.types.len());
         // SAFETY: We detached the boxed slice with its original length.
         let mut entries = unsafe { Box::from_raw(array) };
         let memos = entries
@@ -306,13 +332,13 @@ const MAX_INLINE_INDEX: usize = (1 << (TAG_BITS - 1)) - 1;
 /// address from this pointer. Publication compares the tag and address together.
 #[derive(Clone, Copy)]
 pub(super) struct InlineMemo {
-    word: *mut MemoEntry,
+    tagged_ptr: *mut MemoEntry,
 }
 
 impl InlineMemo {
     #[inline]
-    fn from_word(word: *mut MemoEntry) -> Option<Self> {
-        (word.addr() & 1 != 0).then_some(Self { word })
+    fn from_storage_ptr(ptr: *mut MemoEntry) -> Option<Self> {
+        (ptr.addr() & 1 != 0).then_some(Self { tagged_ptr: ptr })
     }
 
     #[inline]
@@ -333,18 +359,18 @@ impl InlineMemo {
             ptr.addr().checked_mul(1 << TAG_BITS)?
         };
         Some(Self {
-            word: ptr.with_addr(address | tag).cast(),
+            tagged_ptr: ptr.with_addr(address | tag).cast(),
         })
     }
 
     #[inline]
     fn index(self) -> usize {
-        (self.word.addr() >> 1) & MAX_INLINE_INDEX
+        (self.tagged_ptr.addr() >> 1) & MAX_INLINE_INDEX
     }
 
     #[inline]
     fn memo_ptr(self) -> *mut DummyMemo {
-        self.word
+        self.tagged_ptr
             .map_addr(|addr| {
                 if cfg!(target_pointer_width = "32") {
                     addr & !TAG_MASK
@@ -401,9 +427,9 @@ mod tests {
             let table = || unsafe { types.attach_memos(&memos) };
             let original = memo(1);
             assert!(table().insert(index(first), original).is_none());
-            let state = memos.entries.word.load(Ordering::Acquire);
+            let state = memos.entries.storage_ptr.load(Ordering::Acquire);
             if let Some(encoded) = InlineMemo::encode(first, original.cast()) {
-                assert_eq!(state, encoded.word);
+                assert_eq!(state, encoded.tagged_ptr);
             } else {
                 assert!(matches!(table().entries(), Entries::Array(_)));
             }
@@ -418,7 +444,7 @@ mod tests {
                     .take_memos(|i, _| order.push(i.as_usize()))
             };
             assert_eq!(order, [0, first]);
-            assert!(memos.entries.word.get_mut().is_null());
+            assert!(memos.entries.storage_ptr.get_mut().is_null());
         }
     }
 
@@ -467,7 +493,7 @@ mod tests {
         };
         for index in 0..=MAX_INLINE_INDEX {
             let encoded = InlineMemo::encode(index, pointer(max_address)).unwrap();
-            let inline = InlineMemo::from_word(encoded.word).unwrap();
+            let inline = InlineMemo::from_storage_ptr(encoded.tagged_ptr).unwrap();
             assert_eq!(inline.index(), index);
             assert_eq!(inline.memo_ptr(), pointer(max_address).as_ptr());
         }
