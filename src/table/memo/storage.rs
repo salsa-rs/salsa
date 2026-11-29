@@ -116,8 +116,10 @@ impl MemoTableWithTypes<'_> {
         memo: NonNull<DummyMemo>,
     ) -> Result<*mut DummyMemo, ()> {
         let len = self.types.len();
-        // Collecting defaults can compile to a zeroed allocation, which is
-        // more expensive for small memo tables with jemalloc.
+
+        // Allocate first, then initialize the entries. The compiler can turn
+        // `(0..len).map(|_| MemoEntry::default()).collect::<Box<[MemoEntry]>>()`
+        // into a request for zeroed memory, which is slower for small tables with jemalloc.
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, MemoEntry::default);
 
