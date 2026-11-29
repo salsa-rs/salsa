@@ -24,14 +24,15 @@ pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 /// memo index ([`MemoIngredientIndex`]) selects an entry in that table.
 /// All instances of the same struct type use the same memo indices.
 ///
-/// The table can store one memo pointer and its index inline. If either
-/// doesn't fit or a second index is used, the table allocates an array
-/// with one entry per registered memo index.
+/// The table can store a single memo pointer tagged with its memo index.
+/// Otherwise, a populated table points to a heap-allocated array of memo
+/// pointers (`Box<[MemoEntry]>`). Each registered memo index has an entry,
+/// which is null until a memo is stored there.
 ///
 /// # Safety invariant
 ///
-/// The type at each index determines how to drop that memo. The number of
-/// types determines the length of the boxed slice to free.
+/// `MemoTableTypes` records the concrete type needed to drop each boxed memo.
+/// Its length must match the length of the pointer array, if allocated.
 ///
 /// A page is a block of slots for one struct ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
@@ -357,8 +358,7 @@ impl MemoTableWithTypesMut<'_> {
     ///
     /// # Safety
     ///
-    /// The caller needs to make sure to not call this function until no more references into
-    /// the database exist as there may be outstanding borrows into the pointer contents.
+    /// No references to the memos in this table may remain.
     #[inline]
     pub unsafe fn drop(&mut self) {
         // SAFETY: The caller guarantees that no memo is still borrowed.
@@ -376,12 +376,14 @@ fn type_assert_failed(memo_ingredient_index: MemoIngredientIndex) -> ! {
 impl MemoEntry {
     /// # Safety
     ///
-    /// The type must match.
+    /// If this entry is occupied, `type_` must describe the boxed memo
+    /// it points to, and no references to that memo may remain.
     #[inline]
     unsafe fn take(&mut self, type_: &MemoEntryType) -> Option<Box<dyn Memo>> {
         let memo = mem::replace(self.atomic_memo.get_mut(), ptr::null_mut());
         let memo = NonNull::new(memo)?;
-        // SAFETY: Our preconditions.
+        // SAFETY: We removed the pointer from the entry. The caller guarantees
+        // the vtable matches the boxed memo and no references to it remain.
         Some(unsafe { Box::from_raw((type_.to_dyn_fn)(memo).as_ptr()) })
     }
 }

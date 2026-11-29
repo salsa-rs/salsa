@@ -12,9 +12,11 @@ use crate::zalsa::MemoIngredientIndex;
 
 #[derive(Default)]
 pub(super) struct MemoEntries {
-    /// A null pointer means the table is empty. A non-null pointer with bit 0
-    /// clear points to an array with one entry per registered memo index. Array
-    /// pointers are at least two-byte aligned, so bit 0 is always clear.
+    /// Null means the table is empty.
+    ///
+    /// With bit 0 clear, a non-null pointer points to a heap-allocated
+    /// array of [`MemoEntry`]s. Each entry holds an atomic memo pointer.
+    /// The array is at least two-byte aligned, so its address is even.
     ///
     /// With bit 0 set, the pointer encodes a boxed memo's address and memo index.
     /// The most significant bits are on the left.
@@ -36,8 +38,8 @@ pub(super) struct MemoEntries {
     /// On 32-bit targets the index must be at most 7 and the pointer must
     /// be 16-byte aligned so its low four bits are zero.
     ///
-    /// We check each pointer and index before encoding them. If either
-    /// doesn't fit, the array stores the original pointer, including any tag.
+    /// If the index or pointer fails these checks, Salsa stores the original pointer in
+    /// the array, preserving any tag set by the allocator.
     ///
     /// For example, index 3 and address `0x1230` encode as `0x123007` on
     /// 64-bit and `0x1237` on 32-bit.
@@ -73,7 +75,8 @@ impl MemoTableWithTypes<'_> {
         }
     }
 
-    /// Try an array swap or one inline compare-exchange.
+    /// Swap the memo pointer at `index` if the table has an array.
+    /// Otherwise, try to store the pointer and its index inline.
     #[inline]
     fn try_store(
         &self,
@@ -128,6 +131,7 @@ impl MemoTableWithTypes<'_> {
         }
     }
 
+    /// Allocate a memo pointer array and try to install it in the table.
     #[cold]
     fn promote(
         &self,
@@ -168,11 +172,13 @@ impl MemoTableWithTypes<'_> {
 
     /// Install `new` only if the table still matches `previous` (`None` means empty).
     ///
-    /// Suppose we copy A's pointer into entry 3 of a new array. Another writer
-    /// then replaces A with C. Publishing our array would put A back at index 3
-    /// and lose C. The comparison checks both the memo index and A's address.
-    /// The function ingredient keeps A allocated until the next revision, so
-    /// neither C nor a later replacement can reuse A's address and pass that check.
+    /// Suppose the table holds a pointer to memo A inline at index 3. We copy
+    /// it into a new memo pointer array. If another writer replaces A in
+    /// the meantime, installing our array would undo that writer's update.
+    ///
+    /// The comparison checks both the memo index and address. The tracked
+    /// function's ingredient keeps replaced memos alive until the next
+    /// revision, so a replacement at index 3 can't reuse A's address.
     ///
     /// On failure we ignore the pointer returned by `compare_exchange`, so
     /// `Relaxed` suffices. On retry, `try_store` calls `entries`, whose `Acquire`
@@ -192,7 +198,8 @@ enum SlowStore {
     /// array. Read the table again to decide how to store the new memo.
     Retry,
 
-    /// The new memo has a different index or can't be encoded inline.
+    /// Allocate a memo pointer array if the inline memo has a different
+    /// index or the new pointer and index can't be encoded together.
     /// For `Some(inline)`, copy the existing memo pointer to the same index
     /// in the array. Install the array only if that memo is still inline.
     /// For `None`, install the array only if the table is still empty.
@@ -247,8 +254,9 @@ impl Entries<'_> {
 }
 
 impl MemoTableWithTypesMut<'_> {
-    /// Clears the table and passes each boxed memo to `f` in memo index order.
+    /// Empties the table and passes each boxed memo to `f` in memo index order.
     /// If `f` panics, drops the remaining memos without invoking `f` again.
+    /// In either case, frees the table's memo pointer array if it had one.
     ///
     /// # Safety
     ///
@@ -274,7 +282,8 @@ impl MemoTableWithTypesMut<'_> {
         }
 
         let array = ptr::slice_from_raw_parts_mut(storage_ptr, self.types.len());
-        // SAFETY: We detached the boxed slice with its original length.
+        // SAFETY: We detached the pointer array from the table. `promote`
+        // allocated it as a boxed slice with one entry per registered type.
         let mut entries = unsafe { Box::from_raw(array) };
         let memos = entries
             .iter_mut()
@@ -303,14 +312,14 @@ impl MemoTableWithTypesMut<'_> {
     }
 }
 
+// The inline tag packs the memo index above a marker bit set to 1.
 // On 64-bit targets, checked multiplication by 256 makes room for the tag
 // only if the top byte is zero. Shifting right by 8 restores the address.
 // On 32-bit targets, that would limit us to addresses below 16 MiB. Instead,
 // we check that the memo is 16-byte aligned so we can use its four low bits
 // for the tag and clear them to recover the address.
 //
-// If the address or index doesn't fit, we allocate an array. The tagged
-// pointer may point outside the memo allocation, but `with_addr` and
+// The tagged pointer may point outside the memo allocation, but `with_addr` and
 // `map_addr` preserve its provenance. We only dereference the pointer
 // after restoring the original address.
 const TAG_BITS: u32 = if cfg!(target_pointer_width = "32") {
