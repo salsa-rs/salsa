@@ -12,49 +12,9 @@ use crate::zalsa::MemoIngredientIndex;
 
 #[derive(Default)]
 pub(super) struct MemoEntries {
-    /// Null means the table is empty.
-    ///
-    /// With bit 0 clear, a non-null pointer points to a heap-allocated
-    /// array of [`MemoEntry`]s. Each entry holds an atomic memo pointer.
-    /// The array is at least two-byte aligned, so its address is even.
-    ///
-    /// # Inline encoding
-    ///
-    /// With bit 0 set, the pointer encodes a boxed memo's address and memo index.
-    /// The most significant bits are on the left.
-    ///
-    /// ```text
-    /// 64-bit  [ address bits 55..0 ][ index bits 6..0 ][ 1 ]
-    /// 32-bit  [ address bits 31..4 ][ index bits 2..0 ][ 1 ]
-    /// ```
-    ///
-    /// On 64-bit targets, shifting the address left by 8 bits makes room for
-    /// the marker and an index from 0 to 127. The top byte must be zero so
-    /// the shift doesn't discard any address bits.
-    ///
-    /// On 32-bit targets, the address must be 16-byte aligned. Its four low
-    /// bits are then zero and can hold the marker and an index from 0 to 7.
-    ///
-    /// For example, index 3 and address `0x1230` encode as `0x123007` on
-    /// 64-bit and `0x1237` on 32-bit.
-    ///
-    /// If the address or index can't be encoded, Salsa stores the original
-    /// memo pointer in the array, preserving any tag set by the allocator.
-    ///
-    /// # Heap pointers on 64-bit platforms
-    ///
-    /// Heap pointers on [x86-64 Linux] and [x64 Windows] normally have a
-    /// zero top byte because user-space addresses fit in 56 bits.
-    ///
-    /// [AArch64 Linux] allows a tag in the top byte. [Android] uses this
-    /// for heap pointers on supported devices. [Apple's hardware memory tagging]
-    /// also uses high pointer bits when enabled.
-    ///
-    /// [x86-64 Linux]: https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space
-    /// [x64 Windows]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces
-    /// [AArch64 Linux]: https://docs.kernel.org/arch/arm64/tagged-pointers.html
-    /// [Android]: https://source.android.com/docs/security/test/tagged-pointers
-    /// [Apple's hardware memory tagging]: https://developer.apple.com/videos/play/meet-with-apple/206/
+    /// - Null means the table is empty.
+    /// - An odd address encodes one memo pointer and its index (see [`InlineMemo`]).
+    /// - A nonzero even address points to an array of [`MemoEntry`]s, one per memo index.
     storage_ptr: AtomicPtr<MemoEntry>,
 }
 
@@ -81,8 +41,6 @@ impl MemoTableWithTypes<'_> {
         }
     }
 
-    /// Swap the memo pointer at `index` if the table has an array.
-    /// Otherwise, try to store the pointer and its index inline.
     #[inline]
     fn try_store(
         &self,
@@ -115,7 +73,6 @@ impl MemoTableWithTypes<'_> {
         Err(SlowStore::Retry)
     }
 
-    /// Keep allocation and retries off the uncontended inline and array paths.
     #[cold]
     fn store_slow(
         &self,
@@ -153,16 +110,13 @@ impl MemoTableWithTypes<'_> {
         let mut entries = Vec::with_capacity(len);
         entries.resize_with(len, MemoEntry::default);
 
-        // All array entries start out null. If the table holds the pointer
-        // to memo A inline at index 3, copy it to entry 3 (`inline.index()`).
+        // Copy the inline pointer to its own index, say 3.
         if let Some(inline) = previous {
             *entries[inline.index()].atomic_memo.get_mut() = inline.memo_ptr();
         }
 
-        // Write the pointer to the new memo B at the requested `index`.
-        // If `index` is 5, entry 3 still points to A and `old` is null.
-        // If `index` is 3 but B's address can't be encoded inline,
-        // `mem::replace` returns the pointer to A that we just copied.
+        // Inserting at 5 leaves entry 3 alone. Replacing 3 with a pointer
+        // we can't encode returns the pointer we just copied.
         let old = mem::replace(entries[index].atomic_memo.get_mut(), memo.as_ptr());
         let array = Box::into_raw(entries.into_boxed_slice());
 
@@ -176,19 +130,10 @@ impl MemoTableWithTypes<'_> {
         Err(())
     }
 
-    /// Install `new` only if the table still matches `previous` (`None` means empty).
+    /// Compare the index and address so promotion can't undo a concurrent replacement.
+    /// Replaced memos stay alive until the next revision, preventing address reuse.
     ///
-    /// Suppose the table holds a pointer to memo A inline at index 3. We copy
-    /// it into a new memo pointer array. If another writer replaces A in
-    /// the meantime, installing our array would undo that writer's update.
-    ///
-    /// The comparison checks both the memo index and address. The tracked
-    /// function's ingredient keeps replaced memos alive until the next
-    /// revision, so a replacement at index 3 can't reuse A's address.
-    ///
-    /// On failure we ignore the pointer returned by `compare_exchange`, so
-    /// `Relaxed` suffices. On retry, `try_store` calls `entries`, whose `Acquire`
-    /// load makes the other writer's initialization visible.
+    /// On failure, `Relaxed` suffices because the retry reloads with `Acquire`.
     fn publish(&self, previous: Option<InlineMemo>, new: *mut MemoEntry) -> bool {
         let expected = previous.map_or(ptr::null_mut(), |inline| inline.tagged_ptr);
         self.memos
@@ -200,19 +145,13 @@ impl MemoTableWithTypes<'_> {
 }
 
 enum SlowStore {
-    /// Another writer inserted or replaced an inline memo, or installed an
-    /// array. Read the table again to decide how to store the new memo.
+    /// Another writer updated the table. Reload it and retry.
     Retry,
 
-    /// Allocate a memo pointer array if the inline memo has a different
-    /// index or the new pointer and index can't be encoded together.
-    /// For `Some(inline)`, copy the existing memo pointer to the same index
-    /// in the array. Install the array only if that memo is still inline.
-    /// For `None`, install the array only if the table is still empty.
+    /// Allocate an array, retaining the inline memo (if any) for comparison in `publish`.
     Promote(Option<InlineMemo>),
 }
 
-/// A borrowed view of the entries obtained by loading the memo table's atomic pointer.
 pub(super) enum Entries<'a> {
     Empty,
     Inline(InlineMemo),
@@ -260,9 +199,7 @@ impl Entries<'_> {
 }
 
 impl MemoTableWithTypesMut<'_> {
-    /// Empties the table and passes each boxed memo to `f` in memo index order.
-    /// If `f` panics, drops the remaining memos without invoking `f` again.
-    /// In either case, frees the table's memo pointer array if it had one.
+    /// Drain the table in memo index order. If `f` panics, drop the remaining memos.
     ///
     /// # Safety
     ///
@@ -318,16 +255,6 @@ impl MemoTableWithTypesMut<'_> {
     }
 }
 
-// The inline tag packs the memo index above a marker bit set to 1.
-// On 64-bit targets, checked multiplication by 256 makes room for the tag
-// only if the top byte is zero. Shifting right by 8 restores the address.
-// On 32-bit targets, that would limit us to addresses below 16 MiB. Instead,
-// we check that the memo is 16-byte aligned so we can use its four low bits
-// for the tag and clear them to recover the address.
-//
-// The tagged pointer may point outside the memo allocation, but `with_addr` and
-// `map_addr` preserve its provenance. We only dereference the pointer
-// after restoring the original address.
 const TAG_BITS: u32 = if cfg!(target_pointer_width = "32") {
     4
 } else {
@@ -336,8 +263,19 @@ const TAG_BITS: u32 = if cfg!(target_pointer_width = "32") {
 const TAG_MASK: usize = (1 << TAG_BITS) - 1;
 const MAX_INLINE_INDEX: usize = (1 << (TAG_BITS - 1)) - 1;
 
-/// A tagged memo pointer. Lookup and promotion decode the memo index and
-/// address from this pointer. Publication compares the tag and address together.
+/// A memo pointer tagged with its index and a low bit of 1.
+///
+/// ```text
+/// 64-bit  [ address bits 55..0 ][ index 0..=127 ][ 1 ]
+/// 32-bit  [ address bits 31..4 ][ index 0..=7   ][ 1 ]
+/// ```
+///
+/// On 64-bit targets we shift the address left by 8 if the top byte is zero.
+/// On 32-bit targets that would limit addresses to 16 MiB, so we use the
+/// low four bits of 16-byte-aligned addresses.
+///
+/// `with_addr` and `map_addr` preserve provenance. We restore the original
+/// address before dereferencing the pointer.
 #[derive(Clone, Copy)]
 pub(super) struct InlineMemo {
     tagged_ptr: *mut MemoEntry,
@@ -349,6 +287,17 @@ impl InlineMemo {
         (ptr.addr() & 1 != 0).then_some(Self { tagged_ptr: ptr })
     }
 
+    /// Returns `None` if encoding would lose bits. The array stores the original pointer.
+    ///
+    /// Heap pointers normally have a zero top byte on [x86-64 Linux] and [x64 Windows].
+    /// [AArch64 Linux] permits tags there, as used on [Android].
+    /// [Apple's hardware memory tagging] also uses high bits when enabled.
+    ///
+    /// [x86-64 Linux]: https://docs.kernel.org/arch/x86/x86_64/5level-paging.html#user-space-and-large-virtual-address-space
+    /// [x64 Windows]: https://learn.microsoft.com/en-us/windows-hardware/drivers/gettingstarted/virtual-address-spaces
+    /// [AArch64 Linux]: https://docs.kernel.org/arch/arm64/tagged-pointers.html
+    /// [Android]: https://source.android.com/docs/security/test/tagged-pointers
+    /// [Apple's hardware memory tagging]: https://developer.apple.com/videos/play/meet-with-apple/206/
     #[inline]
     fn encode(index: usize, memo: NonNull<DummyMemo>) -> Option<Self> {
         const { assert!(mem::align_of::<MemoEntry>() >= 2) };

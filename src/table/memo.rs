@@ -16,23 +16,13 @@ mod storage;
 /// Dereferencing the result requires a live, aligned allocation of the same concrete type.
 pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 
-/// The memos attached to one Salsa struct instance.
-/// For functions that intern their arguments, the table belongs to the
-/// interned struct that represents those arguments.
-///
-/// The instance's [`Id`](crate::Id) selects the table. A tracked function's
-/// memo index ([`MemoIngredientIndex`]) selects an entry in that table.
-/// All instances of the same struct type use the same memo indices.
-///
-/// The table can store a single memo pointer tagged with its memo index.
-/// Otherwise, a populated table points to a heap-allocated array of memo
-/// pointers (`Box<[MemoEntry]>`). Each registered memo index has an entry,
-/// which is null until a memo is stored there.
+/// Memos for one Salsa struct instance. Its [`Id`](crate::Id) selects the
+/// table and the tracked function's [`MemoIngredientIndex`] selects the memo.
 ///
 /// # Safety invariant
 ///
-/// `MemoTableTypes` records the concrete type needed to drop each boxed memo.
-/// Its length must match the length of the pointer array, if allocated.
+/// [`MemoTableTypes`] determines how to drop each memo and the length
+/// of any boxed pointer array.
 ///
 /// A page is a block of slots for one struct ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
@@ -59,11 +49,7 @@ pub trait Memo: Any + Send + Sync {
     fn memory_usage(&self) -> crate::database::MemoInfo;
 }
 
-/// One entry in a memo table's pointer array.
-///
-/// The concrete memo type is fixed for each memo index. Storing a thin,
-/// type-erased pointer lets a writer replace it atomically. [`MemoEntry::take`]
-/// uses the registered type to recover the boxed memo.
+/// A thin pointer allows atomic replacement. [`MemoEntryType`] supplies the vtable.
 #[derive(Default, Debug)]
 struct MemoEntry {
     /// Null for an empty entry, otherwise a pointer to the boxed memo.
@@ -73,7 +59,6 @@ struct MemoEntry {
 /// The concrete memo type registered at one memo index.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoEntryType {
-    /// Identifies the concrete memo type for insertion and typed lookup.
     type_id: TypeId,
 
     /// Restores the concrete memo type's vtable for access as `dyn Memo`.
@@ -183,8 +168,7 @@ impl MemoTableTypes {
     }
 }
 
-/// Borrows a Salsa struct instance's memo table and the memo types
-/// registered for its struct ingredient.
+/// A memo table paired with its ingredient's registered memo types.
 pub struct MemoTableWithTypes<'a> {
     types: &'a MemoTableTypes,
     memos: &'a MemoTable,
@@ -353,8 +337,7 @@ impl MemoTableWithTypesMut<'_> {
         }
     }
 
-    /// Drops the boxed memos using their registered types and frees the pointer
-    /// array, if any. Dropping an empty table is a no-op.
+    /// Drops all memos and frees the pointer array, if allocated.
     ///
     /// # Safety
     ///
