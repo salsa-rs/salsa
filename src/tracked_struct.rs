@@ -746,10 +746,14 @@ where
 
     /// # Safety
     ///
-    /// `data` must point to a live `Value<C>` in `zalsa`'s table.
-    unsafe fn lock_fields(zalsa: &Zalsa, data: *const Value<C>) -> &C::Fields<'_> {
+    /// `data` must point to a live `Value<C>` in a database borrowed for `'db`,
+    /// and `current_revision` must be that database's current revision.
+    unsafe fn lock_fields<'db>(
+        data: *const Value<C>,
+        current_revision: Revision,
+    ) -> &'db C::Fields<'db> {
         // SAFETY: `data` is a valid pointer
-        acquire_read_lock(unsafe { &(*data).updated_at }, zalsa.current_revision());
+        acquire_read_lock(unsafe { &(*data).updated_at }, current_revision);
         // SAFETY: `data` is valid, the read lock keeps its fields immutable,
         // and `Configuration` guarantees lifetime restoration is valid.
         unsafe { std::mem::transmute::<&C::Fields<'static>, &C::Fields<'_>>(&(*data).fields) }
@@ -862,8 +866,8 @@ where
         let field_ingredient_index = self.ingredient_index.successor(relative_tracked_index);
         let data = Self::data_raw(zalsa.table(), id);
 
-        // SAFETY: `data` is a valid pointer acquired from the table.
-        let fields = unsafe { Self::lock_fields(zalsa, data) };
+        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
+        let fields = unsafe { Self::lock_fields(data, zalsa.current_revision()) };
 
         // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `revisions` will not be able to alias
         let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
@@ -889,8 +893,8 @@ where
         // Note that we do not need to add a dependency on the tracked struct
         // as IDs that are reused increment their generation, invalidating any
         // dependent queries directly.
-        // SAFETY: `data` is a valid pointer acquired from the table.
-        unsafe { Self::lock_fields(zalsa, data) }
+        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
+        unsafe { Self::lock_fields(data, zalsa.current_revision()) }
     }
 
     /// Returns all data corresponding to the tracked struct.
