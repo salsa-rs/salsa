@@ -18,6 +18,8 @@ pub(super) struct MemoEntries {
     storage_ptr: AtomicPtr<MemoEntry>,
 }
 
+const _: () = assert!(mem::align_of::<MemoEntry>() >= 2);
+
 impl MemoTableWithTypes<'_> {
     #[inline]
     pub(super) fn entries(&self) -> Entries<'_> {
@@ -300,7 +302,6 @@ impl InlineMemo {
     /// [Apple's hardware memory tagging]: https://developer.apple.com/videos/play/meet-with-apple/206/
     #[inline]
     fn encode(index: usize, memo: NonNull<DummyMemo>) -> Option<Self> {
-        const { assert!(mem::align_of::<MemoEntry>() >= 2) };
         if index > MAX_INLINE_INDEX {
             return None;
         }
