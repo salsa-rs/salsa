@@ -16,15 +16,18 @@ mod storage;
 /// Dereferencing the result requires a live, aligned allocation of the same concrete type.
 pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 
-/// Memos for one Salsa struct instance. Its [`Id`](crate::Id) selects the
-/// table and the tracked function's [`MemoIngredientIndex`] selects the memo.
+/// The "memo table" stores the memoized results of tracked function calls.
+/// A Salsa struct's [`Id`](crate::Id) selects the table and the tracked
+/// function's [`MemoIngredientIndex`] selects the memo.
 ///
 /// # Safety invariant
 ///
-/// [`MemoTableTypes`] determines how to drop each memo and the length
-/// of any boxed pointer array.
+/// The table can store one memo pointer inline. Otherwise, it allocates a
+/// pointer array with one entry per registered memo type. The type
+/// at each index determines how to drop that memo, and the number of types
+/// determines the length of the boxed slice to free.
 ///
-/// A page is a block of slots for one struct ingredient. Each slot has its own
+/// A page is a block of slots for one ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
 /// `Arc<MemoTableTypes>`. Insertion, lookup and page destruction use the
 /// page's `Arc`. Slot reuse and memory reporting use the ingredient's `Arc`.
@@ -49,19 +52,37 @@ pub trait Memo: Any + Send + Sync {
     fn memory_usage(&self) -> crate::database::MemoInfo;
 }
 
-/// A thin pointer allows atomic replacement. [`MemoEntryType`] supplies the vtable.
+/// Data for a memoized entry.
+/// This is a type-erased `Box<M>`, where `M` is the type of memo associated
+/// with that particular ingredient index.
+///
+/// # Implementation note
+///
+/// Every entry is associated with some ingredient that has been added to the database.
+/// That ingredient has a fixed type of values that it produces etc.
+/// Therefore, once a given entry goes from `Empty` to `Full`,
+/// the type-id associated with that entry should never change.
+///
+/// We take advantage of this and use an `AtomicPtr` to store the actual memo.
+/// This allows us to store into the memo-entry without acquiring a write-lock.
+/// However, using `AtomicPtr` means we cannot use a `Box<dyn Any>` or any other wide pointer.
+/// We cast the pointer to `*mut DummyMemo` and recover the boxed memo
+/// using its registered type in [`MemoEntry::take`].
 #[derive(Default, Debug)]
 struct MemoEntry {
-    /// Null for an empty entry, otherwise a pointer to the boxed memo.
+    /// An [`AtomicPtr`][] to a `Box<M>` for the erased memo type `M`
     atomic_memo: AtomicPtr<DummyMemo>,
 }
 
-/// The concrete memo type registered at one memo index.
+/// Type metadata for one memo-table slot.
+///
+/// Both fields describe the slot's concrete memo type, and the slot stores only that type.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoEntryType {
+    /// The `type_id` of the erased memo type `M`
     type_id: TypeId,
 
-    /// Restores the concrete memo type's vtable for access as `dyn Memo`.
+    /// A type-coercion function for the erased memo type `M`.
     to_dyn_fn: ToDynMemo,
 }
 
@@ -123,7 +144,6 @@ impl Memo for DummyMemo {
     }
 }
 
-/// Memo types registered for one struct ingredient, in memo index order.
 #[derive(Default)]
 pub struct MemoTableTypes {
     types: Vec<MemoEntryType>,
@@ -168,21 +188,19 @@ impl MemoTableTypes {
     }
 }
 
-/// A memo table paired with its ingredient's registered memo types.
 pub struct MemoTableWithTypes<'a> {
     types: &'a MemoTableTypes,
     memos: &'a MemoTable,
 }
 
-/// One memo index in an instance's table. Any memo read from this slot
-/// remains valid for shared access for `'a`, even after replacement.
+/// A memo table slot whose observed allocations remain valid for shared access for `'a`.
 pub(crate) struct MemoSlot<'a> {
     table: MemoTableWithTypes<'a>,
     memo_ingredient_index: MemoIngredientIndex,
 }
 
 impl<'a> MemoSlot<'a> {
-    /// Selects a memo slot in `table`.
+    /// Creates a memo slot with an allocation-lifetime guarantee.
     ///
     /// # Safety
     ///
@@ -208,7 +226,7 @@ impl<'a> MemoSlot<'a> {
     pub(crate) fn get<M: Memo>(&self) -> Option<&'a M> {
         let memo = self.table.get(self.memo_ingredient_index)?;
         // SAFETY: The table checks the type and the caller of `new` guarantees
-        // the allocation remains valid even when the memo is replaced.
+        // the allocation remains valid even when the slot is replaced.
         Some(unsafe { memo.as_ref() })
     }
 
@@ -289,7 +307,7 @@ impl<'a> MemoTableWithTypes<'a> {
         Some(unsafe { ErasedMemo::from_raw_parts(memo, type_.to_dyn_fn, type_.type_id) })
     }
 
-    /// Returns the size of the pointer array in bytes and the memory usage of each memo.
+    /// Returns the heap size of the entry array in bytes and the memory usage of each memo.
     ///
     /// # Safety
     ///
@@ -337,7 +355,9 @@ impl MemoTableWithTypesMut<'_> {
         }
     }
 
-    /// Drops all memos and frees the pointer array, if allocated.
+    /// To drop an entry, we need its type, so we don't implement `Drop`, and instead have this method.
+    ///
+    /// Note that calling this multiple times is safe, dropping an uninitialized entry is a no-op.
     ///
     /// # Safety
     ///
@@ -359,14 +379,12 @@ fn type_assert_failed(memo_ingredient_index: MemoIngredientIndex) -> ! {
 impl MemoEntry {
     /// # Safety
     ///
-    /// If this entry is occupied, `type_` must describe the boxed memo
-    /// it points to, and no references to that memo may remain.
+    /// The type must match and no references to the memo may remain.
     #[inline]
     unsafe fn take(&mut self, type_: &MemoEntryType) -> Option<Box<dyn Memo>> {
         let memo = mem::replace(self.atomic_memo.get_mut(), ptr::null_mut());
         let memo = NonNull::new(memo)?;
-        // SAFETY: We removed the pointer from the entry. The caller guarantees
-        // the vtable matches the boxed memo and no references to it remain.
+        // SAFETY: Our preconditions.
         Some(unsafe { Box::from_raw((type_.to_dyn_fn)(memo).as_ptr()) })
     }
 }

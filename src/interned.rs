@@ -860,7 +860,8 @@ where
             // SAFETY: The caller guarantees these are the types used for insertion.
             let mut table = unsafe { memo_table_types.attach_memos_mut(memo_table) };
 
-            // SAFETY: Exclusive access to the slot rules out outstanding memo borrows.
+            // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
+            // to drop them.
             unsafe {
                 table.take_memos(|memo_ingredient_index, memo| {
                     let ingredient_index =
