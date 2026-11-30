@@ -310,7 +310,7 @@ impl<'a> MemoTableWithTypes<'a> {
         memo: NonNull<M>,
     ) -> Option<NonNull<M>> {
         let index = memo_ingredient_index.as_usize();
-        let type_ = self.types.types.get(index)?;
+        let type_ = &self.types.types[index];
         let entries = self.entries().unwrap_or_else(|| self.initialize());
         let MemoEntry { atomic_memo } = &entries[index];
 
