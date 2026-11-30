@@ -18,8 +18,6 @@ pub(super) struct MemoEntries {
     storage_ptr: AtomicPtr<MemoEntry>,
 }
 
-const _: () = assert!(mem::align_of::<MemoEntry>() >= 2);
-
 impl MemoTableWithTypes<'_> {
     #[inline]
     pub(super) fn entries(&self) -> Entries<'_> {
@@ -286,6 +284,9 @@ pub(super) struct InlineMemo {
 impl InlineMemo {
     #[inline]
     fn from_storage_ptr(ptr: *mut MemoEntry) -> Option<Self> {
+        // Alignment keeps bit 0 clear on array pointers, so a set bit marks an inline memo.
+        const _: () = assert!(mem::align_of::<MemoEntry>() >= 2);
+
         (ptr.addr() & 1 != 0).then_some(Self { tagged_ptr: ptr })
     }
 
