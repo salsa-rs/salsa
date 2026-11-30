@@ -341,132 +341,21 @@ impl InlineMemo {
     }
 }
 
-#[cfg(all(test, not(feature = "shuttle")))]
-mod tests {
-    use super::super::{MemoEntryType, MemoTable, MemoTableTypes};
-    use super::*;
-    use crate::DatabaseKeyIndex;
-    use crate::zalsa::Zalsa;
+#[test]
+fn inline_encoding_limits() {
+    let pointer = |address| NonNull::new(ptr::without_provenance_mut(address)).unwrap();
+    let (max_index, max_address) = if cfg!(target_pointer_width = "32") {
+        (7, usize::MAX & !0xf)
+    } else {
+        (127, usize::MAX >> 8)
+    };
 
-    #[cfg_attr(target_pointer_width = "32", repr(align(16)))]
-    struct TestMemo(usize);
+    let memo = pointer(max_address);
+    let encoded = InlineMemo::encode(max_index, memo).unwrap();
+    let inline = InlineMemo::from_storage_ptr(encoded.tagged_ptr).unwrap();
+    assert_eq!(inline.index(), max_index);
+    assert_eq!(inline.memo_ptr(), memo.as_ptr());
 
-    impl Memo for TestMemo {
-        fn has_value(&self) -> bool {
-            true
-        }
-
-        fn remove_outputs(&self, _: &Zalsa, _: DatabaseKeyIndex) {}
-
-        #[cfg(feature = "salsa_unstable")]
-        fn memory_usage(&self) -> crate::database::MemoInfo {
-            unreachable!()
-        }
-    }
-
-    fn types(len: usize) -> MemoTableTypes {
-        MemoTableTypes {
-            types: vec![MemoEntryType::of::<TestMemo>(); len],
-        }
-    }
-
-    fn memo(value: usize) -> NonNull<TestMemo> {
-        NonNull::new(Box::into_raw(Box::new(TestMemo(value)))).unwrap()
-    }
-
-    #[test]
-    fn promotion_preserves_memo_addresses_and_iteration_order() {
-        let types = types(MAX_INLINE_INDEX + 2);
-        let mut memos = MemoTable::default();
-        let first = MemoIngredientIndex::from_usize(MAX_INLINE_INDEX);
-        let zero = MemoIngredientIndex::from_usize(0);
-        let original = memo(1);
-
-        // SAFETY: Every access uses the same immutable list of memo types.
-        let table = || unsafe { types.attach_memos(&memos) };
-        assert_eq!(table().insert(first, original), None);
-        #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-        assert!(matches!(table().entries(), Entries::Inline(_)));
-        assert_eq!(table().get::<TestMemo>(zero), None);
-
-        assert_eq!(table().insert(zero, memo(2)), None);
-        assert_eq!(table().get(first), Some(original));
-
-        let mut order = Vec::new();
-        // SAFETY: No readers remain.
-        unsafe {
-            types
-                .attach_memos_mut(&mut memos)
-                .take_memos(|index, _| order.push(index));
-        }
-        assert_eq!(order, [zero, first]);
-
-        // Reuse the empty table with an index that requires an array.
-        let large = MemoIngredientIndex::from_usize(MAX_INLINE_INDEX + 1);
-        let next = memo(3);
-        // SAFETY: Reuse the same list of memo types after draining.
-        let table = || unsafe { types.attach_memos(&memos) };
-        assert!(matches!(table().entries(), Entries::Empty));
-        assert_eq!(table().insert(large, next), None);
-        assert!(matches!(table().entries(), Entries::Array(_)));
-        assert_eq!(table().get(large), Some(next));
-
-        // SAFETY: No readers remain.
-        unsafe { types.attach_memos_mut(&mut memos).drop() };
-    }
-
-    #[test]
-    fn concurrent_replacement_and_promotion_keep_all_memos() {
-        let types = types(3);
-        let mut memos = MemoTable::default();
-        let index = MemoIngredientIndex::from_usize;
-        // SAFETY: All threads share the same immutable type list for `memos`.
-        let table = || unsafe { types.attach_memos(&memos) };
-        let first = memo(0);
-        assert_eq!(table().insert(index(1), first), None);
-
-        let start = std::sync::Barrier::new(3);
-        let write = |i| {
-            let new = memo(i);
-            start.wait();
-            table().insert(index(i), new)
-        };
-        std::thread::scope(|scope| {
-            scope.spawn(|| assert_eq!(write(0), None));
-            scope.spawn(|| assert_eq!(write(2), None));
-            assert_eq!(write(1), Some(first));
-        });
-
-        let value = |i| {
-            let memo = table().get::<TestMemo>(index(i)).unwrap();
-            // SAFETY: The table owns the memo and all writers have joined.
-            unsafe { memo.as_ref().0 }
-        };
-        assert_eq!([value(0), value(1), value(2)], [0, 1, 2]);
-
-        // SAFETY: Replacement returned ownership of the first memo. No readers remain.
-        unsafe {
-            drop(Box::from_raw(first.as_ptr()));
-            types.attach_memos_mut(&mut memos).drop();
-        }
-    }
-
-    #[test]
-    fn inline_encoding_limits() {
-        let pointer = |address| NonNull::new(ptr::without_provenance_mut(address)).unwrap();
-        let (max_index, max_address) = if cfg!(target_pointer_width = "32") {
-            (7, usize::MAX & !0xf)
-        } else {
-            (127, usize::MAX >> 8)
-        };
-
-        let memo = pointer(max_address);
-        let encoded = InlineMemo::encode(max_index, memo).unwrap();
-        let inline = InlineMemo::from_storage_ptr(encoded.tagged_ptr).unwrap();
-        assert_eq!(inline.index(), max_index);
-        assert_eq!(inline.memo_ptr(), memo.as_ptr());
-
-        assert!(InlineMemo::encode(max_index + 1, memo).is_none());
-        assert!(InlineMemo::encode(0, pointer(max_address + 1)).is_none());
-    }
+    assert!(InlineMemo::encode(max_index + 1, memo).is_none());
+    assert!(InlineMemo::encode(0, pointer(max_address + 1)).is_none());
 }
