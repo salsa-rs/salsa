@@ -22,7 +22,7 @@ use crate::plumbing::{self, Jar, ZalsaLocal};
 use crate::revision::AtomicRevision;
 use crate::sync::{Arc, Mutex, max_parallelism};
 use crate::table::Slot;
-use crate::table::memo::{MemoTable, MemoTableTypes, MemoTableWithTypesMut};
+use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
@@ -858,26 +858,12 @@ where
             id: Id,
         ) {
             // SAFETY: The caller guarantees these are the types used for insertion.
-            let table = unsafe { memo_table_types.attach_memos_mut(memo_table) };
-
-            // `Database::salsa_event` is a user supplied callback which may panic
-            // in that case we need a drop guard to free the memo table
-            struct TableDropGuard<'a>(MemoTableWithTypesMut<'a>);
-
-            impl Drop for TableDropGuard<'_> {
-                fn drop(&mut self) {
-                    // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
-                    // to drop them.
-                    unsafe { self.0.drop() };
-                }
-            }
-
-            let mut table_guard = TableDropGuard(table);
+            let mut table = unsafe { memo_table_types.attach_memos_mut(memo_table) };
 
             // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
             // to drop them.
             unsafe {
-                table_guard.0.take_memos(|memo_ingredient_index, memo| {
+                table.take_memos(|memo_ingredient_index, memo| {
                     let ingredient_index =
                         zalsa.ingredient_index_for_memo(ingredient_index, memo_ingredient_index);
 
@@ -888,8 +874,6 @@ where
                     memo.remove_outputs(zalsa, executor);
                 })
             };
-
-            std::mem::forget(table_guard);
         }
 
         // SAFETY: The caller guarantees exclusive access to this slot's memos

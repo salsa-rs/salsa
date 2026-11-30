@@ -3,8 +3,10 @@
 use std::any::TypeId;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
+#[cfg(feature = "salsa_unstable")]
+use std::mem;
 use std::ops::Index;
-use std::{fmt, iter, mem};
+use std::{fmt, iter};
 
 use crossbeam_queue::SegQueue;
 use thin_vec::ThinVec;
@@ -20,7 +22,7 @@ use crate::revision::{AtomicRevision, OptionalAtomicRevision};
 use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
 use crate::sync::Arc;
-use crate::table::memo::{MemoTable, MemoTableTypes, MemoTableWithTypesMut};
+use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
@@ -812,25 +814,12 @@ where
     /// determines the size of the allocation to free.
     pub(crate) unsafe fn clear_memos(&self, zalsa: &Zalsa, memo_table: &mut MemoTable, id: Id) {
         // SAFETY: The caller guarantees these are the types used for insertion.
-        let table = unsafe { self.memo_table_types.attach_memos_mut(memo_table) };
-
-        // `Database::salsa_event` is a user supplied callback which may panic
-        // in that case we need a drop guard to free the memo table
-        struct TableDropGuard<'a>(MemoTableWithTypesMut<'a>);
-        impl Drop for TableDropGuard<'_> {
-            fn drop(&mut self) {
-                // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
-                // to drop them.
-                unsafe { self.0.drop() };
-            }
-        }
-
-        let mut table_guard = TableDropGuard(table);
+        let mut table = unsafe { self.memo_table_types.attach_memos_mut(memo_table) };
 
         // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
         // to drop them.
         unsafe {
-            table_guard.0.take_memos(|memo_ingredient_index, memo| {
+            table.take_memos(|memo_ingredient_index, memo| {
                 let ingredient_index =
                     zalsa.ingredient_index_for_memo(self.ingredient_index, memo_ingredient_index);
 
@@ -841,8 +830,6 @@ where
                 memo.remove_outputs(zalsa, executor);
             })
         };
-
-        mem::forget(table_guard);
     }
 
     /// Return reference to the field data ignoring dependency tracking.
