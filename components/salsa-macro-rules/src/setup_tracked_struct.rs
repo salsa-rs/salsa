@@ -374,7 +374,7 @@ macro_rules! setup_tracked_struct {
                         $Db: ?Sized + $zalsa::Database,
                     {
                         let zalsa = db.zalsa();
-                        let fields = $Configuration::ingredient_(zalsa).untracked_field(zalsa, self);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::untracked_field(zalsa, self);
                         $crate::return_mode_expression!(
                             $untracked_option,
                             $untracked_ty,
@@ -397,7 +397,7 @@ macro_rules! setup_tracked_struct {
                 {
                     $zalsa::with_attached_database(|db| {
                         let zalsa = db.zalsa();
-                        let fields = $Configuration::ingredient_(zalsa).leak_fields(zalsa, this);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::leak_fields(zalsa, this);
                         let mut f = f.debug_struct(stringify!($Struct));
                         let f = f.field("[salsa id]", &$zalsa::AsId::as_id(&this));
                         $(

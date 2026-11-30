@@ -746,14 +746,10 @@ where
 
     /// # Safety
     ///
-    /// `data` must be a valid pointer to a `Value<C>`
-    unsafe fn lock_fields(
-        &self,
-        data: *const Value<C>,
-        current_revision: Revision,
-    ) -> &C::Fields<'_> {
+    /// `data` must point to a live `Value<C>` in `zalsa`'s table.
+    unsafe fn lock_fields(zalsa: &Zalsa, data: *const Value<C>) -> &C::Fields<'_> {
         // SAFETY: `data` is a valid pointer
-        acquire_read_lock(unsafe { &(*data).updated_at }, current_revision);
+        acquire_read_lock(unsafe { &(*data).updated_at }, zalsa.current_revision());
         // SAFETY: `data` is valid, the read lock keeps its fields immutable,
         // and `Configuration` guarantees lifetime restoration is valid.
         unsafe { std::mem::transmute::<&C::Fields<'static>, &C::Fields<'_>>(&(*data).fields) }
@@ -847,15 +843,8 @@ where
 
     /// Return reference to the field data ignoring dependency tracking.
     /// Used for debugging.
-    pub fn leak_fields<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        s: C::Struct<'db>,
-    ) -> &'db C::Fields<'db> {
-        let id = AsId::as_id(&s);
-        let data = Self::data_raw(zalsa.table(), id);
-        // SAFETY: `data` is a valid pointer acquired from the table.
-        unsafe { self.lock_fields(data, zalsa.current_revision()) }
+    pub fn leak_fields<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
+        Self::untracked_field(zalsa, s)
     }
 
     /// Access to this tracked field.
@@ -874,7 +863,7 @@ where
         let data = Self::data_raw(zalsa.table(), id);
 
         // SAFETY: `data` is a valid pointer acquired from the table.
-        let fields = unsafe { self.lock_fields(data, zalsa.current_revision()) };
+        let fields = unsafe { Self::lock_fields(zalsa, data) };
 
         // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `revisions` will not be able to alias
         let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
@@ -893,11 +882,7 @@ where
     ///
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
-    pub fn untracked_field<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        s: C::Struct<'db>,
-    ) -> &'db C::Fields<'db> {
+    pub fn untracked_field<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
         let data = Self::data_raw(zalsa.table(), id);
 
@@ -905,7 +890,7 @@ where
         // as IDs that are reused increment their generation, invalidating any
         // dependent queries directly.
         // SAFETY: `data` is a valid pointer acquired from the table.
-        unsafe { self.lock_fields(data, zalsa.current_revision()) }
+        unsafe { Self::lock_fields(zalsa, data) }
     }
 
     /// Returns all data corresponding to the tracked struct.
