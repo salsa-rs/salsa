@@ -143,6 +143,10 @@ pub fn db(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// See [interned structs in the `salsa` crate documentation] for their identity and lifecycle.
 ///
+/// Adding `#[repr(Rust, packed)]` gives the generated handle byte alignment. This can reduce padding
+/// in enums and structs containing the handle, but reading the ID may require an unaligned load.
+/// The interned fields in the database retain their usual alignment.
+///
 /// # Options
 ///
 /// Options are comma-separated inside the attribute:
