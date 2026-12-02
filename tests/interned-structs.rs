@@ -80,6 +80,12 @@ struct InternedStringWithCustomId<'db> {
     data: String,
 }
 
+#[salsa::interned(debug)]
+#[repr(Rust, packed)]
+struct PackedString<'db> {
+    data: String,
+}
+
 #[salsa::interned(
     id = SalsaIdWrapper,
     unsafe(no_lifetime),
@@ -215,6 +221,24 @@ fn interning_with_custom_ids() {
     let s2_2 = InternedStringWithCustomId::new(&db, "World, ");
     assert_eq!(s1, s1_2);
     assert_eq!(s2, s2_2);
+}
+
+#[test]
+fn interning_with_packed_handles() {
+    // Place the handle one byte past an aligned address.
+    #[repr(C, align(8))]
+    struct Tagged<'db>(u8, PackedString<'db>);
+
+    assert_eq!(align_of::<PackedString<'_>>(), 1);
+    assert_eq!(std::mem::offset_of!(Tagged<'_>, 1), 1);
+
+    let db = salsa::DatabaseImpl::new();
+    let tagged = Tagged(0, PackedString::new(&db, "hello"));
+    assert_eq!(tagged.1, PackedString::new(&db, "hello"));
+    assert_eq!(tagged.1.data(&db), "hello");
+
+    let next = tagged.1.as_id().next_generation().unwrap();
+    assert_eq!(PackedString::from_id(next).as_id(), next);
 }
 
 #[test]

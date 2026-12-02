@@ -219,7 +219,9 @@ macro_rules! setup_interned_struct {
 
             impl< $($db_lt_arg)? > $zalsa::AsId for $Struct< $($db_lt_arg)? > {
                 fn as_id(&self) -> ::salsa::Id {
-                    self.0.as_id()
+                    // Copy the ID before borrowing it in case the handle is packed.
+                    let id = self.0;
+                    id.as_id()
                 }
             }
 
