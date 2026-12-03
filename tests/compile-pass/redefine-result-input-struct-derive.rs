@@ -6,7 +6,7 @@
 type Result<T> = std::result::Result<T, String>;
 
 #[salsa::tracked(returns(clone))]
-fn example_query(_db: &dyn salsa::Database) -> Result<()> {
+fn example_query(_db: &salsa::Storage) -> Result<()> {
     Ok(())
 }
 

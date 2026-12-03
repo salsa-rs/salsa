@@ -17,7 +17,7 @@ struct MyInput {
 
 #[test]
 fn required_field_durability() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::builder(true)
         .required_field_durability(Durability::HIGH)
@@ -29,7 +29,7 @@ fn required_field_durability() {
 
 #[test]
 fn optional_field_durability() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::builder(true)
         .optional_field(20)

@@ -8,7 +8,7 @@ use crate::ir::{
 
 // ANCHOR: parse_statements
 #[salsa::tracked(returns(copy))]
-pub fn parse_statements(db: &dyn crate::Db, source: SourceProgram) -> Program<'_> {
+pub fn parse_statements(db: &crate::CalcStorage, source: SourceProgram) -> Program<'_> {
     // Get the source text from the database
     let source_text = source.text(db);
 
@@ -60,7 +60,7 @@ pub fn parse_statements(db: &dyn crate::Db, source: SourceProgram) -> Program<'_
 /// is not changed apart from consuming whitespace. This allows them to be used to probe ahead
 /// and test the next token.
 struct Parser<'source, 'db> {
-    db: &'db dyn crate::Db,
+    db: &'db crate::CalcStorage,
     source_text: &'source str,
     position: usize,
 }
@@ -338,11 +338,10 @@ impl<'db> Parser<'_, 'db> {
 /// Returns the statements and the diagnostics generated.
 #[cfg(test)]
 fn parse_string(source_text: &str) -> String {
-    use salsa::Database;
+    use crate::db::CalcStorage;
 
-    use crate::db::CalcDatabaseImpl;
-
-    CalcDatabaseImpl::default().attach(|db| {
+    let db = &CalcStorage::default();
+    db.attach(|_| {
         // Create the source program
         let source_program = SourceProgram::new(db, source_text.to_string());
 

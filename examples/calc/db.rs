@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 #[salsa::db]
 #[derive(Clone)]
 #[cfg_attr(not(test), derive(Default))]
-pub struct CalcDatabaseImpl {
-    storage: salsa::Storage<Self>,
+pub struct CalcStorage {
+    storage: salsa::Storage,
 
     // The logs are only used for testing and demonstrating reuse:
     #[cfg(test)]
@@ -14,7 +14,7 @@ pub struct CalcDatabaseImpl {
 }
 
 #[cfg(test)]
-impl Default for CalcDatabaseImpl {
+impl Default for CalcStorage {
     fn default() -> Self {
         let logs = <Arc<Mutex<Option<Vec<String>>>>>::default();
         Self {
@@ -37,7 +37,7 @@ impl Default for CalcDatabaseImpl {
 }
 // ANCHOR_END: db_struct
 
-impl CalcDatabaseImpl {
+impl CalcStorage {
     /// Enable logging of each salsa event.
     #[cfg(test)]
     pub fn enable_logging(&self) {
@@ -58,8 +58,3 @@ impl CalcDatabaseImpl {
         }
     }
 }
-
-// ANCHOR: db_impl
-#[salsa::db]
-impl salsa::Database for CalcDatabaseImpl {}
-// ANCHOR_END: db_impl

@@ -1,7 +1,5 @@
 #![cfg(feature = "inventory")]
 
-use salsa::Database;
-
 #[salsa::input]
 struct Input {
     #[returns(copy)]
@@ -9,13 +7,13 @@ struct Input {
 }
 
 #[salsa::tracked(returns(ref))]
-fn test(db: &dyn salsa::Database, input: Input) -> Vec<String> {
+fn test(db: &salsa::Storage, input: Input) -> Vec<String> {
     (0..input.number(db)).map(|i| format!("test {i}")).collect()
 }
 
 #[test]
 fn invoke() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let input = Input::new(db, 3);
         let x: &Vec<String> = test(db, input);
         expect_test::expect![[r#"

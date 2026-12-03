@@ -17,7 +17,7 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyTracked<'db> {
+fn tracked_fn<'db>(db: &'db salsa::Storage, input: MyInput) -> MyTracked<'db> {
     let t = MyTracked::new(db, input.field(db) * 2);
     if input.field(db) != 0 {
         tracked_fn_extra::specify(db, t, 2222);
@@ -26,13 +26,13 @@ fn tracked_fn<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyTracked<'d
 }
 
 #[salsa::tracked(returns(copy), specify)]
-fn tracked_fn_extra<'db>(_db: &'db dyn salsa::Database, _input: MyTracked<'db>) -> u32 {
+fn tracked_fn_extra<'db>(_db: &'db salsa::Storage, _input: MyTracked<'db>) -> u32 {
     0
 }
 
 #[test]
 fn execute_when_specified() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     let tracked = tracked_fn(&db, input);
     assert_eq!(tracked.field(&db), 44);
@@ -41,7 +41,7 @@ fn execute_when_specified() {
 
 #[test]
 fn execute_when_not_specified() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 0);
     let tracked = tracked_fn(&db, input);
     assert_eq!(tracked.field(&db), 0);

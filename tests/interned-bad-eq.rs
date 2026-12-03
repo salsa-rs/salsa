@@ -2,8 +2,8 @@
 
 //! Equality that ignores an interned value can leave a caller holding an unvalidated ID.
 
+use salsa::Setter;
 use salsa::plumbing::AsId;
-use salsa::{Database, Setter};
 
 #[salsa::input]
 struct Input {
@@ -31,7 +31,7 @@ impl PartialEq for Wrapper<'_> {
 #[test]
 #[should_panic(expected = "was not interned in the latest revision for its durability")]
 fn bad_equality_cannot_expose_unvalidated_interned_data() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, 0);
     let a = consumer(&db, input);
     assert_eq!(a.value(&db), 0);
@@ -50,12 +50,12 @@ fn bad_equality_cannot_expose_unvalidated_interned_data() {
 }
 
 #[salsa::tracked(returns(copy))]
-fn consumer<'db>(db: &'db dyn Database, input: Input) -> Value<'db> {
+fn consumer<'db>(db: &'db salsa::Storage, input: Input) -> Value<'db> {
     producer(db, input).value
 }
 
 #[salsa::tracked(returns(copy))]
-fn producer<'db>(db: &'db dyn Database, input: Input) -> Wrapper<'db> {
+fn producer<'db>(db: &'db salsa::Storage, input: Input) -> Wrapper<'db> {
     Wrapper {
         value: Value::new(db, input.value(db)),
     }

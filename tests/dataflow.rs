@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::iter::IntoIterator;
 
-use salsa::{Database as Db, Setter};
+use salsa::Setter;
 
 /// A Use of a symbol.
 #[salsa::input]
@@ -53,7 +53,7 @@ impl Type {
 }
 
 #[salsa::tracked(returns(clone), cycle_fn=use_cycle_recover, cycle_initial=use_cycle_initial)]
-fn infer_use(db: &dyn Db, u: Use) -> Type {
+fn infer_use(db: &salsa::Storage, u: Use) -> Type {
     let defs = u.reaching_definitions(db);
     match defs[..] {
         [] => Type::Bottom,
@@ -63,7 +63,7 @@ fn infer_use(db: &dyn Db, u: Use) -> Type {
 }
 
 #[salsa::tracked(returns(clone), cycle_fn=def_cycle_recover, cycle_initial=def_cycle_initial)]
-fn infer_definition(db: &dyn Db, def: Definition) -> Type {
+fn infer_definition(db: &salsa::Storage, def: Definition) -> Type {
     let increment_ty = Type::Values(Box::from([def.increment(db)]));
     if let Some(base) = def.base(db) {
         let base_ty = infer_use(db, base);
@@ -74,7 +74,7 @@ fn infer_definition(db: &dyn Db, def: Definition) -> Type {
 }
 
 fn def_cycle_initial(
-    _db: &dyn Db,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Type>,
     _def: Definition,
@@ -83,7 +83,7 @@ fn def_cycle_initial(
 }
 
 fn def_cycle_recover(
-    _db: &dyn Db,
+    _db: &salsa::Storage,
     cycle: &salsa::Cycle,
     last_provisional_value: &Type,
     value: Type,
@@ -97,7 +97,7 @@ fn def_cycle_recover(
 }
 
 fn use_cycle_initial(
-    _db: &dyn Db,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Type>,
     _use: Use,
@@ -106,7 +106,7 @@ fn use_cycle_initial(
 }
 
 fn use_cycle_recover(
-    _db: &dyn Db,
+    _db: &salsa::Storage,
     cycle: &salsa::Cycle,
     last_provisional_value: &Type,
     value: Type,
@@ -152,7 +152,7 @@ fn add(a: &Type, b: &Type) -> Type {
 /// x = 1
 #[test]
 fn simple() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let def = Definition::new(&db, None, 1);
     let u = Use::new(&db, vec![def]);
@@ -165,7 +165,7 @@ fn simple() {
 /// x = 1 if flag else 2
 #[test]
 fn union() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let def1 = Definition::new(&db, None, 1);
     let def2 = Definition::new(&db, None, 2);
@@ -179,7 +179,7 @@ fn union() {
 /// x = 1 if flag else 2; y = x + 1
 #[test]
 fn union_add() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let x1 = Definition::new(&db, None, 1);
     let x2 = Definition::new(&db, None, 2);
@@ -195,7 +195,7 @@ fn union_add() {
 /// x = 1; loop { x = x + 0 }
 #[test]
 fn cycle_converges_then_diverges() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let def1 = Definition::new(&db, None, 1);
     let def2 = Definition::new(&db, None, 0);
@@ -218,7 +218,7 @@ fn cycle_converges_then_diverges() {
 /// x = 1; loop { x = x + 1 }
 #[test]
 fn cycle_diverges_then_converges() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let def1 = Definition::new(&db, None, 1);
     let def2 = Definition::new(&db, None, 1);
@@ -240,7 +240,7 @@ fn cycle_diverges_then_converges() {
 /// x = 0; y = 0; loop { x = y + 0; y = x + 0 }
 #[test_log::test]
 fn multi_symbol_cycle_converges_then_diverges() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let defx0 = Definition::new(&db, None, 0);
     let defy0 = Definition::new(&db, None, 0);

@@ -21,7 +21,7 @@ struct List {
 struct Integers(u32);
 
 #[salsa::tracked(returns(copy))]
-fn compute(db: &dyn salsa::Database, input: List) {
+fn compute(db: &salsa::Storage, input: List) {
     eprintln!(
         "{:?}(value={:?}, next={:?})",
         input,
@@ -43,7 +43,7 @@ fn compute(db: &dyn salsa::Database, input: List) {
 
 #[test]
 fn test1() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let l0 = List::new(&db, 1, None);
     let l1 = List::new(&db, 10, Some(l0));

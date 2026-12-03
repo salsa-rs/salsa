@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 use expect_test::expect;
 use salsa::Setter;
 
@@ -17,13 +17,13 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn final_result_depends_on_x(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn final_result_depends_on_x(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("final_result_depends_on_x({input:?})"));
     intermediate_result(db, input).x(db) * 2
 }
 
 #[salsa::tracked(returns(copy))]
-fn final_result_depends_on_y(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn final_result_depends_on_y(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("final_result_depends_on_y({input:?})"));
     intermediate_result(db, input).y(db) * 2
 }
@@ -39,7 +39,7 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn intermediate_result(db: &dyn LogDatabase, input: MyInput) -> MyTracked<'_> {
+fn intermediate_result(db: &HasLogger, input: MyInput) -> MyTracked<'_> {
     MyTracked::new(db, input.field(db).div_ceil(2), input.field(db) / 2)
 }
 

@@ -3,18 +3,18 @@
 //! Calling back into the same cycle from your cycle initial function will trigger another cycle.
 
 #[salsa::tracked(returns(copy))]
-fn initial_value(db: &dyn salsa::Database) -> u32 {
+fn initial_value(db: &salsa::Storage) -> u32 {
     query(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query(db: &dyn salsa::Database) -> u32 {
+fn query(db: &salsa::Storage) -> u32 {
     let val = query(db);
     if val < 5 { val + 1 } else { val }
 }
 
 fn cycle_initial(
-    db: &dyn salsa::Database,
+    db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
 ) -> u32 {
@@ -24,7 +24,7 @@ fn cycle_initial(
 #[test_log::test]
 #[should_panic(expected = "dependency graph cycle")]
 fn the_test() {
-    let db = salsa::DatabaseImpl::default();
+    let db = salsa::Storage::default();
 
     query(&db);
 }

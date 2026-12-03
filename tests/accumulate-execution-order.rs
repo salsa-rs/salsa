@@ -6,7 +6,7 @@
 mod common;
 
 use expect_test::expect;
-use salsa::{Accumulator, Database};
+use salsa::Accumulator;
 use test_log::test;
 
 #[salsa::accumulator]
@@ -14,12 +14,12 @@ use test_log::test;
 struct Log(#[allow(dead_code)] String);
 
 #[salsa::tracked(returns(copy))]
-fn push_logs(db: &dyn Database) {
+fn push_logs(db: &salsa::Storage) {
     push_a_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_a_logs(db: &dyn Database) {
+fn push_a_logs(db: &salsa::Storage) {
     Log("log a".to_string()).accumulate(db);
     push_b_logs(db);
     push_c_logs(db);
@@ -27,24 +27,24 @@ fn push_a_logs(db: &dyn Database) {
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_b_logs(db: &dyn Database) {
+fn push_b_logs(db: &salsa::Storage) {
     Log("log b".to_string()).accumulate(db);
     push_d_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_c_logs(db: &dyn Database) {
+fn push_c_logs(db: &salsa::Storage) {
     Log("log c".to_string()).accumulate(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_d_logs(db: &dyn Database) {
+fn push_d_logs(db: &salsa::Storage) {
     Log("log d".to_string()).accumulate(db);
 }
 
 #[test]
 fn accumulate_execution_order() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let logs = push_logs::accumulated::<Log>(db);
         // Check that we get logs in execution order
         expect![[r#"

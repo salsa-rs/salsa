@@ -4,7 +4,6 @@
 
 use std::panic::UnwindSafe;
 
-use salsa::Database;
 use test_log::test;
 
 #[salsa::input]
@@ -24,7 +23,7 @@ struct MyInterned<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn test(db: &dyn Database, input: MyInput) {
+fn test(db: &salsa::Storage, input: MyInput) {
     let input = is_send(is_sync(input));
     let interned = is_send(is_sync(MyInterned::new(db, input.field(db).clone())));
     let _tracked_struct = is_send(is_sync(MyTracked::new(db, interned)));
@@ -44,10 +43,8 @@ fn is_unwind_safe<T: UnwindSafe>(t: T) -> T {
 
 #[test]
 fn execute() {
-    let db = is_send(salsa::DatabaseImpl::new());
-    let _handle = is_send(is_sync(is_unwind_safe(
-        db.storage().clone().into_zalsa_handle(),
-    )));
+    let db = is_send(salsa::Storage::default());
+    let _handle = is_send(is_sync(is_unwind_safe(db.clone().into_zalsa_handle())));
     let input = MyInput::new(&db, "Hello".to_string());
     test(&db, input);
 }

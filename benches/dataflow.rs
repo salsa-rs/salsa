@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::iter::IntoIterator;
 
-use salsa::{Database as Db, Setter};
+use salsa::{Setter, Storage};
 
 fn main() {
     divan::main();
@@ -56,7 +56,7 @@ impl Type {
 }
 
 #[salsa::tracked(returns(clone), cycle_fn=use_cycle_recover, cycle_initial=use_cycle_initial)]
-fn infer_use(db: &dyn Db, u: Use) -> Type {
+fn infer_use(db: &Storage, u: Use) -> Type {
     let defs = u.reaching_definitions(db);
     match defs[..] {
         [] => Type::Bottom,
@@ -66,7 +66,7 @@ fn infer_use(db: &dyn Db, u: Use) -> Type {
 }
 
 #[salsa::tracked(returns(clone), cycle_fn=def_cycle_recover, cycle_initial=def_cycle_initial)]
-fn infer_definition(db: &dyn Db, def: Definition) -> Type {
+fn infer_definition(db: &Storage, def: Definition) -> Type {
     let increment_ty = Type::Values(Box::from([def.increment(db)]));
     if let Some(base) = def.base(db) {
         let base_ty = infer_use(db, base);
@@ -77,7 +77,7 @@ fn infer_definition(db: &dyn Db, def: Definition) -> Type {
 }
 
 fn def_cycle_initial(
-    _db: &dyn Db,
+    _db: &Storage,
     _id: salsa::Id,
     last_provisional_value: Option<&Type>,
     _def: Definition,
@@ -86,7 +86,7 @@ fn def_cycle_initial(
 }
 
 fn def_cycle_recover(
-    _db: &dyn Db,
+    _db: &Storage,
     cycle: &salsa::Cycle,
     _last_provisional_value: &Type,
     value: Type,
@@ -96,7 +96,7 @@ fn def_cycle_recover(
 }
 
 fn use_cycle_initial(
-    _db: &dyn Db,
+    _db: &Storage,
     _id: salsa::Id,
     last_provisional_value: Option<&Type>,
     _use: Use,
@@ -105,7 +105,7 @@ fn use_cycle_initial(
 }
 
 fn use_cycle_recover(
-    _db: &dyn Db,
+    _db: &Storage,
     cycle: &salsa::Cycle,
     _last_provisional_value: &Type,
     value: Type,
@@ -148,7 +148,7 @@ fn add(a: &Type, b: &Type) -> Type {
 fn converge_diverge(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let mut db = salsa::DatabaseImpl::new();
+            let mut db = Storage::default();
 
             let defx0 = Definition::new(&db, None, 0);
             let defy0 = Definition::new(&db, None, 0);
@@ -194,7 +194,7 @@ fn converge_diverge(bencher: divan::Bencher) {
 fn converge_diverge_nested(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let mut db = salsa::DatabaseImpl::new();
+            let mut db = Storage::default();
 
             let def_x0 = Definition::new(&db, None, 0);
             let def_x1 = Definition::new(&db, None, 0);

@@ -6,8 +6,8 @@
 //! * Thread 2: `b`
 //! * Thread 3: `d` -> `c`
 //! * Thread 4: `e` -> `c`
+use crate::KnobsDatabase;
 use crate::sync::thread;
-use crate::{Knobs, KnobsDatabase};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -16,18 +16,18 @@ const MIN: CycleValue = CycleValue(0);
 const MAX: CycleValue = CycleValue(3);
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_a(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_a(db: &KnobsDatabase) -> CycleValue {
     query_b(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_b(db: &KnobsDatabase) -> CycleValue {
     let c_value = query_c(db);
     CycleValue(c_value.0 + 1).min(MAX)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_c(db: &KnobsDatabase) -> CycleValue {
     let d_value = query_d(db);
     let e_value = query_e(db);
     let b_value = query_b(db);
@@ -37,17 +37,17 @@ fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_d(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_d(db: &KnobsDatabase) -> CycleValue {
     query_c(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_e(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_e(db: &KnobsDatabase) -> CycleValue {
     query_c(db)
 }
 
 fn initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {
@@ -58,7 +58,7 @@ fn initial(
 fn the_test() {
     crate::sync::check(|| {
         tracing::debug!("Starting new run");
-        let db_t1 = Knobs::default();
+        let db_t1 = KnobsDatabase::default();
         let db_t2 = db_t1.clone();
         let db_t3 = db_t1.clone();
         let db_t4 = db_t1.clone();

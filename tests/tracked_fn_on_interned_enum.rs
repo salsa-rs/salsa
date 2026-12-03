@@ -38,7 +38,7 @@ enum EnumOfEnum<'db> {
 }
 
 #[salsa::tracked(returns(clone))]
-fn tracked_fn<'db>(db: &'db dyn salsa::Database, enum_: Enum<'db>) -> String {
+fn tracked_fn<'db>(db: &'db salsa::Storage, enum_: Enum<'db>) -> String {
     match enum_ {
         Enum::Name(name) => name.name(db).clone(),
         Enum::NameAndAge(name_and_age) => name_and_age.name_and_age(db).clone(),
@@ -47,7 +47,7 @@ fn tracked_fn<'db>(db: &'db dyn salsa::Database, enum_: Enum<'db>) -> String {
 }
 
 #[salsa::tracked(returns(clone))]
-fn tracked_fn2<'db>(db: &'db dyn salsa::Database, enum_: EnumOfEnum<'db>) -> String {
+fn tracked_fn2<'db>(db: &'db salsa::Storage, enum_: EnumOfEnum<'db>) -> String {
     match enum_ {
         EnumOfEnum::Enum(enum_) => tracked_fn(db, enum_),
         EnumOfEnum::Input(input) => input.value(db).clone(),
@@ -56,7 +56,7 @@ fn tracked_fn2<'db>(db: &'db dyn salsa::Database, enum_: EnumOfEnum<'db>) -> Str
 
 #[test]
 fn execute() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let name = Name::new(&db, "Salsa".to_string());
     let name_and_age = NameAndAge::new(&db, "Salsa 3".to_string());
     let age = Age::new(&db, 123);

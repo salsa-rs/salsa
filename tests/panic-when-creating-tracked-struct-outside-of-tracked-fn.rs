@@ -14,6 +14,6 @@ struct MyTracked<'db> {
     expected = "cannot create a tracked struct disambiguator outside of a tracked function"
 )]
 fn execute() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     MyTracked::new(&db, 0);
 }

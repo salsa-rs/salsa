@@ -17,9 +17,9 @@
 //! dependencies, validation can reuse both results and the log stays empty. Without flattening,
 //! the returned value is still `42`, but the log contains `outer` and `inner`, failing the assertion.
 
-use salsa::{Database, Durability};
+use salsa::Durability;
 
-use crate::common::LogDatabase;
+use crate::common::HasLogger;
 
 mod common;
 
@@ -30,7 +30,7 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, input: Input| input.value(db))]
-fn outer(db: &dyn LogDatabase, input: Input) -> u32 {
+fn outer(db: &HasLogger, input: Input) -> u32 {
     db.push_log("outer".to_owned());
     // Establish a provisional value before entering the inner cycle.
     outer(db, input);
@@ -38,7 +38,7 @@ fn outer(db: &dyn LogDatabase, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, input| outer(db, input))]
-fn inner(db: &dyn LogDatabase, input: Input) -> u32 {
+fn inner(db: &HasLogger, input: Input) -> u32 {
     db.push_log("inner".to_owned());
     inner(db, input)
 }

@@ -22,7 +22,7 @@ const OFFSET_B: u32 = 0b1000;
 // Signal 2: T2 has entered `query_b`
 
 #[salsa::tracked(returns(copy), cycle_result=cycle_result_a)]
-fn query_a(db: &dyn KnobsDatabase) -> u32 {
+fn query_a(db: &KnobsDatabase) -> u32 {
     db.signal(1);
 
     // Wait for Thread T2 to enter `query_b` before we continue.
@@ -32,7 +32,7 @@ fn query_a(db: &dyn KnobsDatabase) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_result=cycle_result_b)]
-fn query_b(db: &dyn KnobsDatabase) -> u32 {
+fn query_b(db: &KnobsDatabase) -> u32 {
     // Wait for Thread T1 to enter `query_a` before we continue.
     db.wait_for(1);
 
@@ -41,22 +41,22 @@ fn query_b(db: &dyn KnobsDatabase) -> u32 {
     query_a(db) | OFFSET_B
 }
 
-fn cycle_result_a(_db: &dyn KnobsDatabase, _id: salsa::Id) -> u32 {
+fn cycle_result_a(_db: &KnobsDatabase, _id: salsa::Id) -> u32 {
     FALLBACK_A
 }
 
-fn cycle_result_b(_db: &dyn KnobsDatabase, _id: salsa::Id) -> u32 {
+fn cycle_result_b(_db: &KnobsDatabase, _id: salsa::Id) -> u32 {
     FALLBACK_B
 }
 
 #[test_log::test]
 fn the_test() {
-    use crate::Knobs;
+    use crate::KnobsDatabase;
     use crate::sync::thread;
 
     crate::sync::check(|| {
         tracing::debug!("Starting new run");
-        let db_t1 = Knobs::default();
+        let db_t1 = KnobsDatabase::default();
         let db_t2 = db_t1.clone();
 
         let t1 = thread::spawn(move || {

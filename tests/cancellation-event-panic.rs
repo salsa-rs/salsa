@@ -4,11 +4,11 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use salsa::{Database, Setter, Storage};
+use salsa::{Setter, Storage};
 
 #[salsa::db]
 struct TestDatabase {
-    storage: Storage<Self>,
+    storage: Storage,
 }
 
 impl Default for TestDatabase {
@@ -26,9 +26,6 @@ impl Default for TestDatabase {
     }
 }
 
-#[salsa::db]
-impl Database for TestDatabase {}
-
 #[salsa::input]
 struct Input {
     #[returns(copy)]
@@ -36,7 +33,7 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy))]
-fn read(db: &dyn Database, input: Input) -> u32 {
+fn read(db: &TestDatabase, input: Input) -> u32 {
     input.value(db)
 }
 

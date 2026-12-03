@@ -11,7 +11,7 @@ struct NonPersistedInput {
 }
 
 #[salsa::tracked(returns(copy), persist)]
-fn query(db: &dyn salsa::Database) -> usize {
+fn query(db: &salsa::Storage) -> usize {
     NonPersistedInput::get(db).value(db)
 }
 
@@ -24,6 +24,5 @@ fn never_change_dependency_must_be_persistable() {
         .new(&db);
     query(&db);
 
-    let _serialized =
-        serde_json::to_string_pretty(&<dyn salsa::Database>::as_serialize(&mut db)).unwrap();
+    let _serialized = serde_json::to_string_pretty(&salsa::Storage::as_serialize(&mut db)).unwrap();
 }

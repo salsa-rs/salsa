@@ -1,7 +1,7 @@
 #![cfg(feature = "inventory")]
 
 use expect_test::expect;
-use salsa::{Backtrace, Database, DatabaseImpl};
+use salsa::{Backtrace, Storage};
 use test_log::test;
 
 #[salsa::input(debug)]
@@ -11,27 +11,27 @@ struct Thing {
 }
 
 #[salsa::tracked(returns(clone))]
-fn query_a(db: &dyn Database, thing: Thing) -> String {
+fn query_a(db: &salsa::Storage, thing: Thing) -> String {
     query_b(db, thing)
 }
 
 #[salsa::tracked(returns(clone))]
-fn query_b(db: &dyn Database, thing: Thing) -> String {
+fn query_b(db: &salsa::Storage, thing: Thing) -> String {
     query_c(db, thing)
 }
 
 #[salsa::tracked(returns(clone))]
-fn query_c(db: &dyn Database, thing: Thing) -> String {
+fn query_c(db: &salsa::Storage, thing: Thing) -> String {
     query_d(db, thing)
 }
 
 #[salsa::tracked(returns(clone))]
-fn query_d(db: &dyn Database, thing: Thing) -> String {
+fn query_d(db: &salsa::Storage, thing: Thing) -> String {
     query_e(db, thing)
 }
 
 #[salsa::tracked(returns(clone))]
-fn query_e(db: &dyn Database, thing: Thing) -> String {
+fn query_e(db: &salsa::Storage, thing: Thing) -> String {
     if thing.detailed(db) {
         format!("{:#}", Backtrace::capture().unwrap())
     } else {
@@ -39,12 +39,12 @@ fn query_e(db: &dyn Database, thing: Thing) -> String {
     }
 }
 #[salsa::tracked(returns(clone))]
-fn query_f(db: &dyn Database, thing: Thing) -> String {
+fn query_f(db: &salsa::Storage, thing: Thing) -> String {
     query_cycle(db, thing)
 }
 
 #[salsa::tracked(returns(clone), cycle_initial=cycle_initial)]
-fn query_cycle(db: &dyn Database, thing: Thing) -> String {
+fn query_cycle(db: &salsa::Storage, thing: Thing) -> String {
     let backtrace = query_cycle(db, thing);
     if backtrace.is_empty() {
         query_e(db, thing)
@@ -54,7 +54,7 @@ fn query_cycle(db: &dyn Database, thing: Thing) -> String {
 }
 
 fn cycle_initial(
-    _db: &dyn salsa::Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&String>,
     _thing: Thing,
@@ -64,7 +64,7 @@ fn cycle_initial(
 
 #[test]
 fn backtrace_works() {
-    let db = DatabaseImpl::default();
+    let db = Storage::default();
 
     let backtrace = query_a(&db, Thing::new(&db, false)).replace("\\", "/");
     expect![[r#"

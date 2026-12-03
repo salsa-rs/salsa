@@ -6,9 +6,9 @@
 
 mod common;
 
-use common::{LogDatabase, Logger};
+use common::{HasLogger, Logger};
 use expect_test::expect;
-use salsa::{Database, DatabaseImpl, Durability, Event, EventKind};
+use salsa::{Durability, Event, EventKind, Storage};
 
 #[salsa::input]
 struct MyInput {
@@ -17,7 +17,7 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn(db: &dyn Database, input: MyInput) -> u32 {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> u32 {
     input.field(db) * 2
 }
 

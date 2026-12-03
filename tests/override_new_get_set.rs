@@ -9,9 +9,6 @@ use std::fmt::Display;
 
 use salsa::Setter;
 
-#[salsa::db]
-trait Db: salsa::Database {}
-
 #[salsa::input(constructor = from_string)]
 struct MyInput {
     #[get(text)]
@@ -20,15 +17,15 @@ struct MyInput {
 }
 
 impl MyInput {
-    pub fn new(db: &mut dyn Db, s: impl Display) -> MyInput {
+    pub fn new(db: &mut salsa::Storage, s: impl Display) -> MyInput {
         MyInput::from_string(db, s.to_string())
     }
 
-    pub fn field(self, db: &dyn Db) -> String {
+    pub fn field(self, db: &salsa::Storage) -> String {
         self.text(db).clone()
     }
 
-    pub fn set_field(self, db: &mut dyn Db, id: String) {
+    pub fn set_field(self, db: &mut salsa::Storage, id: String) {
         self.set_text(db).to(id);
     }
 }
@@ -41,11 +38,11 @@ struct MyInterned<'db> {
 }
 
 impl<'db> MyInterned<'db> {
-    pub fn new(db: &'db dyn Db, s: impl Display) -> MyInterned<'db> {
+    pub fn new(db: &'db salsa::Storage, s: impl Display) -> MyInterned<'db> {
         MyInterned::from_string(db, s.to_string())
     }
 
-    pub fn field(self, db: &'db dyn Db) -> &str {
+    pub fn field(self, db: &'db salsa::Storage) -> &str {
         &self.text(db)
     }
 }
@@ -57,16 +54,16 @@ struct MyTracked<'db> {
 }
 
 impl<'db> MyTracked<'db> {
-    pub fn new(db: &'db dyn Db, s: impl Display) -> MyTracked<'db> {
+    pub fn new(db: &'db salsa::Storage, s: impl Display) -> MyTracked<'db> {
         MyTracked::from_string(db, s.to_string())
     }
 
-    pub fn field(self, db: &'db dyn Db) -> String {
+    pub fn field(self, db: &'db salsa::Storage) -> String {
         self.text(db).clone()
     }
 }
 
 #[test]
 fn execute() {
-    salsa::DatabaseImpl::new();
+    salsa::Storage::default();
 }

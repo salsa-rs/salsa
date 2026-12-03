@@ -12,13 +12,13 @@ struct Other {
 #[salsa::tracked]
 impl Things<'_> {
     #[salsa::tracked]
-    pub fn implicit(db: &dyn salsa::Database, _: Other<'_>) -> Things<'_> {
+    pub fn implicit(db: &salsa::Storage, _: Other<'_>) -> Things<'_> {
         _ = db;
         todo!()
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn implicit2(db: &dyn salsa::Database, _: Other<'_>) -> Things<'_> {
+    pub fn implicit2(db: &salsa::Storage, _: Other<'_>) -> Things<'_> {
         _ = db;
         todo!()
     }
@@ -27,37 +27,37 @@ impl Things<'_> {
 #[salsa::tracked]
 impl<'db> Things<'db> {
     #[salsa::tracked]
-    pub fn explicit(db: &'db dyn salsa::Database, _: Other<'db>) -> Things<'db> {
+    pub fn explicit(db: &'db salsa::Storage, _: Other<'db>) -> Things<'db> {
         _ = db;
         todo!()
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn explicit2(db: &'db dyn salsa::Database, _: Other<'db>) -> Things<'db> {
+    pub fn explicit2(db: &'db salsa::Storage, _: Other<'db>) -> Things<'db> {
         _ = db;
         todo!()
     }
 
     #[salsa::tracked]
-    pub fn implicit3(db: &dyn salsa::Database, _: Other<'_>) -> Things<'_> {
+    pub fn implicit3(db: &salsa::Storage, _: Other<'_>) -> Things<'_> {
         _ = db;
         todo!()
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn implicit4(db: &dyn salsa::Database, _: Other<'_>) -> Things<'_> {
+    pub fn implicit4(db: &salsa::Storage, _: Other<'_>) -> Things<'_> {
         _ = db;
         todo!()
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn static_value(db: &dyn salsa::Database) -> &'static str {
+    pub fn static_value(db: &salsa::Storage) -> &'static str {
         _ = db;
         "test"
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn static_value2(db: &dyn salsa::Database) -> &'static str {
+    pub fn static_value2(db: &salsa::Storage) -> &'static str {
         _ = db;
         "test"
     }
@@ -68,8 +68,8 @@ impl<'a> Things<'a> {
     // The body refers to the impl's lifetime by name; the generated signature
     // must keep using that same name.
     #[salsa::tracked(returns(copy))]
-    fn body_annotation(db: &'a dyn salsa::Database) -> u32 {
-        let _: &'a dyn salsa::Database = db;
+    fn body_annotation(db: &'a salsa::Storage) -> u32 {
+        let _: &'a salsa::Storage = db;
         0
     }
 
@@ -77,7 +77,7 @@ impl<'a> Things<'a> {
     // lifetime must not be renamed into the binder. `no_eq` avoids comparing fn
     // pointers (which is unpredictable and only incidental to this test).
     #[salsa::tracked(returns(copy), no_eq, unsafe(non_salsa_values))]
-    fn hrtb(db: &'a dyn salsa::Database) -> for<'db> fn(&'a (), &'db ()) {
+    fn hrtb(db: &'a salsa::Storage) -> for<'db> fn(&'a (), &'db ()) {
         _ = db;
         unimplemented!()
     }
@@ -85,7 +85,7 @@ impl<'a> Things<'a> {
     // An elided, independent input lifetime (`Other<'_>`) must be tied to the db
     // lifetime on the outer signature so the call to the inner fn type-checks.
     #[salsa::tracked(returns(copy))]
-    fn named_return(db: &'a dyn salsa::Database, other: Other<'_>) -> Things<'a> {
+    fn named_return(db: &'a salsa::Storage, other: Other<'_>) -> Things<'a> {
         _ = (db, other);
         unimplemented!()
     }

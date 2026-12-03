@@ -1,5 +1,5 @@
+use crate::KnobsDatabase;
 use crate::sync::thread;
-use crate::{Knobs, KnobsDatabase};
 
 #[salsa::input]
 struct Input {
@@ -8,14 +8,14 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_a(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn query_a(db: &KnobsDatabase, input: Input) -> u32 {
     db.signal(1);
     db.wait_for(2);
     input.value(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_b(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn query_b(db: &KnobsDatabase, input: Input) -> u32 {
     db.wait_for(1);
     db.signal(2);
     input.value(db)
@@ -24,7 +24,7 @@ fn query_b(db: &dyn KnobsDatabase, input: Input) -> u32 {
 #[test_log::test]
 fn concurrent_first_insert() {
     crate::sync::check(|| {
-        let db_a = Knobs::default();
+        let db_a = KnobsDatabase::default();
         let input = Input::new(&db_a, 42);
         let db_b = db_a.clone();
 

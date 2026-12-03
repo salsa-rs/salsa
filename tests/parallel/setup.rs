@@ -1,28 +1,17 @@
 #![allow(dead_code)]
 
-use salsa::{Database, Storage};
+use salsa::Storage;
 
 use super::signal::Signal;
 use super::sync::Arc;
 use super::sync::atomic::{AtomicUsize, Ordering};
 
-/// Various "knobs" and utilities used by tests to force
-/// a certain behavior.
-#[salsa::db]
-pub(crate) trait KnobsDatabase: Database {
-    /// Signal that we are entering stage `stage`.
-    fn signal(&self, stage: usize);
-
-    /// Wait until we reach stage `stage` (no-op if we have already reached that stage).
-    fn wait_for(&self, stage: usize);
-}
-
 /// A database containing various "knobs" that can be used to customize how the queries
 /// behave on one specific thread. Note that this state is
 /// intentionally thread-local (apart from `signal`).
 #[salsa::db]
-pub(crate) struct Knobs {
-    storage: salsa::Storage<Self>,
+pub(crate) struct KnobsDatabase {
+    storage: salsa::Storage,
 
     /// A kind of flexible barrier used to coordinate execution across
     /// threads to ensure we reach various weird states.
@@ -35,7 +24,7 @@ pub(crate) struct Knobs {
     signal_on_did_cancel: Arc<AtomicUsize>,
 }
 
-impl Knobs {
+impl KnobsDatabase {
     pub fn signal_on_did_cancel(&self, stage: usize) {
         self.signal_on_did_cancel.store(stage, Ordering::Release);
     }
@@ -45,7 +34,7 @@ impl Knobs {
     }
 }
 
-impl Clone for Knobs {
+impl Clone for KnobsDatabase {
     #[track_caller]
     fn clone(&self) -> Self {
         // To avoid mistakes, check that when we clone, we haven't customized this behavior yet
@@ -60,7 +49,7 @@ impl Clone for Knobs {
     }
 }
 
-impl Default for Knobs {
+impl Default for KnobsDatabase {
     fn default() -> Self {
         let signal = <Arc<Signal>>::default();
         let signal_on_will_block = Arc::new(AtomicUsize::new(0));
@@ -88,16 +77,14 @@ impl Default for Knobs {
     }
 }
 
-#[salsa::db]
-impl salsa::Database for Knobs {}
-
-#[salsa::db]
-impl KnobsDatabase for Knobs {
-    fn signal(&self, stage: usize) {
+impl KnobsDatabase {
+    /// Signal that we are entering stage `stage`.
+    pub(crate) fn signal(&self, stage: usize) {
         self.signal.signal(stage);
     }
 
-    fn wait_for(&self, stage: usize) {
+    /// Wait until we reach stage `stage` (no-op if we have already reached that stage).
+    pub(crate) fn wait_for(&self, stage: usize) {
         self.signal.wait_for(stage);
     }
 }

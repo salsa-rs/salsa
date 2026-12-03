@@ -39,7 +39,7 @@ struct Interned<'db> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = initial)]
-fn head(db: &dyn salsa::Database, input: Input) -> Interned<'_> {
+fn head(db: &salsa::Storage, input: Input) -> Interned<'_> {
     // The first read creates the cycle's initial value.
     let initial = head(db, input);
     reader(db, input);
@@ -47,21 +47,21 @@ fn head(db: &dyn salsa::Database, input: Input) -> Interned<'_> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
-fn reader(db: &dyn salsa::Database, input: Input) -> u32 {
+fn reader(db: &salsa::Storage, input: Input) -> u32 {
     // Start a subcycle before reading the head's initial value.
     reader(db, input);
     consume(db, input, head(db, input))
 }
 
 #[salsa::tracked(returns(copy))]
-fn consume<'db>(db: &'db dyn salsa::Database, input: Input, value: Interned<'db>) -> u32 {
+fn consume<'db>(db: &'db salsa::Storage, input: Input, value: Interned<'db>) -> u32 {
     // Reexecute during reader validation, before using the interned argument.
     input.revision(db);
     value.value(db)
 }
 
 fn initial<'db>(
-    db: &'db dyn salsa::Database,
+    db: &'db salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Interned<'db>>,
     input: Input,
@@ -71,7 +71,7 @@ fn initial<'db>(
 
 #[test]
 fn initial_value_is_validated_before_its_consumer() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, 0, 0);
     head(&db, input);
 
@@ -82,7 +82,7 @@ fn initial_value_is_validated_before_its_consumer() {
 
 #[test]
 fn initial_value_changes_invalidate_other_cycle_heads() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, 0, 0);
     head(&db, input);
 

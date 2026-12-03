@@ -2,7 +2,7 @@
 
 //! A nested cycle where the inner cycle (`query_c`) never converges but `query_a` only depends on it in the first iteration.
 
-use crate::common::{ExecuteValidateLoggerDatabase, LogDatabase};
+use crate::common::ExecuteValidateLoggerDatabase;
 use expect_test::expect;
 
 mod common;
@@ -21,7 +21,7 @@ impl std::ops::Add for CycleValue {
 const MIN: CycleValue = CycleValue(0);
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_a(db: &dyn salsa::Database) -> CycleValue {
+fn query_a(db: &salsa::Storage) -> CycleValue {
     let b = query_b(db);
 
     tracing::info!("query_b: {b:?}");
@@ -29,12 +29,12 @@ fn query_a(db: &dyn salsa::Database) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_b(db: &dyn salsa::Database) -> CycleValue {
+fn query_b(db: &salsa::Storage) -> CycleValue {
     query_a(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_c(db: &dyn salsa::Database) -> CycleValue {
+fn query_c(db: &salsa::Storage) -> CycleValue {
     let a_value = query_a(db);
     let d_value = query_d(db);
 
@@ -42,12 +42,12 @@ fn query_c(db: &dyn salsa::Database) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_d(db: &dyn salsa::Database) -> CycleValue {
+fn query_d(db: &salsa::Storage) -> CycleValue {
     query_c(db)
 }
 
 fn initial(
-    _db: &dyn salsa::Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {

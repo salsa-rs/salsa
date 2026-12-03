@@ -1,5 +1,7 @@
 use std::hint::black_box;
 
+use salsa::Storage;
+
 #[derive(PartialEq, Clone, Copy)]
 pub(crate) struct Value(pub(crate) u64);
 
@@ -12,7 +14,7 @@ pub(crate) struct NoEviction {
 }
 
 #[salsa::tracked(returns(copy))]
-fn no_eviction_value(db: &dyn salsa::Database, item: NoEviction) -> Value {
+fn no_eviction_value(db: &Storage, item: NoEviction) -> Value {
     compute_value(item.value(db))
 }
 
@@ -23,40 +25,40 @@ pub(crate) struct Lru {
 }
 
 #[salsa::tracked(returns(copy), lru = 4096)]
-fn lru_value(db: &dyn salsa::Database, item: Lru) -> Value {
+fn lru_value(db: &Storage, item: Lru) -> Value {
     compute_value(item.value(db))
 }
 
 pub(crate) trait Item: Copy + Send + Sync {
-    fn new(db: &dyn salsa::Database, value: u64) -> Self;
-    fn set_capacity(db: &mut dyn salsa::Database, capacity: usize);
-    fn fetch(self, db: &dyn salsa::Database) -> Value;
+    fn new(db: &Storage, value: u64) -> Self;
+    fn set_capacity(db: &mut Storage, capacity: usize);
+    fn fetch(self, db: &Storage) -> Value;
 }
 
 impl Item for NoEviction {
-    fn new(db: &dyn salsa::Database, value: u64) -> Self {
+    fn new(db: &Storage, value: u64) -> Self {
         Self::new(db, value)
     }
 
-    fn set_capacity(_db: &mut dyn salsa::Database, _capacity: usize) {}
+    fn set_capacity(_db: &mut Storage, _capacity: usize) {}
 
     #[inline]
-    fn fetch(self, db: &dyn salsa::Database) -> Value {
+    fn fetch(self, db: &Storage) -> Value {
         no_eviction_value(db, self)
     }
 }
 
 impl Item for Lru {
-    fn new(db: &dyn salsa::Database, value: u64) -> Self {
+    fn new(db: &Storage, value: u64) -> Self {
         Self::new(db, value)
     }
 
-    fn set_capacity(db: &mut dyn salsa::Database, capacity: usize) {
+    fn set_capacity(db: &mut Storage, capacity: usize) {
         lru_value::set_lru_capacity(db, capacity);
     }
 
     #[inline]
-    fn fetch(self, db: &dyn salsa::Database) -> Value {
+    fn fetch(self, db: &Storage) -> Value {
         lru_value(db, self)
     }
 }
@@ -71,22 +73,22 @@ pub(crate) struct Sieve {
 #[cfg(feature = "salsa_unstable")]
 // Setup sets the capacity. Avoid allocating SIEVE queues for the other policies.
 #[salsa::tracked(returns(copy), eviction(policy = sieve, capacity = 0))]
-fn sieve_value(db: &dyn salsa::Database, item: Sieve) -> Value {
+fn sieve_value(db: &Storage, item: Sieve) -> Value {
     compute_value(item.value(db))
 }
 
 #[cfg(feature = "salsa_unstable")]
 impl Item for Sieve {
-    fn new(db: &dyn salsa::Database, value: u64) -> Self {
+    fn new(db: &Storage, value: u64) -> Self {
         Self::new(db, value)
     }
 
-    fn set_capacity(db: &mut dyn salsa::Database, capacity: usize) {
+    fn set_capacity(db: &mut Storage, capacity: usize) {
         sieve_value::set_eviction_capacity(db, capacity);
     }
 
     #[inline]
-    fn fetch(self, db: &dyn salsa::Database) -> Value {
+    fn fetch(self, db: &Storage) -> Value {
         sieve_value(db, self)
     }
 }
@@ -122,17 +124,14 @@ impl Policy {
     }
 }
 
-pub(crate) fn setup<I: Item>(capacity: usize, count: usize) -> (salsa::DatabaseImpl, Vec<I>) {
-    let mut db = salsa::DatabaseImpl::new();
+pub(crate) fn setup<I: Item>(capacity: usize, count: usize) -> (Storage, Vec<I>) {
+    let mut db = Storage::default();
     I::set_capacity(&mut db, capacity);
     let items = (0..count).map(|value| I::new(&db, value as u64)).collect();
     (db, items)
 }
 
-pub(crate) fn access_all<I: Item>(
-    db: &dyn salsa::Database,
-    items: impl IntoIterator<Item = I>,
-) -> Value {
+pub(crate) fn access_all<I: Item>(db: &Storage, items: impl IntoIterator<Item = I>) -> Value {
     let mut sum = 0u64;
     for item in items {
         sum = sum.wrapping_add(black_box(item).fetch(black_box(db)).0);
@@ -140,7 +139,7 @@ pub(crate) fn access_all<I: Item>(
     Value(sum)
 }
 
-pub(crate) fn prewarm<I: Item>(db: &dyn salsa::Database, items: &[I]) {
+pub(crate) fn prewarm<I: Item>(db: &Storage, items: &[I]) {
     black_box(access_all(db, items.iter().copied()));
 }
 

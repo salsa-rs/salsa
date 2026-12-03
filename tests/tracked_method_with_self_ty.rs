@@ -7,7 +7,7 @@
 trait TrackedTrait {
     type Type;
 
-    fn tracked_trait_fn(self, db: &dyn salsa::Database, ty: Self::Type) -> Self::Type;
+    fn tracked_trait_fn(self, db: &salsa::Storage, ty: Self::Type) -> Self::Type;
 
     fn untracked_trait_fn();
 }
@@ -21,7 +21,7 @@ struct MyInput {
 #[salsa::tracked]
 impl MyInput {
     #[salsa::tracked(returns(copy))]
-    fn tracked_fn(self, db: &dyn salsa::Database, other: Self) -> u32 {
+    fn tracked_fn(self, db: &salsa::Storage, other: Self) -> u32 {
         self.field(db) + other.field(db)
     }
 }
@@ -31,7 +31,7 @@ impl TrackedTrait for MyInput {
     type Type = u32;
 
     #[salsa::tracked(returns(copy))]
-    fn tracked_trait_fn(self, db: &dyn salsa::Database, ty: Self::Type) -> Self::Type {
+    fn tracked_trait_fn(self, db: &salsa::Storage, ty: Self::Type) -> Self::Type {
         Self::untracked_trait_fn();
         Self::tracked_fn(self, db, self) + ty
     }
@@ -41,7 +41,7 @@ impl TrackedTrait for MyInput {
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let object = MyInput::new(&mut db, 10);
     assert_eq!(object.tracked_trait_fn(&db, 1), 21);
 }

@@ -2,7 +2,7 @@
 
 //! Reject an interned value whose dependency was lost when validation displaced its memo.
 
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::input]
 struct Input {
@@ -35,8 +35,8 @@ fn displaced_memo_cannot_expose_unvalidated_interned_memos() {
     payload(&db, value);
 }
 
-fn displaced_memo() -> (salsa::DatabaseImpl, Input) {
-    let mut db = salsa::DatabaseImpl::new();
+fn displaced_memo() -> (salsa::Storage, Input) {
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, false);
     outer(&db, input);
     recursive_reader(&db, input);
@@ -53,22 +53,22 @@ fn displaced_memo() -> (salsa::DatabaseImpl, Input) {
 }
 
 #[salsa::tracked(returns(ref))]
-fn payload<'db>(_db: &'db dyn Database, _value: Value<'db>) -> String {
+fn payload<'db>(_db: &'db salsa::Storage, _value: Value<'db>) -> String {
     String::from("payload")
 }
 
 #[salsa::tracked(returns(copy))]
-fn consumer<'db>(db: &'db dyn Database, input: Input) -> Option<Value<'db>> {
+fn consumer<'db>(db: &'db salsa::Storage, input: Input) -> Option<Value<'db>> {
     producer(db, input)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| true)]
-fn recursive_reader(db: &dyn Database, input: Input) -> bool {
+fn recursive_reader(db: &salsa::Storage, input: Input) -> bool {
     producer(db, input).is_some()
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None)]
-fn producer<'db>(db: &'db dyn Database, input: Input) -> Option<Value<'db>> {
+fn producer<'db>(db: &'db salsa::Storage, input: Input) -> Option<Value<'db>> {
     condition(db, input);
     let present = recursive_reader(db, input);
     // Both outcomes intern a value, so this does not depend on missing changed_at updates.
@@ -77,12 +77,12 @@ fn producer<'db>(db: &'db dyn Database, input: Input) -> Option<Value<'db>> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-fn condition(db: &dyn Database, input: Input) -> bool {
+fn condition(db: &salsa::Storage, input: Input) -> bool {
     !outer(db, input)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-fn outer(db: &dyn Database, input: Input) -> bool {
+fn outer(db: &salsa::Storage, input: Input) -> bool {
     if condition(db, input) {
         dependency(db, input);
     }
@@ -90,7 +90,7 @@ fn outer(db: &dyn Database, input: Input) -> bool {
 }
 
 #[salsa::tracked(returns(copy))]
-fn dependency(db: &dyn Database, input: Input) {
+fn dependency(db: &salsa::Storage, input: Input) {
     if input.enabled(db) {
         recursive_reader(db, input);
     }

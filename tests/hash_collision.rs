@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 #[test]
 fn hello() {
-    use salsa::{Database, DatabaseImpl, Setter};
+    use salsa::{Setter, Storage};
 
     #[salsa::input]
     struct Bool {
@@ -19,7 +19,7 @@ fn hello() {
     struct False<'db> {}
 
     #[salsa::tracked(returns(copy))]
-    fn hello(db: &dyn Database, bool: Bool) {
+    fn hello(db: &salsa::Storage, bool: Bool) {
         if bool.value(db) {
             True::new(db);
         } else {
@@ -27,7 +27,7 @@ fn hello() {
         }
     }
 
-    let mut db = DatabaseImpl::new();
+    let mut db = Storage::default();
     let input = Bool::new(&db, false);
     hello(&db, input);
     input.set_value(&mut db).to(true);

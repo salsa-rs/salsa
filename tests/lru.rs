@@ -7,9 +7,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 
-use salsa::Database as _;
 use test_log::test;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,13 +38,13 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(clone), lru = 8)]
-fn get_hot_potato(db: &dyn LogDatabase, input: MyInput) -> Arc<HotPotato> {
+fn get_hot_potato(db: &HasLogger, input: MyInput) -> Arc<HotPotato> {
     db.push_log(format!("get_hot_potato({:?})", input.field(db)));
     Arc::new(HotPotato::new(input.field(db)))
 }
 
 #[salsa::tracked(returns(copy))]
-fn get_hot_potato2(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn get_hot_potato2(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("get_hot_potato2({:?})", input.field(db)));
     get_hot_potato(db, input).0
 }
@@ -149,7 +148,7 @@ fn lru_keeps_dependency_info() {
 #[test]
 fn eviction_defaults_to_lru() {
     #[salsa::tracked(returns(copy), eviction(capacity = 1))]
-    fn read(db: &dyn LogDatabase, input: MyInput) -> u32 {
+    fn read(db: &HasLogger, input: MyInput) -> u32 {
         db.push_log(format!("read({})", input.field(db)));
         input.field(db)
     }

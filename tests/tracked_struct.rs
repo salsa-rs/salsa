@@ -2,7 +2,7 @@
 
 mod common;
 
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::tracked]
 struct Tracked<'db> {
@@ -22,12 +22,12 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn intermediate(db: &dyn salsa::Database, input: MyInput) -> Tracked<'_> {
+fn intermediate(db: &salsa::Storage, input: MyInput) -> Tracked<'_> {
     Tracked::new(db, input.field1(db), input.field2(db))
 }
 
 #[salsa::tracked(returns(copy))]
-fn accumulate(db: &dyn salsa::Database, input: MyInput) -> (usize, usize) {
+fn accumulate(db: &salsa::Storage, input: MyInput) -> (usize, usize) {
     let tracked = intermediate(db, input);
     let one = read_tracked_1(db, tracked);
     let two = read_tracked_2(db, tracked);
@@ -36,18 +36,18 @@ fn accumulate(db: &dyn salsa::Database, input: MyInput) -> (usize, usize) {
 }
 
 #[salsa::tracked(returns(copy))]
-fn read_tracked_1<'db>(db: &'db dyn Database, tracked: Tracked<'db>) -> usize {
+fn read_tracked_1<'db>(db: &'db salsa::Storage, tracked: Tracked<'db>) -> usize {
     tracked.untracked_1(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn read_tracked_2<'db>(db: &'db dyn Database, tracked: Tracked<'db>) -> usize {
+fn read_tracked_2<'db>(db: &'db salsa::Storage, tracked: Tracked<'db>) -> usize {
     tracked.untracked_2(db)
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 1, 1);
 
     assert_eq!(accumulate(&db, input), (1, 1));

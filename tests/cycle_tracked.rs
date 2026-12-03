@@ -2,9 +2,9 @@
 
 mod common;
 
-use crate::common::{EventLoggerDatabase, LogDatabase};
+use crate::common::EventLoggerDatabase;
 use expect_test::expect;
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash, salsa::SalsaValue)]
 struct Graph<'db> {
@@ -12,7 +12,7 @@ struct Graph<'db> {
 }
 
 impl<'db> Graph<'db> {
-    fn find_node(&self, db: &dyn salsa::Database, name: &str) -> Option<Node<'db>> {
+    fn find_node(&self, db: &salsa::Storage, name: &str) -> Option<Node<'db>> {
         self.nodes
             .iter()
             .find(|node| node.name(db) == name)
@@ -49,7 +49,7 @@ struct GraphInput {
 }
 
 #[salsa::tracked(returns(ref))]
-fn create_graph(db: &dyn salsa::Database, input: GraphInput) -> Graph<'_> {
+fn create_graph(db: &salsa::Storage, input: GraphInput) -> Graph<'_> {
     if input.simple(db) {
         let a = Node::new(db, "a".to_string(), vec![], input);
         let b = Node::new(db, "b".to_string(), vec![Edge { to: 0, cost: 20 }], input);
@@ -90,7 +90,7 @@ fn create_graph(db: &dyn salsa::Database, input: GraphInput) -> Graph<'_> {
 
 /// Computes the minimum cost from the node with offset `0` to the given node.
 #[salsa::tracked(returns(copy), cycle_initial=max_initial)]
-fn cost_to_start<'db>(db: &'db dyn Database, node: Node<'db>) -> usize {
+fn cost_to_start<'db>(db: &'db salsa::Storage, node: Node<'db>) -> usize {
     let mut min_cost = usize::MAX;
     let graph = create_graph(db, node.graph(db));
 
@@ -114,7 +114,7 @@ fn cost_to_start<'db>(db: &'db dyn Database, node: Node<'db>) -> usize {
 }
 
 fn max_initial(
-    _db: &dyn Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&usize>,
     _node: Node,
@@ -216,7 +216,7 @@ struct IterationNode<'db> {
 /// 4. Third iteration (only for variant=1): returns `[iter_0, iter_1, iter_2]`
 /// 5. Further iterations: no change, fixpoint reached
 #[salsa::tracked(returns(clone), cycle_initial=initial_with_structs)]
-fn create_tracked_in_cycle(db: &dyn Database, input: GraphInput) -> Vec<IterationNode<'_>> {
+fn create_tracked_in_cycle(db: &salsa::Storage, input: GraphInput) -> Vec<IterationNode<'_>> {
     // Check if we should create more nodes based on the input.
     let variant = input.fixpoint_variant(db);
 
@@ -253,7 +253,7 @@ fn create_tracked_in_cycle(db: &dyn Database, input: GraphInput) -> Vec<Iteratio
 }
 
 fn initial_with_structs<'db>(
-    _db: &'db dyn Database,
+    _db: &'db salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Vec<IterationNode<'db>>>,
     _input: GraphInput,
@@ -321,7 +321,7 @@ struct NameWithOffset<'db> {
 #[test]
 fn cycle_tracked_struct_with_tracked_field() {
     #[salsa::tracked(returns(copy), cycle_initial=|_, _, _| 0)]
-    fn query_a(db: &dyn salsa::Database) -> u32 {
+    fn query_a(db: &salsa::Storage) -> u32 {
         let offset = query_b(db);
 
         let tracked = NameWithOffset::new(db, "test".to_string(), offset);
@@ -330,13 +330,13 @@ fn cycle_tracked_struct_with_tracked_field() {
     }
 
     #[salsa::tracked(returns(copy))]
-    fn query_b(db: &dyn salsa::Database) -> u32 {
+    fn query_b(db: &salsa::Storage) -> u32 {
         let base_offset = query_a(db);
 
         (base_offset + 1).min(5)
     }
 
-    let db = salsa::DatabaseImpl::default();
+    let db = salsa::Storage::default();
 
     let result = query_a(&db);
 

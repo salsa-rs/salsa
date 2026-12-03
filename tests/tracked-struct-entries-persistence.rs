@@ -16,26 +16,26 @@ struct Entity<'db> {
 }
 
 #[salsa::tracked(returns(copy), persist)]
-fn maybe_entity(db: &dyn salsa::Database, input: Input) -> Option<Entity<'_>> {
+fn maybe_entity(db: &salsa::Storage, input: Input) -> Option<Entity<'_>> {
     input
         .enabled(db)
         .then(|| Entity::new(db, DELETED_VALUE.to_owned()))
 }
 
 #[salsa::tracked(returns(copy), persist)]
-fn consume(db: &dyn salsa::Database, entity: Entity<'_>) -> usize {
+fn consume(db: &salsa::Storage, entity: Entity<'_>) -> usize {
     entity.value(db).len()
 }
 
 #[test]
 fn deleted_tracked_structs_are_not_persisted() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, true);
     assert!(maybe_entity(&db, input).is_some());
 
     input.set_enabled(&mut db).to(false);
     assert!(maybe_entity(&db, input).is_none());
 
-    let serialized = serde_json::to_string(&<dyn salsa::Database>::as_serialize(&mut db)).unwrap();
+    let serialized = serde_json::to_string(&salsa::Storage::as_serialize(&mut db)).unwrap();
     assert!(!serialized.contains(DELETED_VALUE));
 }

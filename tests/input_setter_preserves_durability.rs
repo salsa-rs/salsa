@@ -1,6 +1,5 @@
 #![cfg(feature = "inventory")]
 
-use salsa::plumbing::ZalsaDatabase;
 use salsa::{Durability, Setter};
 use test_log::test;
 
@@ -16,7 +15,7 @@ struct MyInput {
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::builder(true)
         .required_field_durability(Durability::HIGH)
