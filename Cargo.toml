@@ -18,8 +18,8 @@ exclude = [
 ]
 
 [dependencies]
-salsa-macro-rules = { version = "0.28.7", path = "components/salsa-macro-rules" }
-salsa-macros = { version = "0.28.7", path = "components/salsa-macros", optional = true }
+salsa-macro-rules = { version = "=0.28.7", path = "components/salsa-macro-rules" }
+salsa-macros = { version = "=0.28.7", path = "components/salsa-macros", optional = true }
 
 boxcar = "0.2.14"
 crossbeam-queue = "0.3.12"
