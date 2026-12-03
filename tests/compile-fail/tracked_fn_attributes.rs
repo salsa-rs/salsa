@@ -6,7 +6,7 @@ struct Input {}
 #[must_use = "use the query result"]
 #[deprecated(note = "old query")]
 #[salsa::tracked(returns(copy))]
-fn query(_db: &dyn salsa::Database) -> u32 {
+fn query(_db: &salsa::Storage) -> u32 {
     1
 }
 
@@ -15,7 +15,7 @@ impl Input {
     #[salsa::tracked(returns(copy))]
     #[must_use = "use the method result"]
     #[deprecated(note = "old method")]
-    fn method(self, _db: &dyn salsa::Database) -> u32 {
+    fn method(self, _db: &salsa::Storage) -> u32 {
         2
     }
 
@@ -25,13 +25,13 @@ impl Input {
         must_use = "use the associated function result",
         deprecated(note = "old associated function")
     )]
-    fn associated(_db: &dyn salsa::Database) -> u32 {
+    fn associated(_db: &salsa::Storage) -> u32 {
         3
     }
 }
 
 fn main() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let input = Input::new(&db);
     query(&db);
     input.method(&db);

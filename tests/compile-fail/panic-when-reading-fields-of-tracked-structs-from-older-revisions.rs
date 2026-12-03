@@ -11,12 +11,12 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked]
-fn tracked_fn<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyTracked<'db> {
+fn tracked_fn<'db>(db: &'db salsa::Storage, input: MyInput) -> MyTracked<'db> {
     MyTracked::new(db, input.field(db) / 2)
 }
 
 fn main() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     let tracked = tracked_fn(&db, input);
     input.set_field(&mut db).to(24);

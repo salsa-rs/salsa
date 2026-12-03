@@ -19,7 +19,7 @@ struct MyInterned<'db> {
 }
 
 #[salsa::tracked(singleton)]
-fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> u32 {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> u32 {
     input.field(db)
 }
 

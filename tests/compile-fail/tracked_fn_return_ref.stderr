@@ -1,8 +1,8 @@
 error: a reference tied to the database lifetime does not implement `SalsaValue`; return an owned value instead
-  --> tests/compile-fail/tracked_fn_return_ref.rs:15:67
+  --> tests/compile-fail/tracked_fn_return_ref.rs:15:68
    |
-15 | fn tracked_fn_return_ref<'db>(db: &'db dyn Db, input: MyInput) -> &'db str {
-   |                                                                   ^^^^^^^^
+15 | fn tracked_fn_return_ref<'db>(db: &'db Storage, input: MyInput) -> &'db str {
+   |                                                                    ^^^^^^^^
 
 error[E0277]: `ContainsRef<'db>` doesn't implement `SalsaValue`
   --> tests/compile-fail/tracked_fn_return_ref.rs:23:6

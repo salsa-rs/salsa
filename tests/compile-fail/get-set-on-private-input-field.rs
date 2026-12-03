@@ -6,7 +6,7 @@ mod a {
 }
 
 fn main() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = a::MyInput::new(&mut db, 22);
 
     input.field(&db);

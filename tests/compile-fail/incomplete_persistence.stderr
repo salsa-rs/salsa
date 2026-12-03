@@ -54,10 +54,10 @@ help: the trait `Deserialize<'_>` is not implemented for `NotPersistable<'_>`
   = note: this error originates in the macro `salsa::plumbing::setup_tracked_struct` which comes from the expansion of the attribute macro `salsa::tracked` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the trait bound `NotPersistable<'db>: serde::Serialize` is not satisfied
-  --> tests/compile-fail/incomplete_persistence.rs:12:45
+  --> tests/compile-fail/incomplete_persistence.rs:12:40
    |
-12 | fn query(_db: &dyn salsa::Database, _input: NotPersistable<'_>) {}
-   |                                             ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+12 | fn query(_db: &salsa::Storage, _input: NotPersistable<'_>) {}
+   |                                        ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `Serialize` is not implemented for `NotPersistable<'db>`
   --> tests/compile-fail/incomplete_persistence.rs:6:1
@@ -88,10 +88,10 @@ note: required by a bound in `query_input_is_persistable`
    = note: this error originates in the macro `salsa::plumbing::setup_tracked_struct` which comes from the expansion of the attribute macro `salsa::tracked` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the trait bound `NotPersistable<'db>: serde::Deserialize<'de>` is not satisfied
-  --> tests/compile-fail/incomplete_persistence.rs:12:45
+  --> tests/compile-fail/incomplete_persistence.rs:12:40
    |
-12 | fn query(_db: &dyn salsa::Database, _input: NotPersistable<'_>) {}
-   |                                             ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+12 | fn query(_db: &salsa::Storage, _input: NotPersistable<'_>) {}
+   |                                        ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `for<'de> Deserialize<'de>` is not implemented for `NotPersistable<'db>`
   --> tests/compile-fail/incomplete_persistence.rs:6:1

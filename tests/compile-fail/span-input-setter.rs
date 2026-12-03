@@ -4,7 +4,7 @@ pub struct MyInput {
 }
 
 fn main() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&mut db, 22);
     input.field(&db);
     input.set_field(22);
