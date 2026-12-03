@@ -148,7 +148,7 @@ macro_rules! setup_input_struct {
             }
 
             impl $Configuration {
-                pub fn ingredient(db: &dyn $zalsa::Database) -> &$zalsa_struct::IngredientImpl<Self> {
+                pub fn ingredient(db: &$zalsa::Storage) -> &$zalsa_struct::IngredientImpl<Self> {
                     Self::ingredient_(db.zalsa())
                 }
 
@@ -251,11 +251,7 @@ macro_rules! setup_input_struct {
             }
             impl $Struct {
                 #[inline]
-                pub fn $new_fn<$Db>(db: &$Db, $($required_field_id: $required_field_ty),*) -> Self
-                where
-                    // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                    $Db: ?Sized + salsa::Database,
-                {
+                pub fn $new_fn(db: &$zalsa::Storage, $($required_field_id: $required_field_ty),*) -> Self {
                     Self::builder($($required_field_id,)*).new(db)
                 }
 
@@ -266,15 +262,10 @@ macro_rules! setup_input_struct {
 
                 $(
                     $(#[$field_attr])*
-                    $field_getter_vis fn $field_getter_id<'db, $Db>(self, db: &'db $Db) -> $zalsa::return_mode_ty!($field_option, 'db, $field_ty)
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + $zalsa::Database,
+                    $field_getter_vis fn $field_getter_id<'db>(self, db: &'db $zalsa::Storage) -> $zalsa::return_mode_ty!($field_option, 'db, $field_ty)
                     {
-                        let (zalsa, zalsa_local) = db.zalsas();
-                        let fields = $Configuration::ingredient_(zalsa).field(
-                            zalsa,
-                            zalsa_local,
+                        let fields = $Configuration::ingredient(db).field(
+                            db,
                             self,
                             $field_index,
                         );
@@ -288,10 +279,7 @@ macro_rules! setup_input_struct {
 
                 $(
                     #[must_use]
-                    $field_setter_vis fn $field_setter_id<'db, $Db>(self, db: &'db mut $Db) -> impl salsa::Setter<FieldTy = $field_ty>
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + $zalsa::Database,
+                    $field_setter_vis fn $field_setter_id<'db>(self, db: &'db mut $zalsa::Storage) -> impl salsa::Setter<FieldTy = $field_ty>
                     {
                         let zalsa = db.zalsa_mut();
                         let (ingredient, revision) = $Configuration::ingredient_mut(zalsa);
@@ -306,21 +294,13 @@ macro_rules! setup_input_struct {
                 )*
 
                 $zalsa::macro_if! { $is_singleton =>
-                    pub fn try_get<$Db>(db: &$Db) -> Option<Self>
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + salsa::Database,
-                    {
+                    pub fn try_get(db: &$zalsa::Storage) -> Option<Self> {
                         let zalsa = db.zalsa();
                         $Configuration::ingredient_(zalsa).get_singleton_input(zalsa)
                     }
 
                     #[track_caller]
-                    pub fn get<$Db>(db: &$Db) -> Self
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + salsa::Database,
-                    {
+                    pub fn get(db: &$zalsa::Storage) -> Self {
                         Self::try_get(db).unwrap()
                     }
                 }
@@ -358,16 +338,11 @@ macro_rules! setup_input_struct {
             impl builder::$Builder {
                 /// Creates the new input with the set values.
                 #[must_use]
-                pub fn new<$Db>(self, db: &$Db) -> $Struct
-                where
-                    // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                    $Db: ?Sized + ::salsa::Database
-                {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    let current_revision = zalsa.current_revision();
-                    let ingredient = $Configuration::ingredient_(zalsa);
+                pub fn new(self, db: &$zalsa::Storage) -> $Struct {
+                    let current_revision = db.current_revision();
+                    let ingredient = $Configuration::ingredient(db);
                     let (fields, revision, durabilities) = builder::builder_into_inner(self, current_revision);
-                    ingredient.new_input(zalsa, zalsa_local, fields, revision, durabilities)
+                    ingredient.new_input(db.into(), fields, revision, durabilities)
                 }
             }
 

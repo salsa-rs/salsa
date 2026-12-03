@@ -25,7 +25,7 @@ use crate::table::Slot;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
+use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision, Storage};
 
 #[cfg(not(test))]
 const DEFAULT_REVISIONS: usize = 3;
@@ -395,29 +395,19 @@ where
     /// Intern data to a unique reference.
     ///
     /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> C::Struct<'db>
+    pub fn intern<'db, Key>(&'db self, db: &'db Storage, key: Key) -> C::Struct<'db>
     where
         Key: Hash,
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        FromId::from_id(self.intern_id(zalsa, zalsa_local, key))
+        FromId::from_id(self.intern_id(db, key))
     }
 
     /// Intern data to a unique reference.
     ///
     /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern_id<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> crate::Id
+    pub fn intern_id<'db, Key>(&'db self, db: &'db Storage, key: Key) -> crate::Id
     where
         Key: Hash,
         // We'd want the following predicate, but this currently implies `'static` due to a rustc
@@ -427,6 +417,9 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
+        let zalsa = db.zalsa();
+        let zalsa_local = db.zalsa_local();
+
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
         if C::REVISIONS != IMMORTAL {
@@ -519,7 +512,7 @@ where
 
         // Fill up the table for the first few revisions without attempting garbage collection.
         if !self.revision_queue.is_primed() {
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+            return self.intern_id_cold(key, db, shard, shard_index, hash);
         }
 
         // Otherwise, try to reuse a stale slot.
@@ -528,7 +521,7 @@ where
         let Some((slot, value)) = (unsafe { self.find_reusable_slot(current_revision, shard) })
         else {
             // If we could not find a stale slot, we are forced to allocate a new one.
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+            return self.intern_id_cold(key, db, shard, shard_index, hash);
         };
 
         // Record the durability of the current query on the interned value.
@@ -632,8 +625,7 @@ where
     fn intern_id_cold<'db, Key>(
         &'db self,
         key: Key,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        db: &'db Storage,
         shard: &mut IngredientShard,
         shard_index: usize,
         hash: u64,
@@ -643,6 +635,8 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
+        let (zalsa, zalsa_local) = (db.zalsa(), db.zalsa_local());
+
         let current_revision = zalsa.current_revision();
 
         // Record the durability of the current query on the interned value.
@@ -657,7 +651,7 @@ where
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) = zalsa_local.allocate(zalsa, self.ingredient_index, |id| Value::<C> {
+        let (id, value) = db.allocate(self.ingredient_index, |id| Value::<C> {
             shard: shard_index as u16,
             lru: LruEntry {
                 link: LinkedListLink::new(),
@@ -1100,11 +1094,12 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        zalsa: &crate::zalsa::Zalsa,
-        _db: crate::database::RawDatabase<'_>,
+        db: crate::database::RawDatabase<'_>,
         input: Id,
         _revision: Revision,
     ) -> VerifyResult {
+        let zalsa = db.zalsa();
+
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
         if C::REVISIONS != IMMORTAL {
@@ -1187,10 +1182,7 @@ where
 
     /// Returns memory usage information about any interned values.
     #[cfg(all(not(feature = "shuttle"), feature = "salsa_unstable"))]
-    unsafe fn memory_usage(
-        &self,
-        db: &dyn crate::Database,
-    ) -> Option<Vec<crate::database::SlotInfo>> {
+    unsafe fn memory_usage(&self, db: &crate::Storage) -> Option<Vec<crate::database::SlotInfo>> {
         // SAFETY: The caller guarantees exclusive access to the database's storage.
         let entries = unsafe { self.entries_inner(false, db.zalsa()) };
 

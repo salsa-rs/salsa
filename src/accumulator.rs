@@ -15,7 +15,7 @@ use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{Database, DatabaseKeyIndex, Id, Revision};
+use crate::{DatabaseKeyIndex, Id, Revision, Storage};
 
 mod accumulated;
 pub(crate) mod accumulated_map;
@@ -26,9 +26,7 @@ pub trait Accumulator: Send + Sync + Any + Sized + UnwindSafe {
     const DEBUG_NAME: &'static str;
 
     /// Accumulate an instance of this in the database for later retrieval.
-    fn accumulate<Db>(self, db: &Db)
-    where
-        Db: ?Sized + Database;
+    fn accumulate(self, db: &Storage);
 }
 
 pub struct JarImpl<A: Accumulator> {
@@ -103,7 +101,6 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &crate::zalsa::Zalsa,
         _db: crate::database::RawDatabase<'_>,
         _input: Id,
         _revision: Revision,

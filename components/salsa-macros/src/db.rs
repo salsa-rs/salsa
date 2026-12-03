@@ -4,13 +4,6 @@ use syn::parse::Nothing;
 use crate::hygiene::Hygiene;
 use crate::token_stream_with_error;
 
-// Source:
-//
-// #[salsa::db]
-// pub struct Database {
-//    storage: salsa::Storage<Self>,
-// }
-
 pub(crate) fn db(
     args: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
@@ -33,22 +26,10 @@ struct DbMacro {
 impl DbMacro {
     fn try_db(self, input: syn::Item) -> syn::Result<TokenStream> {
         match input {
-            syn::Item::Struct(input) => {
-                let has_storage_impl = self.has_storage_impl(&input)?;
+            syn::Item::Struct(mut input) => {
+                let has_storage_impl = self.has_storage_impl(&mut input)?;
                 Ok(quote! {
                     #has_storage_impl
-                    #input
-                })
-            }
-            syn::Item::Trait(mut input) => {
-                self.add_salsa_view_method(&mut input)?;
-                Ok(quote! {
-                    #input
-                })
-            }
-            syn::Item::Impl(mut input) => {
-                self.add_salsa_view_method_impl(&mut input)?;
-                Ok(quote! {
                     #input
                 })
             }
@@ -59,92 +40,66 @@ impl DbMacro {
         }
     }
 
-    fn find_storage_field(&self, input: &syn::ItemStruct) -> syn::Result<syn::Ident> {
-        let storage = "storage";
-        for field in input.fields.iter() {
-            if let Some(i) = &field.ident {
-                if i == storage {
-                    return Ok(i.clone());
-                }
-            } else {
-                return Err(syn::Error::new_spanned(
-                    field,
-                    "database struct must be a braced struct (`{}`) with a field named `storage`",
-                ));
-            }
-        }
-
-        Err(syn::Error::new_spanned(
-            &input.ident,
-            "database struct must be a braced struct (`{}`) with a field named `storage`",
-        ))
-    }
-
-    fn has_storage_impl(&self, input: &syn::ItemStruct) -> syn::Result<TokenStream> {
-        let storage = self.find_storage_field(input)?;
+    fn has_storage_impl(&self, input: &mut syn::ItemStruct) -> syn::Result<TokenStream> {
         let db = &input.ident;
         let zalsa = self.hygiene.ident("zalsa");
+
+        if let Some(attr) = input
+            .attrs
+            .iter()
+            .find(|attr| !attr.path().is_ident("doc") && !attr.path().is_ident("derive"))
+        {
+            // If we allow proc macros, they could transform the database struct, undermining our safety.
+            return Err(syn::Error::new_spanned(
+                attr,
+                "disallowed attribute on database struct. Only doc comments and `derive` are allowed",
+            ));
+        };
+        input.attrs.push(syn::parse_quote!(#[repr(C)]));
+        let syn::Fields::Named(fields) = &input.fields else {
+            return Err(syn::Error::new_spanned(
+                &input.ident,
+                "database struct must be a braced struct (`{}`)",
+            ));
+        };
+        if fields.named.is_empty() {
+            return Err(syn::Error::new_spanned(
+                &input.ident,
+                "the first field of the database struct must be a Salsa database",
+            ));
+        }
+        let super_db_field_name = &fields.named[0].ident;
+        let super_db_field_ty = &fields.named[0].ty;
 
         Ok(quote! {
             #[allow(clippy::all)]
             #[allow(dead_code)]
             const _: () = {
-                use salsa::plumbing as #zalsa;
+                use ::salsa::plumbing as #zalsa;
 
-                unsafe impl #zalsa::HasStorage for #db {
+                // SAFETY:
+                // For the direct parent, it is our first field, we are `#[repr(C)]`, and we don't override `parent()` and `parent_mut()`.
+                // For an indirect ancestor, this follows transitively.
+                unsafe impl<Ancestor> #zalsa::InheritsDb<Ancestor> for #db
+                where
+                    #super_db_field_ty: #zalsa::InheritsDb<Ancestor>,
+                {}
+
+                impl #zalsa::Deref for #db {
+                    type Target = #super_db_field_ty;
                     #[inline(always)]
-                    fn storage(&self) -> &#zalsa::Storage<Self> {
-                        &self.#storage
+                    fn deref(&self) -> &Self::Target {
+                        &self.#super_db_field_name
                     }
+                }
 
+                impl #zalsa::DerefMut for #db {
                     #[inline(always)]
-                    fn storage_mut(&mut self) -> &mut #zalsa::Storage<Self> {
-                        &mut self.#storage
+                    fn deref_mut(&mut self) -> &mut Self::Target {
+                        &mut self.#super_db_field_name
                     }
                 }
             };
         })
-    }
-
-    fn add_salsa_view_method(&self, input: &mut syn::ItemTrait) -> syn::Result<()> {
-        let trait_name = &input.ident;
-        input.items.push(parse_quote! {
-            #[doc(hidden)]
-            fn zalsa_register_downcaster(&self) -> &salsa::plumbing::DatabaseDownCaster<dyn #trait_name>;
-        });
-
-        let comment = format!(" downcast `Self` to a [`dyn {trait_name}`]");
-        input.items.push(parse_quote! {
-            #[doc = #comment]
-            #[doc(hidden)]
-            fn downcast(&self) -> &dyn #trait_name where Self: Sized;
-        });
-        Ok(())
-    }
-
-    fn add_salsa_view_method_impl(&self, input: &mut syn::ItemImpl) -> syn::Result<()> {
-        let Some((TraitPath, _)) = &input.trait_ else {
-            return Err(syn::Error::new_spanned(
-                &input.self_ty,
-                "impl must be on a trait",
-            ));
-        };
-
-        input.items.push(parse_quote! {
-            #[cold]
-            #[inline(never)]
-            #[doc(hidden)]
-            fn zalsa_register_downcaster(&self) -> &salsa::plumbing::DatabaseDownCaster<dyn #TraitPath> {
-                salsa::plumbing::views(self).add::<Self, dyn #TraitPath>(|db| db)
-            }
-        });
-        input.items.push(parse_quote! {
-            #[doc(hidden)]
-            #[inline(always)]
-            fn downcast(&self) -> &dyn #TraitPath where Self: Sized {
-                self
-            }
-        });
-        Ok(())
     }
 }

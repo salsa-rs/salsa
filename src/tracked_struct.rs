@@ -17,7 +17,6 @@ use crate::hash::{FxHashMap, FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId};
 use crate::ingredient::{Ingredient, Jar};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::{AtomicRevision, OptionalAtomicRevision};
 use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
@@ -27,6 +26,7 @@ use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{Durability, Event, EventKind, Id, Revision};
+use crate::{Storage, plumbing};
 
 pub mod tracked_field;
 
@@ -494,10 +494,11 @@ where
 
     pub fn new_struct<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db Storage,
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
+        let zalsa_local = db.zalsa_local();
+
         let identity_hash = IdentityHash {
             ingredient_index: self.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
@@ -514,7 +515,7 @@ where
             );
 
             // SAFETY: The `id` was present in the interned map, so the value must be initialized.
-            let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
+            let update_result = unsafe { self.update(db.zalsa(), id, &current_deps, fields) };
 
             fields = match update_result {
                 // Overwrite the previous ID if we are reusing the old slot with new fields.
@@ -533,7 +534,7 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+        let id = self.allocate(db, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
             key = self.database_key_index(id)
@@ -544,11 +545,11 @@ where
 
     fn allocate<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db Storage,
         current_deps: &Stamp,
         fields: C::Fields<'db>,
     ) -> Id {
+        let zalsa = db.zalsa();
         let current_revision = zalsa.current_revision();
         let value = |_| Value {
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
@@ -588,7 +589,7 @@ where
             return id;
         }
 
-        let (id, _) = zalsa_local.allocate::<Value<C>>(zalsa, self.ingredient_index, value);
+        let (id, _) = db.allocate::<Value<C>>(self.ingredient_index, value);
 
         id
     }
@@ -844,11 +845,11 @@ where
     /// The caller is responsible for selecting the appropriate element.
     pub fn tracked_field<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db Storage,
         s: C::Struct<'db>,
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
+        let zalsa = db.zalsa();
         let id = AsId::as_id(&s);
         let field_ingredient_index = self.ingredient_index.successor(relative_tracked_index);
         let data = Self::data_raw(zalsa.table(), id);
@@ -860,7 +861,7 @@ where
         let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
 
         // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `durability` will not be able to alias
-        zalsa_local.report_tracked_read_simple(
+        db.zalsa_local().report_tracked_read_simple(
             DatabaseKeyIndex::new(field_ingredient_index, id),
             unsafe { (*data).durability },
             field_changed_at,
@@ -944,7 +945,6 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &Zalsa,
         _db: crate::database::RawDatabase<'_>,
         _input: Id,
         _revision: Revision,
@@ -1012,10 +1012,7 @@ where
 
     /// Returns memory usage information about any tracked structs.
     #[cfg(feature = "salsa_unstable")]
-    unsafe fn memory_usage(
-        &self,
-        db: &dyn crate::Database,
-    ) -> Option<Vec<crate::database::SlotInfo>> {
+    unsafe fn memory_usage(&self, db: &crate::Storage) -> Option<Vec<crate::database::SlotInfo>> {
         let memory_usage = self
             .entries(db.zalsa())
             // SAFETY: Each value's memos were inserted using this ingredient's
