@@ -16,7 +16,7 @@ struct Input {
 
 #[test]
 fn the_test() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::builder(-123456)
         .field_durability(Durability::HIGH)
         .new(&db);

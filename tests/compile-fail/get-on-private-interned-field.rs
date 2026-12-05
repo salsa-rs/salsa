@@ -5,7 +5,7 @@ mod a {
     }
 }
 
-fn test<'db>(db: &'db dyn salsa::Database, interned: a::MyInterned<'db>) {
+fn test<'db>(db: &'db salsa::Storage, interned: a::MyInterned<'db>) {
     interned.field(db);
 }
 

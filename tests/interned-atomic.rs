@@ -9,17 +9,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crossbeam_channel::bounded;
+use salsa::Setter;
 use salsa::plumbing::{AsId, FromId};
-use salsa::{Database, Setter};
 
 #[salsa::db]
 #[derive(Clone)]
 struct TestDb {
-    storage: salsa::Storage<Self>,
+    storage: salsa::Storage,
 }
-
-#[salsa::db]
-impl Database for TestDb {}
 
 #[salsa::input]
 struct Input {
@@ -138,16 +135,16 @@ fn database(on_discard: impl Fn() + Send + Sync + 'static) -> TestDb {
 }
 
 #[salsa::tracked(returns(copy))]
-fn intern(db: &dyn Database, input: Input) -> Value<'_> {
+fn intern(db: &salsa::Storage, input: Input) -> Value<'_> {
     Value::new(db, SameShard(input.value(db)))
 }
 
 #[salsa::tracked(returns(ref))]
-fn payload<'db>(db: &'db dyn Database, value: Value<'db>) -> Arc<str> {
+fn payload<'db>(db: &'db salsa::Storage, value: Value<'db>) -> Arc<str> {
     value.value(db).0.to_string().into()
 }
 
 #[salsa::tracked(returns(ref))]
-fn shared_payload<'db>(db: &'db dyn Database, value: Value<'db>) -> Arc<str> {
+fn shared_payload<'db>(db: &'db salsa::Storage, value: Value<'db>) -> Arc<str> {
     Arc::clone(payload(db, value))
 }

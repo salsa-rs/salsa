@@ -2,9 +2,8 @@
 
 mod common;
 
-use common::LogDatabase;
 use expect_test::expect;
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::tracked]
 struct Owner<'db> {
@@ -31,12 +30,12 @@ struct Child<'db> {
 }
 
 #[salsa::tracked(returns(copy), specify)]
-fn overridable<'db>(db: &'db dyn Database, owner: Owner<'db>) -> Child<'db> {
+fn overridable<'db>(db: &'db salsa::Storage, owner: Owner<'db>) -> Child<'db> {
     Child::new(db, owner.value(db) + 10)
 }
 
 #[salsa::tracked(returns(copy))]
-fn specify_over_derived_memo(db: &dyn Database, input: Input) -> (Child<'_>, Child<'_>) {
+fn specify_over_derived_memo(db: &salsa::Storage, input: Input) -> (Child<'_>, Child<'_>) {
     let owner = Owner::new(db, 1);
     let derived = overridable(db, owner);
     if input.specify(db) {
@@ -49,7 +48,7 @@ fn specify_over_derived_memo(db: &dyn Database, input: Input) -> (Child<'_>, Chi
 }
 
 #[salsa::tracked(returns(copy))]
-fn assign_before_later_input(db: &dyn Database, input: AssignInput) -> (Owner<'_>, Child<'_>) {
+fn assign_before_later_input(db: &salsa::Storage, input: AssignInput) -> (Owner<'_>, Child<'_>) {
     let owner = Owner::new(db, 2);
     let child = Child::new(db, 77);
     overridable::specify(db, owner, child);

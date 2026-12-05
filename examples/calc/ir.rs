@@ -134,7 +134,7 @@ impl Diagnostic {
     }
 
     #[cfg(test)]
-    pub fn render(&self, db: &dyn crate::Db, src: SourceProgram) -> String {
+    pub fn render(&self, db: &crate::CalcStorage, src: SourceProgram) -> String {
         use annotate_snippets::*;
         let line_start = src.text(db)[..self.start].lines().count() + 1;
         let report = [Level::ERROR.primary_title(&self.message).element(

@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{ExecuteValidateLoggerDatabase, LogDatabase};
+use common::ExecuteValidateLoggerDatabase;
 use expect_test::expect;
 
 #[salsa::tracked]
@@ -14,18 +14,18 @@ struct Item<'db> {
 }
 
 #[salsa::tracked(returns(copy), specify)]
-fn specified(db: &dyn salsa::Database, item: Item<'_>) -> u32 {
+fn specified(db: &salsa::Storage, item: Item<'_>) -> u32 {
     item.value(db);
     0
 }
 
 #[salsa::tracked(returns(copy))]
-fn read_specified(db: &dyn salsa::Database, item: Item<'_>) -> u32 {
+fn read_specified(db: &salsa::Storage, item: Item<'_>) -> u32 {
     specified(db, item)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = initial)]
-fn cycle(db: &dyn salsa::Database) -> Option<Item<'_>> {
+fn cycle(db: &salsa::Storage) -> Option<Item<'_>> {
     let item = cycle(db).unwrap_or_else(|| Item::new(db, ()));
 
     specified::specify(db, item, 42);
@@ -34,7 +34,7 @@ fn cycle(db: &dyn salsa::Database) -> Option<Item<'_>> {
 }
 
 fn initial<'db>(
-    _db: &'db dyn salsa::Database,
+    _db: &'db salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Option<Item<'db>>>,
 ) -> Option<Item<'db>> {

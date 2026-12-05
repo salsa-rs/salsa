@@ -3,9 +3,8 @@
 //! Tests for the SIEVE eviction policy.
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 
-use salsa::Database as _;
 use test_log::test;
 
 #[salsa::input]
@@ -17,7 +16,7 @@ struct MyInput {
 #[salsa::tracked]
 impl MyInput {
     #[salsa::tracked(returns(copy), eviction(policy = sieve, capacity = 2))]
-    fn read(self, db: &dyn LogDatabase) -> u32 {
+    fn read(self, db: &HasLogger) -> u32 {
         db.push_log(format!("read({})", self.field(db)));
         self.field(db)
     }

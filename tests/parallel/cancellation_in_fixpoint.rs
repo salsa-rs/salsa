@@ -7,9 +7,9 @@
 //! with an explicit cancellation that does not advance the revision. The retry must start from a
 //! fresh cycle initial value.
 
-use salsa::{Cancelled, Database};
+use salsa::Cancelled;
 
-use crate::setup::{Knobs, KnobsDatabase};
+use crate::setup::KnobsDatabase;
 use crate::sync::thread;
 
 #[salsa::input]
@@ -19,7 +19,7 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), cycle_fn = cycle_fn, cycle_initial = cycle_initial)]
-fn cycle_a(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn cycle_a(db: &KnobsDatabase, input: Input) -> u32 {
     let value = cycle_b(db, input);
 
     db.signal(1);
@@ -30,18 +30,18 @@ fn cycle_a(db: &dyn KnobsDatabase, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_fn = cycle_fn, cycle_initial = cycle_initial)]
-fn cycle_b(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn cycle_b(db: &KnobsDatabase, input: Input) -> u32 {
     let value = cycle_a(db, input);
     value.saturating_add(1).min(input.value(db))
 }
 
 #[salsa::tracked]
-fn cancellation_point(db: &dyn KnobsDatabase, input: Input) {
+fn cancellation_point(db: &KnobsDatabase, input: Input) {
     input.value(db);
 }
 
 fn cycle_initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
     _input: Input,
@@ -50,7 +50,7 @@ fn cycle_initial(
 }
 
 fn cycle_fn(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _cycle: &salsa::Cycle,
     _last_provisional_value: &u32,
     value: u32,
@@ -61,7 +61,7 @@ fn cycle_fn(
 
 #[test]
 fn same_revision_cancellation_leaves_fixpoint_cycle_reusable() {
-    let db = Knobs::default();
+    let db = KnobsDatabase::default();
     let db_writer = db.clone();
     let db_t1 = db.clone();
     let db_waiter = db.clone();

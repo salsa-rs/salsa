@@ -3,7 +3,7 @@
 //! Test that a setting a field on a `#[salsa::input]`
 //! overwrites and returns the old value.
 
-use salsa::{Database, DatabaseImpl, SalsaValue};
+use salsa::{SalsaValue, Storage};
 use test_log::test;
 
 #[salsa::input(debug)]
@@ -27,14 +27,14 @@ enum MyList<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn create_tracked_list(db: &dyn Database, input: MyInput) -> MyTracked<'_> {
+fn create_tracked_list(db: &salsa::Storage, input: MyInput) -> MyTracked<'_> {
     let t0 = MyTracked::new(db, input, MyList::None);
     MyTracked::new(db, input, MyList::Next(t0))
 }
 
 #[test]
 fn execute() {
-    DatabaseImpl::new().attach(|db| {
+    Storage::default().attach(|db| {
         let input = MyInput::new(db, "foo".to_string());
         let t0: MyTracked = create_tracked_list(db, input);
         let t1 = create_tracked_list(db, input);

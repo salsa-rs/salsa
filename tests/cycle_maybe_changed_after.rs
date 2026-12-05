@@ -4,7 +4,7 @@
 mod common;
 
 use crate::common::EventLoggerDatabase;
-use salsa::{Database, Durability, Setter};
+use salsa::{Durability, Setter};
 
 #[salsa::input(debug)]
 struct Input {
@@ -21,12 +21,12 @@ struct Output<'db> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=query_a_initial)]
-fn query_c(db: &dyn salsa::Database, input: Input) -> u32 {
+fn query_c(db: &salsa::Storage, input: Input) -> u32 {
     query_d(db, input)
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_d(db: &dyn salsa::Database, input: Input) -> u32 {
+fn query_d(db: &salsa::Storage, input: Input) -> u32 {
     let value = query_c(db, input);
     if value < input.max(db) * 2 {
         // Only the first iteration depends on value but the entire
@@ -40,7 +40,7 @@ fn query_d(db: &dyn salsa::Database, input: Input) -> u32 {
 }
 
 fn query_a_initial(
-    _db: &dyn Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
     _input: Input,
@@ -54,12 +54,12 @@ fn query_a_initial(
 #[test_log::test]
 fn first_iteration_input_only() {
     #[salsa::tracked(returns(copy), cycle_initial=query_a_initial)]
-    fn query_a(db: &dyn salsa::Database, input: Input) -> u32 {
+    fn query_a(db: &salsa::Storage, input: Input) -> u32 {
         query_b(db, input)
     }
 
     #[salsa::tracked(returns(copy))]
-    fn query_b(db: &dyn salsa::Database, input: Input) -> u32 {
+    fn query_b(db: &salsa::Storage, input: Input) -> u32 {
         let value = query_a(db, input);
 
         if value < input.max(db) {
@@ -103,7 +103,7 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     #[salsa::tracked]
     impl<'db> ClassLiteral<'db> {
         #[salsa::tracked(returns(copy))]
-        fn context(self, db: &'db dyn salsa::Database) -> u32 {
+        fn context(self, db: &'db salsa::Storage) -> u32 {
             let scope = self.scope(db);
 
             // Access a field on `scope` that changed in the new revision.
@@ -118,7 +118,7 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     }
 
     #[salsa::tracked(returns(copy))]
-    fn create_interned<'db>(db: &'db dyn salsa::Database, scope: Scope<'db>) -> ClassLiteral<'db> {
+    fn create_interned<'db>(db: &'db salsa::Storage, scope: Scope<'db>) -> ClassLiteral<'db> {
         ClassLiteral::new(db, scope)
     }
 
@@ -128,7 +128,7 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     }
 
     #[salsa::tracked(returns(copy), cycle_initial=head_initial)]
-    fn cycle_head(db: &dyn salsa::Database, input: Input) -> Option<ClassLiteral<'_>> {
+    fn cycle_head(db: &salsa::Storage, input: Input) -> Option<ClassLiteral<'_>> {
         let b = cycle_outer(db, input);
         tracing::info!("query_b = {b:?}");
 
@@ -139,7 +139,7 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     }
 
     fn head_initial<'db>(
-        _db: &'db dyn Database,
+        _db: &'db salsa::Storage,
         _id: salsa::Id,
         _last_provisional_value: Option<&Option<ClassLiteral<'db>>>,
         _input: Input,
@@ -148,12 +148,12 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     }
 
     #[salsa::tracked(returns(copy))]
-    fn cycle_outer(db: &dyn salsa::Database, input: Input) -> Option<ClassLiteral<'_>> {
+    fn cycle_outer(db: &salsa::Storage, input: Input) -> Option<ClassLiteral<'_>> {
         cycle_participant(db, input)
     }
 
     #[salsa::tracked(returns(copy))]
-    fn cycle_participant(db: &dyn salsa::Database, input: Input) -> Option<ClassLiteral<'_>> {
+    fn cycle_participant(db: &salsa::Storage, input: Input) -> Option<ClassLiteral<'_>> {
         let value = cycle_head(db, input);
         tracing::info!("cycle_head = {value:?}");
 
@@ -166,14 +166,14 @@ fn nested_cycle_fewer_dependencies_in_first_iteration() {
     }
 
     #[salsa::tracked(returns(ref))]
-    fn index(db: &dyn salsa::Database, input: Input) -> Index<'_> {
+    fn index(db: &salsa::Storage, input: Input) -> Index<'_> {
         Index {
             scope: Scope::new(db, input.value(db) * 2),
         }
     }
 
     #[salsa::tracked(returns(copy))]
-    fn entry(db: &dyn salsa::Database, input: Input) -> u32 {
+    fn entry(db: &salsa::Storage, input: Input) -> u32 {
         let _ = input.value(db);
         let head = cycle_head(db, input);
 

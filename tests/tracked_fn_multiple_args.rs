@@ -16,13 +16,13 @@ struct MyInterned<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn<'db>(db: &'db dyn salsa::Database, input: MyInput, interned: MyInterned<'db>) -> u32 {
+fn tracked_fn<'db>(db: &'db salsa::Storage, input: MyInput, interned: MyInterned<'db>) -> u32 {
     input.field(db) + interned.field(db)
 }
 
 #[test]
 fn execute() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     let interned = MyInterned::new(&db, 33);
     assert_eq!(tracked_fn(&db, input, interned), 55);

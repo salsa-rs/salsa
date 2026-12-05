@@ -16,18 +16,18 @@ struct Tracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_tracked(db: &dyn salsa::Database, input: MyInput) -> Tracked<'_> {
+fn query_tracked(db: &salsa::Storage, input: MyInput) -> Tracked<'_> {
     Tracked::new(db, format!("{value}", value = input.value(db)))
 }
 
 #[salsa::tracked(returns(clone))]
-fn join<'db>(db: &'db dyn salsa::Database, tracked: Tracked<'db>, with: String) -> String {
+fn join<'db>(db: &'db salsa::Storage, tracked: Tracked<'db>, with: String) -> String {
     format!("{}{}", tracked.value(db), with)
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 1);
 
     let tracked = query_tracked(&db, input);

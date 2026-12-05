@@ -2,7 +2,7 @@
 
 //! Test that `PartialOrd` and `Ord` can be derived for tracked structs
 
-use salsa::{Database, DatabaseImpl};
+use salsa::Storage;
 use test_log::test;
 
 #[salsa::input]
@@ -20,13 +20,13 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn create_tracked(db: &dyn Database, input: Input) -> MyTracked<'_> {
+fn create_tracked(db: &salsa::Storage, input: Input) -> MyTracked<'_> {
     MyTracked::new(db, input.value(db))
 }
 
 #[test]
 fn execute() {
-    DatabaseImpl::new().attach(|db| {
+    Storage::default().attach(|db| {
         let input1 = Input::new(db, 20);
         let input2 = Input::new(db, 10);
 

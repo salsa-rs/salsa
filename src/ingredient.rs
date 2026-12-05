@@ -45,7 +45,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// The passed in database needs to be the same one that the ingredient was created with.
     unsafe fn maybe_changed_after(
         &self,
-        zalsa: &Zalsa,
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
@@ -184,10 +183,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// exclusive access to its storage for the duration of this call: no query
     /// execution or mutation may overlap the traversal.
     #[cfg(feature = "salsa_unstable")]
-    unsafe fn memory_usage(
-        &self,
-        _db: &dyn crate::Database,
-    ) -> Option<Vec<crate::database::SlotInfo>> {
+    unsafe fn memory_usage(&self, _db: &crate::Storage) -> Option<Vec<crate::database::SlotInfo>> {
         None
     }
 

@@ -18,14 +18,13 @@ struct TrackedStruct<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn(db: &dyn salsa::Database, input: InputStruct) -> TrackedStruct<'_> {
+fn tracked_fn(db: &salsa::Storage, input: InputStruct) -> TrackedStruct<'_> {
     TrackedStruct::new(db, input.field(db) * 2)
 }
 
 #[test]
 fn execute() {
-    use salsa::plumbing::ZalsaDatabase;
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let interned1 = InternedStruct::new(&db, "Salsa".to_string());
     let interned2 = InternedStruct::new(&db, "Salsa2".to_string());

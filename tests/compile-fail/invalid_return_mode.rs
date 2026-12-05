@@ -1,5 +1,3 @@
-use salsa::Database as Db;
-
 #[salsa::input]
 struct MyInput {
     #[returns(clone)]
@@ -7,7 +5,7 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(not_a_return_mode))]
-fn tracked_fn_invalid_return_mode(db: &dyn Db, input: MyInput) -> String {
+fn tracked_fn_invalid_return_mode(db: &salsa::Storage, input: MyInput) -> String {
     input.text(db)
 }
 

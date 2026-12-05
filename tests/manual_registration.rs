@@ -20,28 +20,25 @@ mod ingredients {
     }
 
     #[salsa::tracked(returns(copy))]
-    pub(super) fn intern<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyInterned<'db> {
+    pub(super) fn intern<'db>(db: &'db super::Storage, input: MyInput) -> MyInterned<'db> {
         MyInterned::new(db, input.field(db))
     }
 
     #[salsa::tracked(returns(copy))]
-    pub(super) fn track<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyTracked<'db> {
+    pub(super) fn track<'db>(db: &'db super::Storage, input: MyInput) -> MyTracked<'db> {
         MyTracked::new(db, input.field(db))
     }
 }
 
 #[salsa::db]
 #[derive(Clone, Default)]
-pub struct DatabaseImpl {
-    storage: salsa::Storage<Self>,
+pub struct Storage {
+    storage: salsa::Storage,
 }
-
-#[salsa::db]
-impl salsa::Database for DatabaseImpl {}
 
 #[test]
 fn single_database() {
-    let db = DatabaseImpl {
+    let db = Storage {
         storage: salsa::Storage::builder()
             .ingredient::<ingredients::track>()
             .ingredient::<ingredients::intern>()
@@ -62,7 +59,7 @@ fn single_database() {
 
 #[test]
 fn multiple_databases() {
-    let db1 = DatabaseImpl {
+    let db1 = Storage {
         storage: salsa::Storage::builder()
             .ingredient::<ingredients::intern>()
             .ingredient::<ingredients::MyInput>()
@@ -75,7 +72,7 @@ fn multiple_databases() {
     assert_eq!(interned.field(&db1), 1);
 
     // Create a second database with different ingredient indices.
-    let db2 = DatabaseImpl {
+    let db2 = Storage {
         storage: salsa::Storage::builder()
             .ingredient::<ingredients::track>()
             .ingredient::<ingredients::intern>()

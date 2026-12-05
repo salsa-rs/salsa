@@ -1,6 +1,6 @@
 #![cfg(feature = "inventory")]
 
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::input]
 struct Input {
@@ -9,17 +9,17 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), cycle_result=cycle_result)]
-fn has_cycle(db: &dyn Database, input: Input) -> i32 {
+fn has_cycle(db: &salsa::Storage, input: Input) -> i32 {
     has_cycle(db, input)
 }
 
-fn cycle_result(db: &dyn Database, _id: salsa::Id, input: Input) -> i32 {
+fn cycle_result(db: &salsa::Storage, _id: salsa::Id, input: Input) -> i32 {
     input.value(db)
 }
 
 #[test]
 fn cycle_result_dependencies_are_recorded() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, 123);
     assert_eq!(has_cycle(&db, input), 123);
 

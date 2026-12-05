@@ -9,9 +9,9 @@
 //! and dereferencing the value panics.
 mod common;
 
-use crate::common::{EventLoggerDatabase, LogDatabase};
+use crate::common::EventLoggerDatabase;
 use expect_test::expect;
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::input(debug)]
 struct ClassNode {
@@ -57,7 +57,7 @@ impl Type<'_> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=infer_class_initial)]
-fn infer_class(db: &dyn salsa::Database, node: ClassNode) -> Type<'_> {
+fn infer_class(db: &salsa::Storage, node: ClassNode) -> Type<'_> {
     Type::Class(Class::new(
         db,
         node.name(db),
@@ -66,7 +66,7 @@ fn infer_class(db: &dyn salsa::Database, node: ClassNode) -> Type<'_> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn infer_type_param(db: &dyn salsa::Database, node: TypeParamNode) -> TypeParam<'_> {
+fn infer_type_param(db: &salsa::Storage, node: TypeParamNode) -> TypeParam<'_> {
     if let Some(constraint) = node.constraint(db) {
         // Reuse the type param from the class if any.
         // The example is a bit silly, because it's a reduction of what we have in Astral's type checker
@@ -86,7 +86,7 @@ fn infer_type_param(db: &dyn salsa::Database, node: TypeParamNode) -> TypeParam<
 }
 
 fn infer_class_initial<'db>(
-    _db: &'db dyn Database,
+    _db: &'db salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&Type<'db>>,
     _node: ClassNode,

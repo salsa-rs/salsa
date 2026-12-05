@@ -4,13 +4,12 @@
 //! compiles and executes successfully.
 #![allow(warnings)]
 
-use common::LogDatabase as _;
 use expect_test::expect;
 
 mod common;
 
 trait TrackedTrait {
-    fn tracked_trait_fn(self, db: &dyn salsa::Database) -> &u32;
+    fn tracked_trait_fn(self, db: &salsa::Storage) -> &u32;
 }
 
 #[salsa::input]
@@ -22,30 +21,30 @@ struct MyInput {
 #[salsa::tracked]
 impl MyInput {
     #[salsa::tracked]
-    fn tracked_fn(self, db: &dyn salsa::Database) -> u32 {
+    fn tracked_fn(self, db: &salsa::Storage) -> u32 {
         self.field(db) * 2
     }
 
     #[salsa::tracked(returns(ref))]
-    fn tracked_fn_ref(self, db: &dyn salsa::Database) -> u32 {
+    fn tracked_fn_ref(self, db: &salsa::Storage) -> u32 {
         self.field(db) * 3
     }
 
     #[salsa::tracked]
-    fn tracked_unit(self, _db: &dyn salsa::Database) {}
+    fn tracked_unit(self, _db: &salsa::Storage) {}
 }
 
 #[salsa::tracked]
 impl TrackedTrait for MyInput {
     #[salsa::tracked]
-    fn tracked_trait_fn(self, db: &dyn salsa::Database) -> u32 {
+    fn tracked_trait_fn(self, db: &salsa::Storage) -> u32 {
         self.field(db) * 4
     }
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let object = MyInput::new(&mut db, 22);
     assert_eq!(*object.tracked_fn(&db), 44);
     assert_eq!(*object.tracked_fn_ref(&db), 66);

@@ -36,16 +36,15 @@ impl DatabaseKeyIndex {
     pub(crate) fn maybe_changed_after(
         &self,
         db: crate::database::RawDatabase<'_>,
-        zalsa: &Zalsa,
         last_verified_at: crate::Revision,
     ) -> VerifyResult {
         // SAFETY: The `db` belongs to the ingredient
         unsafe {
             // here, `db` has to be either the correct type already, or a subtype (as far as trait
             // hierarchy is concerned)
-            zalsa
+            db.zalsa()
                 .lookup_ingredient(self.ingredient_index())
-                .maybe_changed_after(zalsa, db, self.key_index(), last_verified_at)
+                .maybe_changed_after(db, self.key_index(), last_verified_at)
         }
     }
 

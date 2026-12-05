@@ -1,189 +1,116 @@
-use std::borrow::Cow;
 use std::ptr::NonNull;
 
-use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, ZalsaDatabase};
-use crate::zalsa_local::CancellationToken;
-use crate::{Durability, Revision};
+use crate::Storage;
+use crate::plumbing::ZalsaLocal;
+use crate::zalsa::Zalsa;
+
+/// `Self` "inherits" from `From`.
+///
+/// The inheritance chains form a tree (single inheritance) whose root is [`crate::Storage`].
+///
+/// Do not implement this by hand, instead use the `#[db]` macro.
+///
+/// # Safety
+///
+/// There must be a valid instance of `From` at offset 0 of this type.
+///
+/// You must also not override `parent()` and `parent_mut()`.
+pub unsafe trait InheritsDb<From = Storage>: Sized + 'static {
+    #[inline(always)]
+    fn parent(&self) -> &From {
+        // SAFETY: The trait's precondition.
+        unsafe { &*(self as *const Self as *const From) }
+    }
+    #[inline(always)]
+    fn parent_mut(&mut self) -> &mut From {
+        // SAFETY: The trait's precondition.
+        unsafe { &mut *(self as *mut Self as *mut From) }
+    }
+}
+// SAFETY: Obviously, we have `T` at offset 0.
+unsafe impl<T: 'static> InheritsDb<T> for T {}
+
+pub(crate) trait DatabaseExt: InheritsDb {
+    #[inline(always)]
+    fn storage(&self) -> &Storage {
+        self.parent()
+    }
+
+    #[inline(always)]
+    fn zalsa(&self) -> &Zalsa {
+        self.parent().zalsa()
+    }
+
+    #[inline(always)]
+    fn zalsa_local(&self) -> &ZalsaLocal {
+        self.parent().zalsa_local()
+    }
+
+    #[inline(always)]
+    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
+        (self.zalsa(), self.zalsa_local())
+    }
+}
+impl<Db: InheritsDb> DatabaseExt for Db {}
 
 #[derive(Copy, Clone)]
 #[repr(transparent)]
 pub struct RawDatabase<'db> {
-    pub(crate) ptr: NonNull<()>,
-    _marker: std::marker::PhantomData<&'db dyn Database>,
+    /// INVARIANT: This always points to a valid `Storage` (this is a raw pointer to keep provenance for the entire allocation).
+    ptr: NonNull<Storage>,
+    _marker: std::marker::PhantomData<&'db Storage>,
 }
 
-impl<'db, Db: Database + ?Sized> From<&'db Db> for RawDatabase<'db> {
+impl<'db, Db: InheritsDb> From<&'db Db> for RawDatabase<'db> {
     #[inline]
     fn from(db: &'db Db) -> Self {
         RawDatabase {
+            // INVARIANT: Follows from `Db: Database: ZalsaDatabase: InheritsDb` and `InheritsDb` precondition.
             ptr: NonNull::from(db).cast(),
             _marker: std::marker::PhantomData,
         }
     }
 }
 
-impl<'db, Db: Database + ?Sized> From<&'db mut Db> for RawDatabase<'db> {
-    #[inline]
-    fn from(db: &'db mut Db) -> Self {
-        RawDatabase {
-            ptr: NonNull::from(db).cast(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-/// The trait implemented by all Salsa databases.
-/// You can create your own subtraits of this trait using the `#[salsa::db]`(`crate::db`) procedural macro.
-pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
-    /// Enforces the configured eviction policies for all tracked functions.
+impl<'db> RawDatabase<'db> {
+    /// # Safety
     ///
-    /// Like [`Self::trigger_lru_eviction`], this cancels running queries and
-    /// waits for outstanding snapshots to be dropped.
-    #[cfg(feature = "salsa_unstable")]
-    fn trigger_eviction(&mut self) {
-        self.trigger_lru_eviction();
-    }
-
-    /// Enforces current eviction limits, evicting entries if necessary.
-    ///
-    /// **WARNING:** Just like an ordinary write, this method triggers
-    /// cancellation. If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    fn trigger_lru_eviction(&mut self) {
-        let zalsa_mut = self.zalsa_mut();
-        zalsa_mut.evict_lru();
-    }
-
-    /// A "synthetic write" causes the system to act *as though* some
-    /// input of durability `durability` has changed, triggering a new revision.
-    /// This is mostly useful for profiling scenarios.
-    ///
-    /// **WARNING:** Just like an ordinary write, this method triggers
-    /// cancellation. If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `durability` is [`Durability::NEVER_CHANGE`].
-    fn synthetic_write(&mut self, durability: Durability) {
-        let zalsa_mut = self.zalsa_mut();
-        zalsa_mut.new_revision();
-        zalsa_mut.runtime_mut().report_tracked_write(durability);
-    }
-
-    /// This method cancels all outstanding computations.
-    /// If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    fn trigger_cancellation(&mut self) {
-        let _ = self.zalsa_mut();
-    }
-
-    /// Retrieves a [`CancellationToken`] for the current database handle.
-    fn cancellation_token(&self) -> CancellationToken {
-        self.zalsa_local().cancellation_token()
-    }
-
-    /// Reports that the query depends on some state unknown to salsa.
-    ///
-    /// Queries which report untracked reads will be re-executed in the next
-    /// revision.
-    fn report_untracked_read(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa_local.report_untracked_read(zalsa.current_revision())
-    }
-
-    /// Return the "debug name" (i.e., the struct name, etc) for an "ingredient",
-    /// which are the fine-grained components we use to track data. This is intended
-    /// for debugging and the contents of the returned string are not semver-guaranteed.
-    ///
-    /// Ingredient indices can be extracted from [`DatabaseKeyIndex`](`crate::DatabaseKeyIndex`) values.
-    fn ingredient_debug_name(&self, ingredient_index: IngredientIndex) -> Cow<'_, str> {
-        Cow::Borrowed(
-            self.zalsa()
-                .lookup_ingredient(ingredient_index)
-                .debug_name(),
-        )
-    }
-
-    /// Starts unwinding the stack if the current revision is cancelled.
-    ///
-    /// This method can be called by query implementations that perform
-    /// potentially expensive computations, in order to speed up propagation of
-    /// cancellation.
-    ///
-    /// Cancellation will automatically be triggered by salsa on any query
-    /// invocation.
-    ///
-    /// This method should not be overridden by `Database` implementors. A
-    /// `salsa_event` is emitted when this method is called, so that should be
-    /// used instead.
-    fn unwind_if_revision_cancelled(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
-    }
-
-    /// Execute `op` with the database in thread-local storage for debug print-outs.
+    /// The real type must be `Db` or a subtype.
     #[inline(always)]
-    fn attach<R>(&self, op: impl FnOnce(&Self) -> R) -> R
-    where
-        Self: Sized,
-    {
-        crate::attach::attach(self, || op(self))
+    pub(crate) unsafe fn downcast_unchecked<Db: InheritsDb>(self) -> &'db Db {
+        // SAFETY: Our precondition, and `InheritsDb`'s precondition of being at offset 0.
+        unsafe { self.ptr.cast::<Db>().as_ref() }
     }
 
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    fn zalsa_register_downcaster(&self) -> &DatabaseDownCaster<dyn Database> {
-        self.zalsa().views().downcaster_for::<dyn Database>()
-        // The no-op downcaster is special cased in view caster construction.
-    }
-
-    #[doc(hidden)]
     #[inline(always)]
-    fn downcast(&self) -> &dyn Database
-    where
-        Self: Sized,
-    {
-        // No-op
-        self
+    pub(crate) fn storage(self) -> &'db Storage {
+        // SAFETY: `self.ptr`'s invariant.
+        unsafe { self.ptr.as_ref() }
     }
-}
 
-/// Upcast to a `dyn Database`.
-///
-/// Only required because upcasting does not work for unsized generic parameters.
-pub trait AsDynDatabase {
-    fn as_dyn_database(&self) -> &dyn Database;
-}
-
-impl<T: Database> AsDynDatabase for T {
     #[inline(always)]
-    fn as_dyn_database(&self) -> &dyn Database {
-        self
+    pub(crate) fn zalsa(self) -> &'db Zalsa {
+        self.storage().zalsa()
     }
-}
 
-pub fn current_revision<Db: ?Sized + Database>(db: &Db) -> Revision {
-    db.zalsa().current_revision()
+    #[inline(always)]
+    pub(crate) fn zalsa_local(self) -> &'db ZalsaLocal {
+        self.storage().zalsa_local()
+    }
 }
 
 #[cfg(feature = "persistence")]
 mod persistence {
     use crate::plumbing::Ingredient;
     use crate::zalsa::Zalsa;
-    use crate::{Database, IngredientIndex, Runtime};
+    use crate::{IngredientIndex, Runtime, Storage};
 
     use std::fmt;
 
     use serde::de::{self, DeserializeSeed, SeqAccess};
     use serde::ser::SerializeMap;
 
-    impl dyn Database {
+    impl Storage {
         /// Returns a type implementing [`serde::Serialize`], that can be used to serialize the
         /// current state of the database.
         ///
@@ -212,7 +139,7 @@ mod persistence {
 
     impl<'db> SerializeDatabase<'db> {
         /// Acquires exclusive storage access for the lifetime of the serializer.
-        fn new(db: &'db mut dyn Database) -> Self {
+        fn new(db: &'db mut Storage) -> Self {
             let zalsa = db.zalsa_mut();
             Self {
                 runtime: zalsa.runtime(),
@@ -427,9 +354,9 @@ pub(crate) use memory_usage::{MemoInfo, SlotInfo};
 mod memory_usage {
     use hashbrown::HashMap;
 
-    use crate::Database;
+    use crate::Storage;
 
-    impl dyn Database {
+    impl Storage {
         /// Returns memory usage information about ingredients in the database.
         ///
         /// **WARNING:** Just like an ordinary write, this method triggers

@@ -3,7 +3,7 @@
 mod common;
 
 use expect_test::expect;
-use salsa::{Accumulator, Database};
+use salsa::Accumulator;
 use test_log::test;
 
 #[salsa::input(debug)]
@@ -22,7 +22,7 @@ impl std::fmt::Debug for Log {
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_logs(db: &dyn salsa::Database, input: MyInput) {
+fn push_logs(db: &salsa::Storage, input: MyInput) {
     for i in 0..input.count(db) {
         Log(format!("#{i}")).accumulate(db);
     }
@@ -30,7 +30,7 @@ fn push_logs(db: &dyn salsa::Database, input: MyInput) {
 
 #[test]
 fn accumulate_custom_debug() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let input = MyInput::new(db, 2);
         let logs = push_logs::accumulated::<Log>(db, input);
         expect![[r##"

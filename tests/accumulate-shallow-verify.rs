@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::LogDatabase;
+use common::HasLogger;
 use salsa::{Accumulator, Setter};
 
 #[salsa::input]
@@ -17,12 +17,12 @@ struct List {
 struct Values(u32);
 
 #[salsa::tracked(returns(copy))]
-fn compute_single(db: &dyn LogDatabase, input: List) {
+fn compute_single(db: &HasLogger, input: List) {
     Values(input.value(db)).accumulate(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn compute(db: &dyn LogDatabase, input: List) {
+fn compute(db: &HasLogger, input: List) {
     compute_single(db, input);
     if let Some(next) = input.next(db) {
         compute(db, next);

@@ -11,13 +11,13 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> u32 {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> u32 {
     input.field(db) * 2
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     assert_eq!(tracked_fn(&db, input), 44);
 }

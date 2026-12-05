@@ -35,7 +35,7 @@ struct Literal<'db> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
-fn u(db: &dyn salsa::Database, input: Input) -> u32 {
+fn u(db: &salsa::Storage, input: Input) -> u32 {
     let w = w(db, input);
     if w == 1 {
         c(db, input);
@@ -44,12 +44,12 @@ fn u(db: &dyn salsa::Database, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
-fn w(db: &dyn salsa::Database, input: Input) -> u32 {
+fn w(db: &salsa::Storage, input: Input) -> u32 {
     u(db, input).max(1)
 }
 
 #[salsa::tracked(cycle_initial = |_, _, _, _| ())]
-fn c(db: &dyn salsa::Database, input: Input) {
+fn c(db: &salsa::Storage, input: Input) {
     if input.phase(db) == 3 {
         // b finishes before c discovers its dependency on the outer a.
         b(db, input);
@@ -58,12 +58,12 @@ fn c(db: &dyn salsa::Database, input: Input) {
 }
 
 #[salsa::tracked(cycle_initial = |_, _, _, _| ())]
-fn b(db: &dyn salsa::Database, input: Input) {
+fn b(db: &salsa::Storage, input: Input) {
     c(db, input);
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None, cycle_fn = recover)]
-fn a(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
+fn a(db: &salsa::Storage, input: Input) -> Option<Literal<'_>> {
     if choose(db, input) == 0 {
         a(db, input);
         Some(Literal::new(db, input.payload(db)))
@@ -77,7 +77,7 @@ fn a(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 99)]
-fn choose(db: &dyn salsa::Database, input: Input) -> u32 {
+fn choose(db: &salsa::Storage, input: Input) -> u32 {
     if choose(db, input) == 99 {
         a(db, input);
         0
@@ -87,7 +87,7 @@ fn choose(db: &dyn salsa::Database, input: Input) -> u32 {
 }
 
 fn recover<'db>(
-    db: &'db dyn salsa::Database,
+    db: &'db salsa::Storage,
     _cycle: &salsa::Cycle,
     previous: &Option<Literal<'db>>,
     current: Option<Literal<'db>>,
@@ -102,11 +102,7 @@ fn recover<'db>(
 }
 
 #[salsa::tracked(returns(copy))]
-fn read_previous_literal<'db>(
-    db: &'db dyn salsa::Database,
-    input: Input,
-    literal: Literal<'db>,
-) -> u32 {
+fn read_previous_literal<'db>(db: &'db salsa::Storage, input: Input, literal: Literal<'db>) -> u32 {
     // Changing the payload forces this query to execute during validation. The
     // previous result's dependencies must be validated before it reads the literal.
     input.payload(db);
@@ -124,7 +120,7 @@ fn recovery_validates_previous_inputs_before_tracked_reads() {
 }
 
 fn check_recovery_retains_inputs(read_previous_in_recovery: bool) {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = Input::new(&db, 1, 666, read_previous_in_recovery);
 
     // Warm from u, then enter the old cycle from w through a.

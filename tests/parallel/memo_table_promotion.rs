@@ -1,6 +1,6 @@
-use salsa::{Database, Setter};
+use salsa::Setter;
 
-use crate::Knobs;
+use crate::KnobsDatabase;
 use crate::sync::thread;
 
 #[salsa::input]
@@ -10,19 +10,19 @@ struct File {
 }
 
 #[salsa::tracked(returns(ref))]
-fn byte_len(db: &dyn Database, file: File) -> usize {
+fn byte_len(db: &KnobsDatabase, file: File) -> usize {
     file.text(db).len()
 }
 
 #[salsa::tracked(returns(copy))]
-fn line_count(db: &dyn Database, file: File) -> usize {
+fn line_count(db: &KnobsDatabase, file: File) -> usize {
     file.text(db).lines().count()
 }
 
 #[test_log::test]
 fn promotion_preserves_a_concurrent_replacement() {
     let race = || {
-        let mut db = Knobs::default();
+        let mut db = KnobsDatabase::default();
         let file = File::new(&db, "a".to_owned());
         assert_eq!(*byte_len(&db, file), 1);
         file.set_text(&mut db).to("a\nb".to_owned());

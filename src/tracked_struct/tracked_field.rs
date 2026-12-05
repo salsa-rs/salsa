@@ -62,12 +62,11 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        zalsa: &crate::zalsa::Zalsa,
-        _db: crate::database::RawDatabase<'_>,
+        db: crate::database::RawDatabase<'_>,
         input: Id,
         revision: crate::Revision,
     ) -> VerifyResult {
-        let data = <super::IngredientImpl<C>>::data_raw(zalsa.table(), input);
+        let data = <super::IngredientImpl<C>>::data_raw(db.zalsa().table(), input);
         let field_changed_at = unsafe { (&(*data).revisions)[self.field_index].load() };
         VerifyResult::changed_if(field_changed_at > revision)
     }

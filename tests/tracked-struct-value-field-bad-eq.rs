@@ -5,9 +5,9 @@
 //! if we were to execute from scratch.
 
 use expect_test::expect;
-use salsa::{Database, Setter};
+use salsa::Setter;
 mod common;
-use common::LogDatabase;
+
 use test_log::test;
 
 #[salsa::input]
@@ -41,18 +41,18 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn the_fn(db: &dyn Database, input: MyInput) -> bool {
+fn the_fn(db: &salsa::Storage, input: MyInput) -> bool {
     let tracked = make_tracked_struct(db, input);
     read_tracked_struct(db, tracked)
 }
 
 #[salsa::tracked(returns(copy))]
-fn make_tracked_struct(db: &dyn Database, input: MyInput) -> MyTracked<'_> {
+fn make_tracked_struct(db: &salsa::Storage, input: MyInput) -> MyTracked<'_> {
     MyTracked::new(db, BadEq::from(input.field(db)))
 }
 
 #[salsa::tracked(returns(copy))]
-fn read_tracked_struct<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> bool {
+fn read_tracked_struct<'db>(db: &'db salsa::Storage, tracked: MyTracked<'db>) -> bool {
     tracked.field(db).field
 }
 

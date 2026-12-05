@@ -13,8 +13,6 @@
 
 use std::hint::black_box;
 
-use salsa::Database as _;
-
 #[path = "eviction/support.rs"]
 mod support;
 

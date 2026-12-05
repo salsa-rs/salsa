@@ -20,7 +20,7 @@
 
 use crate::sync::thread;
 
-use crate::setup::{Knobs, KnobsDatabase};
+use crate::setup::KnobsDatabase;
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -29,12 +29,12 @@ const MIN: CycleValue = CycleValue(0);
 const MAX: CycleValue = CycleValue(1);
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_a(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_a(db: &KnobsDatabase) -> CycleValue {
     query_b(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_b(db: &KnobsDatabase) -> CycleValue {
     // Wait for thread 2 to have entered `query_c`.
     tracing::debug!("Wait for signal 1 from thread 2");
     db.wait_for(1);
@@ -55,7 +55,7 @@ fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_c(db: &KnobsDatabase) -> CycleValue {
     tracing::debug!("query_c: signaling thread1 to call c");
     db.signal(1);
 
@@ -68,7 +68,7 @@ fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
 }
 
 fn cycle_initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {
@@ -78,7 +78,7 @@ fn cycle_initial(
 #[test_log::test]
 fn the_test() {
     crate::sync::check(|| {
-        let db_t1 = Knobs::default();
+        let db_t1 = KnobsDatabase::default();
 
         let db_t2 = db_t1.clone();
 

@@ -6,7 +6,7 @@
 //! are the accumulated values from another query.
 
 mod common;
-use common::{LogDatabase, LoggerDatabase};
+use common::{HasLogger, LoggerDatabase};
 use expect_test::expect;
 use salsa::{Accumulator, Setter};
 use test_log::test;
@@ -23,7 +23,7 @@ struct List {
 struct Integers(u32);
 
 #[salsa::tracked(returns(copy))]
-fn compute(db: &dyn LogDatabase, input: List) -> u32 {
+fn compute(db: &HasLogger, input: List) -> u32 {
     db.push_log(format!("compute({input:?})",));
 
     // always pushes 0

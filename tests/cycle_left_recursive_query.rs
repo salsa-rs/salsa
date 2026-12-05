@@ -1,13 +1,13 @@
 #![cfg(all(feature = "inventory", feature = "accumulator"))]
 
-use crate::common::{ExecuteValidateLoggerDatabase, LogDatabase};
+use crate::common::ExecuteValidateLoggerDatabase;
 use expect_test::expect;
-use salsa::{Database, Durability, Id};
+use salsa::{Durability, Id};
 
 mod common;
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_a(db: &dyn salsa::Database) -> Interned<'_> {
+fn query_a(db: &salsa::Storage) -> Interned<'_> {
     let interned = query_b(db);
     let value = interned.value(db);
 
@@ -19,19 +19,19 @@ fn query_a(db: &dyn salsa::Database) -> Interned<'_> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_b(db: &dyn Database) -> Interned<'_> {
+fn query_b(db: &salsa::Storage) -> Interned<'_> {
     let interned = query_a(db);
     query_x(db, interned);
     interned
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_x<'db>(db: &'db dyn Database, _i: Interned<'db>) {
+fn query_x<'db>(db: &'db salsa::Storage, _i: Interned<'db>) {
     StableInput::get(db).value(db);
 }
 
 fn cycle_initial<'db>(
-    db: &'db dyn Database,
+    db: &'db salsa::Storage,
     _id: Id,
     _last_provisional_value: Option<&Interned<'db>>,
 ) -> Interned<'db> {

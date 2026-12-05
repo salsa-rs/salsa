@@ -5,7 +5,7 @@
 mod common;
 
 use expect_test::expect;
-use salsa::{Accumulator, Database};
+use salsa::Accumulator;
 use test_log::test;
 
 // A(1) {
@@ -34,12 +34,12 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_logs(db: &dyn Database) {
+fn push_logs(db: &salsa::Storage) {
     push_a_logs(db, MyInput::new(db, 1));
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_a_logs(db: &dyn Database, input: MyInput) {
+fn push_a_logs(db: &salsa::Storage, input: MyInput) {
     Log("log a".to_string()).accumulate(db);
     if input.n(db) == 1 {
         push_b_logs(db);
@@ -52,32 +52,32 @@ fn push_a_logs(db: &dyn Database, input: MyInput) {
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_b_logs(db: &dyn Database) {
+fn push_b_logs(db: &salsa::Storage) {
     Log("log b".to_string()).accumulate(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_c_logs(db: &dyn Database) {
+fn push_c_logs(db: &salsa::Storage) {
     Log("log c".to_string()).accumulate(db);
     push_d_logs(db);
     push_e_logs(db);
 }
 
 // Note this isn't tracked
-fn push_d_logs(db: &dyn Database) {
+fn push_d_logs(db: &salsa::Storage) {
     Log("log d".to_string()).accumulate(db);
     push_a_logs(db, MyInput::new(db, 2));
     push_b_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_e_logs(db: &dyn Database) {
+fn push_e_logs(db: &salsa::Storage) {
     Log("log e".to_string()).accumulate(db);
 }
 
 #[test]
 fn accumulate_no_duplicates() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let logs = push_logs::accumulated::<Log>(db);
         // Test that there aren't duplicate B logs.
         // Note that log A appears twice, because they both come

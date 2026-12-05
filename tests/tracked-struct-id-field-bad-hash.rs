@@ -8,7 +8,7 @@
 //! ids are based on the *hash* of the untracked fields, ids are generational
 //! based on the field values.
 
-use salsa::{Database as Db, Setter};
+use salsa::Setter;
 use test_log::test;
 
 #[salsa::input]
@@ -40,14 +40,14 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn the_fn(db: &dyn Db, input: MyInput) {
+fn the_fn(db: &salsa::Storage, input: MyInput) {
     let tracked0 = MyTracked::new(db, BadHash::from(input.field(db)));
     assert_eq!(tracked0.field(db).field, input.field(db));
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::new(&db, 1);
     the_fn(&db, input);
@@ -56,18 +56,18 @@ fn execute() {
 }
 
 #[salsa::tracked(returns(copy))]
-fn create_tracked(db: &dyn Db, input: MyInput) -> MyTracked<'_> {
+fn create_tracked(db: &salsa::Storage, input: MyInput) -> MyTracked<'_> {
     MyTracked::new(db, BadHash::from(input.field(db)))
 }
 
 #[salsa::tracked(returns(copy))]
-fn with_tracked<'db>(db: &'db dyn Db, tracked: MyTracked<'db>) -> u64 {
+fn with_tracked<'db>(db: &'db salsa::Storage, tracked: MyTracked<'db>) -> u64 {
     tracked.field(db).field
 }
 
 #[test]
 fn dependent_query() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::new(&db, 1);
     let tracked = create_tracked(&db, input);

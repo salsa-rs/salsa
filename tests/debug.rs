@@ -3,7 +3,7 @@
 //! Test that `DeriveWithDb` is correctly derived.
 
 use expect_test::expect;
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::input(debug)]
 struct MyInput {
@@ -25,7 +25,7 @@ struct ComplexStruct {
 
 #[test]
 fn input() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let input = MyInput::new(db, 22);
         let not_salsa = NotSalsa {
             field: "it's salsa time".to_string(),
@@ -40,7 +40,7 @@ fn input() {
 }
 
 #[salsa::tracked(returns(clone))]
-fn leak_debug_string(_db: &dyn salsa::Database, input: MyInput) -> String {
+fn leak_debug_string(_db: &salsa::Storage, input: MyInput) -> String {
     format!("{input:?}")
 }
 
@@ -49,7 +49,7 @@ fn leak_debug_string(_db: &dyn salsa::Database, input: MyInput) -> String {
 /// Don't try this at home, kids.
 #[test]
 fn untracked_dependencies() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::new(&db, 22);
 
@@ -68,17 +68,17 @@ fn untracked_dependencies() {
 }
 
 #[salsa::tracked(returns(copy))]
-fn dep_a(db: &dyn salsa::Database, input: MyInput) -> u32 {
+fn dep_a(db: &salsa::Storage, input: MyInput) -> u32 {
     input.field(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn dep_b(db: &dyn salsa::Database, input: MyInput) -> u32 {
+fn dep_b(db: &salsa::Storage, input: MyInput) -> u32 {
     input.field(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn debug_branch_query(db: &dyn salsa::Database, selector: MyInput, a: MyInput, b: MyInput) -> u32 {
+fn debug_branch_query(db: &salsa::Storage, selector: MyInput, a: MyInput, b: MyInput) -> u32 {
     // `Debug` for salsa structs is explicitly untracked; branching on it is unsound.
     // This test demonstrates it can break the backdate invariant.
     let s = format!("{selector:?}");
@@ -94,7 +94,7 @@ fn debug_branch_query(db: &dyn salsa::Database, selector: MyInput, a: MyInput, b
 #[test]
 #[cfg_attr(debug_assertions, should_panic(expected = "returned the same value"))]
 fn debug_branch_can_trip_backdate_assertion() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let selector = MyInput::new(&db, 0);
     let a = MyInput::new(&db, 0);
@@ -137,14 +137,14 @@ impl std::fmt::Debug for DerivedCustom<'_> {
 }
 
 #[salsa::tracked(returns(clone))]
-fn leak_derived_custom(db: &dyn salsa::Database, input: MyInput, value: u32) -> String {
+fn leak_derived_custom(db: &salsa::Storage, input: MyInput, value: u32) -> String {
     let c = DerivedCustom::new(db, input, value);
     format!("{c:?}")
 }
 
 #[test]
 fn custom_debug_impl() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::new(&db, 22);
 

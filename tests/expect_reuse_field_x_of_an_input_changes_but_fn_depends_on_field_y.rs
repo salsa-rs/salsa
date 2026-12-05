@@ -6,7 +6,7 @@
 #![allow(dead_code)]
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 use expect_test::expect;
 use salsa::Setter;
 
@@ -19,13 +19,13 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn result_depends_on_x(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn result_depends_on_x(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("result_depends_on_x({input:?})"));
     input.x(db) + 1
 }
 
 #[salsa::tracked(returns(copy))]
-fn result_depends_on_y(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn result_depends_on_y(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("result_depends_on_y({input:?})"));
     input.y(db) - 1
 }

@@ -28,18 +28,18 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_a(db: &dyn salsa::Database, input: Input) -> CycleValue {
+fn query_a(db: &salsa::Storage, input: Input) -> CycleValue {
     query_b(db, input)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_b(db: &dyn salsa::Database, input: Input) -> CycleValue {
+fn query_b(db: &salsa::Storage, input: Input) -> CycleValue {
     let c_value = query_c(db, input);
     CycleValue(c_value.0 + input.value(db).max(1)).min(MAX)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_c(db: &dyn salsa::Database, input: Input) -> CycleValue {
+fn query_c(db: &salsa::Storage, input: Input) -> CycleValue {
     let d_value = query_d(db, input);
 
     if d_value > CycleValue(0) {
@@ -53,17 +53,17 @@ fn query_c(db: &dyn salsa::Database, input: Input) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_d(db: &dyn salsa::Database, input: Input) -> CycleValue {
+fn query_d(db: &salsa::Storage, input: Input) -> CycleValue {
     query_c(db, input)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_e(db: &dyn salsa::Database, input: Input) -> CycleValue {
+fn query_e(db: &salsa::Storage, input: Input) -> CycleValue {
     query_c(db, input)
 }
 
 fn initial(
-    _db: &dyn salsa::Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
     _input: Input,
@@ -79,17 +79,16 @@ fn the_test() {
         tracing::debug!("Starting new run");
 
         // This is a bit silly but it works around https://github.com/awslabs/shuttle/issues/192
-        static INITIALIZE: sync::Mutex<Option<(salsa::DatabaseImpl, Input)>> =
-            sync::Mutex::new(None);
+        static INITIALIZE: sync::Mutex<Option<(salsa::Storage, Input)>> = sync::Mutex::new(None);
 
-        fn get_db(f: impl FnOnce(&salsa::DatabaseImpl, Input)) -> (salsa::DatabaseImpl, Input) {
+        fn get_db(f: impl FnOnce(&salsa::Storage, Input)) -> (salsa::Storage, Input) {
             let mut shared = INITIALIZE.lock().unwrap();
 
             if let Some((db, input)) = shared.as_ref() {
                 return (db.clone(), *input);
             }
 
-            let mut db = salsa::DatabaseImpl::default();
+            let mut db = salsa::Storage::default();
 
             let input = Input::new(&db, 0);
 

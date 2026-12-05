@@ -22,8 +22,7 @@
 /// that has never been re-validated or re-recreated in R2.
 use salsa::{Durability, Setter};
 
-#[salsa::db]
-trait Db: salsa::Database {
+trait Db {
     fn file(&self, idx: usize) -> File;
 }
 
@@ -62,18 +61,18 @@ struct Inference<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn index(db: &dyn Db, file: File) -> Index<'_> {
+fn index(db: &Database, file: File) -> Index<'_> {
     let _ = file.field(db);
     Index::new(db, Definitions::new(db, Definition::new(db, file)))
 }
 
 #[salsa::tracked(returns(copy))]
-fn definitions(db: &dyn Db, file: File) -> Definitions<'_> {
+fn definitions(db: &Database, file: File) -> Definitions<'_> {
     index(db, file).definitions(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn infer<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Inference<'db> {
+fn infer<'db>(db: &'db Database, definition: Definition<'db>) -> Inference<'db> {
     let file = definition.file(db);
     if file.field(db) < 1 {
         let dependent_file = db.file(1);
@@ -86,30 +85,26 @@ fn infer<'db>(db: &'db dyn Db, definition: Definition<'db>) -> Inference<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn check(db: &dyn Db, file: File) -> Inference<'_> {
+fn check(db: &Database, file: File) -> Inference<'_> {
     let defs = definitions(db, file);
     infer(db, defs.definition(db))
 }
 
+#[salsa::db]
+#[derive(Default, Clone)]
+struct Database {
+    storage: salsa::Storage,
+    files: Vec<File>,
+}
+
+impl Db for Database {
+    fn file(&self, idx: usize) -> File {
+        self.files[idx]
+    }
+}
+
 #[test]
 fn execute() {
-    #[salsa::db]
-    #[derive(Default, Clone)]
-    struct Database {
-        storage: salsa::Storage<Self>,
-        files: Vec<File>,
-    }
-
-    #[salsa::db]
-    impl salsa::Database for Database {}
-
-    #[salsa::db]
-    impl Db for Database {
-        fn file(&self, idx: usize) -> File {
-            self.files[idx]
-        }
-    }
-
     let mut db = Database::default();
     // Create a file 0 with low durability, and a file 1 with high durability.
 

@@ -6,8 +6,8 @@
 //!
 //! The trick is that the call from Thread T2 comes before B has reached a fixed point.
 //! We want to be sure that C sees the final value (and blocks until it is complete).
+use crate::KnobsDatabase;
 use crate::sync::thread;
-use crate::{Knobs, KnobsDatabase};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -17,7 +17,7 @@ const MID: CycleValue = CycleValue(5);
 const MAX: CycleValue = CycleValue(10);
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_a(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_a(db: &KnobsDatabase) -> CycleValue {
     let b_value = query_b(db);
 
     // When we reach the mid point, signal stage 1 (unblocking T2)
@@ -31,7 +31,7 @@ fn query_a(db: &dyn KnobsDatabase) -> CycleValue {
 }
 
 fn cycle_initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {
@@ -39,14 +39,14 @@ fn cycle_initial(
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_b(db: &KnobsDatabase) -> CycleValue {
     let a_value = query_a(db);
 
     CycleValue(a_value.0 + 1).min(MAX)
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_c(db: &KnobsDatabase) -> CycleValue {
     // Wait until T1 has reached MID then execute `query_b`.
     // This should block and (due to the configuration on our database) signal stage 2.
     db.wait_for(1);
@@ -57,7 +57,7 @@ fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
 #[test_log::test]
 fn the_test() {
     crate::sync::check(|| {
-        let db_t1 = Knobs::default();
+        let db_t1 = KnobsDatabase::default();
 
         let db_t2 = db_t1.clone();
         db_t2.signal_on_will_block(2);

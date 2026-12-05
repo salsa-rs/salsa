@@ -1,6 +1,8 @@
 use std::hint::black_box;
 use std::mem::transmute;
 
+use salsa::Storage;
+
 const MANY: usize = 256;
 
 fn main() {
@@ -12,7 +14,7 @@ fn main() {
 fn input_field_read_many(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let db = salsa::DatabaseImpl::default();
+            let db = Storage::default();
             warm_db(&db);
             let inputs = (0..MANY)
                 .map(|value| InputValue::new(black_box(&db), black_box(value)))
@@ -35,7 +37,7 @@ fn input_field_read_many(bencher: divan::Bencher) {
 fn interned_field_read_many(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let db = salsa::DatabaseImpl::default();
+            let db = Storage::default();
             warm_db(&db);
             let interned_values = (0..MANY)
                 .map(|value| InternedValue::new(black_box(&db), black_box(value)))
@@ -62,7 +64,7 @@ fn interned_field_read_many(bencher: divan::Bencher) {
 fn tracked_field_read_many(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let db = salsa::DatabaseImpl::default();
+            let db = Storage::default();
             warm_db(&db);
             let input = TrackedInput::new(black_box(&db), black_box(MANY));
             // SAFETY: The tracked values are returned together with the database they came from.
@@ -87,7 +89,7 @@ fn tracked_field_read_many(bencher: divan::Bencher) {
 fn untracked_field_read_many(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let db = salsa::DatabaseImpl::default();
+            let db = Storage::default();
             warm_db(&db);
             let input = TrackedInput::new(black_box(&db), black_box(MANY));
             // SAFETY: The tracked values are returned together with the database they came from.
@@ -107,7 +109,7 @@ fn untracked_field_read_many(bencher: divan::Bencher) {
         });
 }
 
-fn warm_db(db: &salsa::DatabaseImpl) {
+fn warm_db(db: &Storage) {
     let input = WarmupInput::new(black_box(db), black_box(13));
     let value = warmup_query(black_box(db), black_box(input));
     assert_eq!(black_box(value), 13);
@@ -125,7 +127,7 @@ struct WarmupInput {
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn warmup_query(db: &dyn salsa::Database, input: WarmupInput) -> usize {
+fn warmup_query(db: &Storage, input: WarmupInput) -> usize {
     input.value(db)
 }
 
@@ -137,7 +139,7 @@ struct InputValue {
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn read_input_field(db: &dyn salsa::Database, input: InputValue) -> usize {
+fn read_input_field(db: &Storage, input: InputValue) -> usize {
     input.value(db)
 }
 
@@ -149,7 +151,7 @@ struct InternedValue<'db> {
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn read_interned_field<'db>(db: &'db dyn salsa::Database, interned: InternedValue<'db>) -> usize {
+fn read_interned_field<'db>(db: &'db Storage, interned: InternedValue<'db>) -> usize {
     interned.value(db)
 }
 
@@ -169,7 +171,7 @@ struct TrackedValue<'db> {
 
 #[salsa::tracked(returns(ref))]
 #[inline(never)]
-fn make_tracked_values(db: &dyn salsa::Database, input: TrackedInput) -> Vec<TrackedValue<'_>> {
+fn make_tracked_values(db: &Storage, input: TrackedInput) -> Vec<TrackedValue<'_>> {
     let count = input.count(db);
 
     (0..count)
@@ -179,12 +181,12 @@ fn make_tracked_values(db: &dyn salsa::Database, input: TrackedInput) -> Vec<Tra
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn read_tracked_field<'db>(db: &'db dyn salsa::Database, tracked: TrackedValue<'db>) -> usize {
+fn read_tracked_field<'db>(db: &'db Storage, tracked: TrackedValue<'db>) -> usize {
     tracked.value(db)
 }
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn read_untracked_field<'db>(db: &'db dyn salsa::Database, tracked: TrackedValue<'db>) -> usize {
+fn read_untracked_field<'db>(db: &'db Storage, tracked: TrackedValue<'db>) -> usize {
     *tracked.index(db)
 }

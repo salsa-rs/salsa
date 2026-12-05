@@ -6,25 +6,25 @@ struct Tracked<'db> {
 #[salsa::tracked]
 impl<'db> Tracked<'db> {
     #[salsa::tracked]
-    fn ref_self(&self, db: &dyn salsa::Database) {}
+    fn ref_self(&self, db: &salsa::Storage) {}
 }
 
 #[salsa::tracked]
 impl<'db> Tracked<'db> {
     #[salsa::tracked]
-    fn ref_mut_self(&mut self, db: &dyn salsa::Database) {}
+    fn ref_mut_self(&mut self, db: &salsa::Storage) {}
 }
 
 #[salsa::tracked]
 impl<'db> Tracked<'db> {
     #[salsa::tracked]
-    fn multiple_lifetimes<'db1>(&mut self, db: &'db1 dyn salsa::Database) {}
+    fn multiple_lifetimes<'db1>(&mut self, db: &'db1 salsa::Storage) {}
 }
 
 #[salsa::tracked]
 impl<'db> Tracked<'db> {
     #[salsa::tracked]
-    fn type_generics<T>(&mut self, db: &dyn salsa::Database) -> T {
+    fn type_generics<T>(&mut self, db: &salsa::Storage) -> T {
         panic!()
     }
 }

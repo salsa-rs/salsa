@@ -5,10 +5,9 @@
 
 use std::cell::Cell;
 
-use common::LogDatabase;
 use expect_test::expect;
 mod common;
-use salsa::{Database, Setter};
+use salsa::Setter;
 use test_log::test;
 
 thread_local! {
@@ -31,7 +30,7 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn function(db: &dyn Database, input: MyInput) -> (usize, usize) {
+fn function(db: &salsa::Storage, input: MyInput) -> (usize, usize) {
     // Read input 1
     let _field1 = input.field1(db);
 
@@ -52,7 +51,7 @@ fn function(db: &dyn Database, input: MyInput) -> (usize, usize) {
 }
 
 #[salsa::tracked(returns(copy))]
-fn counter_field<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> usize {
+fn counter_field<'db>(db: &'db salsa::Storage, tracked: MyTracked<'db>) -> usize {
     tracked.counter(db)
 }
 

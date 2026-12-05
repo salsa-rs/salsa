@@ -19,7 +19,7 @@ struct TrackedStruct<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> Option<TrackedStruct<'_>> {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> Option<TrackedStruct<'_>> {
     if input.field(db) == 1 {
         Some(TrackedStruct::new(db, 1))
     } else {
@@ -29,7 +29,7 @@ fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> Option<TrackedStruct<
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 1);
     assert!(tracked_fn(&db, input).is_some());
     input.set_field(&mut db).to(0);

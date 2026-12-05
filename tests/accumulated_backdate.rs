@@ -4,7 +4,7 @@
 //! when backdating a value.
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 use expect_test::expect;
 use salsa::{Accumulator, Setter};
 use test_log::test;
@@ -19,12 +19,12 @@ struct File {
 struct Log(#[allow(dead_code)] String);
 
 #[salsa::tracked(returns(copy))]
-fn compile(db: &dyn LogDatabase, input: File) -> u32 {
+fn compile(db: &HasLogger, input: File) -> u32 {
     parse(db, input)
 }
 
 #[salsa::tracked(returns(copy))]
-fn parse(db: &dyn LogDatabase, input: File) -> u32 {
+fn parse(db: &HasLogger, input: File) -> u32 {
     let value: Result<u32, _> = input.content(db).parse();
 
     match value {

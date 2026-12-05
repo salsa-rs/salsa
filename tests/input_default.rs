@@ -16,7 +16,7 @@ struct MyInput {
 
 #[test]
 fn new_constructor() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::new(&db, true);
 
@@ -26,7 +26,7 @@ fn new_constructor() {
 
 #[test]
 fn builder_specify_optional() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::builder(true).optional(20).new(&db);
 
@@ -36,7 +36,7 @@ fn builder_specify_optional() {
 
 #[test]
 fn builder_default_optional_value() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let input = MyInput::builder(true)
         .required_durability(Durability::HIGH)

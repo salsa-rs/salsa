@@ -57,12 +57,11 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        zalsa: &Zalsa,
-        _db: crate::database::RawDatabase<'_>,
+        db: crate::database::RawDatabase<'_>,
         input: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let value = <IngredientImpl<C>>::data(zalsa, input);
+        let value = <IngredientImpl<C>>::data(db.zalsa(), input);
         VerifyResult::changed_if(value.revisions[self.field_index] > revision)
     }
 

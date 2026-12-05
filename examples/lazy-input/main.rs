@@ -90,14 +90,9 @@ struct File {
 }
 
 #[salsa::db]
-trait Db: salsa::Database {
-    fn input(&self, path: PathBuf) -> Result<File>;
-}
-
-#[salsa::db]
 #[derive(Clone)]
 struct LazyInputDatabase {
-    storage: Storage<Self>,
+    storage: Storage,
     logs: Arc<Mutex<Vec<String>>>,
     files: DashMap<PathBuf, File>,
     file_watcher: Arc<Mutex<Debouncer<RecommendedWatcher>>>,
@@ -128,11 +123,7 @@ impl LazyInputDatabase {
     }
 }
 
-#[salsa::db]
-impl salsa::Database for LazyInputDatabase {}
-
-#[salsa::db]
-impl Db for LazyInputDatabase {
+impl LazyInputDatabase {
     fn input(&self, path: PathBuf) -> Result<File> {
         let path = path
             .canonicalize()
@@ -163,7 +154,7 @@ impl Db for LazyInputDatabase {
 struct Diagnostic(String);
 
 impl Diagnostic {
-    fn push_error(db: &dyn Db, file: File, error: Report) {
+    fn push_error(db: &LazyInputDatabase, file: File, error: Report) {
         Diagnostic(format!(
             "Error in file {}: {:?}\n",
             file.path(db)
@@ -185,13 +176,13 @@ struct ParsedFile<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn compile(db: &dyn Db, input: File) -> u32 {
+fn compile(db: &LazyInputDatabase, input: File) -> u32 {
     let parsed = parse(db, input);
     sum(db, parsed)
 }
 
 #[salsa::tracked(returns(copy))]
-fn parse(db: &dyn Db, input: File) -> ParsedFile<'_> {
+fn parse(db: &LazyInputDatabase, input: File) -> ParsedFile<'_> {
     let mut lines = input.contents(db).lines();
     let value = match lines.next().map(|line| (line.parse::<u32>(), line)) {
         Some((Ok(num), _)) => num,
@@ -227,7 +218,7 @@ fn parse(db: &dyn Db, input: File) -> ParsedFile<'_> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn sum<'db>(db: &'db dyn Db, input: ParsedFile<'db>) -> u32 {
+fn sum<'db>(db: &'db LazyInputDatabase, input: ParsedFile<'db>) -> u32 {
     input.value(db)
         + input
             .links(db)

@@ -25,7 +25,7 @@ struct Integers(u32);
 
 /// Outer tracked fn: iterates the list and delegates accumulation to `compute_single`.
 #[salsa::tracked(returns(copy))]
-fn compute(db: &dyn salsa::Database, input: List) {
+fn compute(db: &salsa::Storage, input: List) {
     compute_single(db, input);
     if let Some(next) = input.next(db) {
         compute(db, next);
@@ -34,13 +34,13 @@ fn compute(db: &dyn salsa::Database, input: List) {
 
 /// Inner tracked fn: performs the actual accumulation.
 #[salsa::tracked(returns(copy))]
-fn compute_single(db: &dyn salsa::Database, input: List) {
+fn compute_single(db: &salsa::Storage, input: List) {
     Integers(input.value(db)).accumulate(db);
 }
 
 #[test]
 fn accumulated_values_not_lost_after_partial_reuse() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let l0 = List::new(&db, 1, None);
     let l1 = List::new(&db, 10, Some(l0));

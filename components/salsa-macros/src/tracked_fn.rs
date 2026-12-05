@@ -395,8 +395,7 @@ pub fn check_db_argument<'arg>(
                 ));
             }
 
-            let tykind_error_msg =
-                "must have type `&dyn Db`, where `Db` is some Salsa Database trait";
+            let tykind_error_msg = "must have type `&Db`, where `Db` is some Salsa Database";
 
             let syn::Type::Reference(ref_type) = &*typed.ty else {
                 return Err(syn::Error::new(typed.ty.span(), tykind_error_msg));
@@ -416,38 +415,11 @@ pub fn check_db_argument<'arg>(
                     return Err(m.span());
                 }
 
-                let syn::Type::TraitObject(d) = &*ref_type.elem else {
+                let syn::Type::Path(d) = &*ref_type.elem else {
                     return Err(ref_type.span());
                 };
 
-                if d.bounds.len() != 1 {
-                    return Err(d.span());
-                }
-
-                let syn::TypeParamBound::Trait(syn::TraitBound {
-                    paren_token,
-                    lifetimes,
-                    modifiers,
-                    maybe,
-                    path,
-                }) = &d.bounds[0]
-                else {
-                    return Err(d.span());
-                };
-
-                if let Some(p) = paren_token {
-                    return Err(p.span.open());
-                }
-
-                if modifiers.require_empty().is_err() || maybe.is_some() {
-                    return Err(d.span());
-                }
-
-                if let Some(lt) = lifetimes {
-                    return Err(lt.span());
-                }
-
-                Ok(path)
+                Ok(&d.path)
             };
 
             let db_path =

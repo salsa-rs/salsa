@@ -27,7 +27,7 @@
 use std::collections::HashSet;
 
 mod common;
-use common::{LogDatabase, LoggerDatabase};
+use common::{HasLogger, LoggerDatabase};
 use expect_test::expect;
 use salsa::{Accumulator, Setter};
 use test_log::test;
@@ -44,7 +44,7 @@ struct File {
 struct Diagnostic(#[allow(dead_code)] String);
 
 #[salsa::tracked(returns(clone), cycle_fn = cycle_fn, cycle_initial = cycle_initial)]
-fn check_file(db: &dyn LogDatabase, file: File) -> Vec<u32> {
+fn check_file(db: &HasLogger, file: File) -> Vec<u32> {
     db.push_log(format!(
         "check_file(name = {}, issues = {:?})",
         file.name(db),
@@ -69,7 +69,7 @@ fn check_file(db: &dyn LogDatabase, file: File) -> Vec<u32> {
 }
 
 fn cycle_initial(
-    _db: &dyn LogDatabase,
+    _db: &HasLogger,
     _id: salsa::Id,
     _last_provisional_value: Option<&Vec<u32>>,
     _file: File,
@@ -78,7 +78,7 @@ fn cycle_initial(
 }
 
 fn cycle_fn(
-    _db: &dyn LogDatabase,
+    _db: &HasLogger,
     _cycle: &salsa::Cycle,
     _last_provisional_value: &[u32],
     value: Vec<u32>,

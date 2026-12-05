@@ -19,8 +19,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use salsa::Database as _;
-
 #[path = "eviction/support.rs"]
 mod support;
 
@@ -360,7 +358,7 @@ impl Benchmark for Parallel {
     }
 }
 
-fn access_each_repeatedly<I: Item>(db: &dyn salsa::Database, items: &[I], count: usize) -> Value {
+fn access_each_repeatedly<I: Item>(db: &salsa::Storage, items: &[I], count: usize) -> Value {
     access_all(
         db,
         items

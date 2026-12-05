@@ -2,11 +2,11 @@
 
 mod common;
 
-use common::{DiscardLoggerDatabase, LogDatabase};
+use common::DiscardLoggerDatabase;
 #[cfg(not(feature = "persistence"))]
-use common::{ExecuteValidateLoggerDatabase, LoggerDatabase};
+use common::{ExecuteValidateLoggerDatabase, HasLogger, LoggerDatabase};
 use expect_test::expect;
-use salsa::{Database, Durability, Setter};
+use salsa::{Durability, Setter};
 use test_log::test;
 
 #[salsa::input]
@@ -16,30 +16,30 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn immutable_value(db: &dyn Database, input: MyInput) -> u32 {
+fn immutable_value(db: &salsa::Storage, input: MyInput) -> u32 {
     input.value(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn mixed_value(db: &dyn Database, immutable_input: MyInput, mutable_input: MyInput) -> u32 {
+fn mixed_value(db: &salsa::Storage, immutable_input: MyInput, mutable_input: MyInput) -> u32 {
     immutable_value(db, immutable_input) + mutable_input.value(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn mixed_input_value(db: &dyn Database, immutable_input: MyInput, mutable_input: MyInput) -> u32 {
+fn mixed_input_value(db: &salsa::Storage, immutable_input: MyInput, mutable_input: MyInput) -> u32 {
     immutable_input.value(db) + mutable_input.value(db)
 }
 
 #[salsa::tracked(returns(copy), lru = 1)]
 #[cfg(not(feature = "persistence"))]
-fn immutable_value_with_lru(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn immutable_value_with_lru(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("immutable_value_with_lru({})", input.value(db)));
     input.value(db)
 }
 
 #[salsa::tracked(returns(copy))]
 #[cfg(not(feature = "persistence"))]
-fn value_from_lru(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn value_from_lru(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("value_from_lru({})", input.value(db)));
     immutable_value_with_lru(db, input)
 }
@@ -51,21 +51,21 @@ struct Output<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn output(db: &dyn Database, input: MyInput) -> Output<'_> {
+fn output(db: &salsa::Storage, input: MyInput) -> Output<'_> {
     let output = Output::new(db, input.value(db));
     specified::specify(db, output, input.value(db) + 1);
     output
 }
 
 #[salsa::tracked(returns(copy), lru = 1)]
-fn output_with_lru(db: &dyn Database, input: MyInput) -> Output<'_> {
+fn output_with_lru(db: &salsa::Storage, input: MyInput) -> Output<'_> {
     let output = Output::new(db, input.value(db));
     specified::specify(db, output, input.value(db) + 1);
     output
 }
 
 #[salsa::tracked(returns(copy), specify)]
-fn specified<'db>(_db: &'db dyn Database, _output: Output<'db>) -> u32 {
+fn specified<'db>(_db: &'db salsa::Storage, _output: Output<'db>) -> u32 {
     0
 }
 
@@ -97,7 +97,7 @@ fn skip_dependency_edge_to_never_change_query() {
 #[test]
 #[cfg(all(not(feature = "persistence"), feature = "salsa_unstable"))]
 fn skip_dependency_edge_to_never_change_input() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let immutable_input = MyInput::builder(10)
         .durability(Durability::NEVER_CHANGE)
         .new(&db);
@@ -106,7 +106,7 @@ fn skip_dependency_edge_to_never_change_input() {
     assert_eq!(mixed_value(&db, immutable_input, mutable_input), 30);
     assert_eq!(mixed_input_value(&db, immutable_input, mutable_input), 30);
 
-    let memory_usage = <dyn Database>::memory_usage(&mut db);
+    let memory_usage = salsa::Storage::memory_usage(&mut db);
     assert_eq!(
         memory_usage.queries["mixed_input_value"].size_of_metadata(),
         memory_usage.queries["mixed_value"].size_of_metadata()
@@ -116,7 +116,7 @@ fn skip_dependency_edge_to_never_change_input() {
 #[test]
 #[should_panic(expected = "never-changing inputs cannot be mutated")]
 fn never_change_input_cannot_be_mutated() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input = MyInput::builder(10)
         .durability(Durability::NEVER_CHANGE)
         .new(&db);
@@ -153,7 +153,7 @@ fn callers_can_omit_edges_to_never_change_lru_queries() {
 
 #[test]
 fn never_change_lru_query_recreates_outputs_after_eviction() {
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = salsa::Storage::default();
     let input1 = MyInput::builder(10)
         .durability(Durability::NEVER_CHANGE)
         .new(&db);
