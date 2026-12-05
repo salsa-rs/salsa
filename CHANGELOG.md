@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.8](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.7...salsa-v0.28.8) - 2026-12-05
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Fixed
+
+- reject memo insertion at an unregistered query index ([#1456](https://github.com/salsa-rs/salsa/pull/1456))
+
+### Other
+
+- fix typos in the database plumbing chapter ([#1466](https://github.com/salsa-rs/salsa/pull/1466))
+- Make `salsa-macro*` requirements exact ([#1463](https://github.com/salsa-rs/salsa/pull/1463))
+- store the first memo pointer inline in the memo table ([#1430](https://github.com/salsa-rs/salsa/pull/1430))
+- skip ingredient lookups for identity fields on tracked structs ([#1459](https://github.com/salsa-rs/salsa/pull/1459))
+- skip ingredient lookups when reading interned fields ([#1457](https://github.com/salsa-rs/salsa/pull/1457))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.6...salsa-v0.28.7) - 2026-11-28
 
 ### Added
