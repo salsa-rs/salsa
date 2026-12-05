@@ -275,17 +275,16 @@ impl Macro {
     ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
         let typed = |arg: &Option<syn::Expr>| {
             let mut arg = arg.clone();
-            if let Some(syn::Expr::Closure(closure)) = &mut arg {
-                if let Some(first) = closure.inputs.first_mut() {
-                    if !matches!(first, syn::Pat::Type(_)) {
-                        *first = syn::Pat::Type(syn::PatType {
-                            attrs: Vec::new(),
-                            pat: Box::new(first.clone()),
-                            colon_token: Default::default(),
-                            ty: Box::new(syn::parse_quote!(&#lt dyn #path)),
-                        });
-                    }
-                }
+            if let Some(syn::Expr::Closure(closure)) = &mut arg
+                && let Some(first) = closure.inputs.first_mut()
+                && !matches!(first, syn::Pat::Type(_))
+            {
+                *first = syn::Pat::Type(syn::PatType {
+                    attrs: Vec::new(),
+                    pat: Box::new(first.clone()),
+                    colon_token: Default::default(),
+                    ty: Box::new(syn::parse_quote!(&#lt dyn #path)),
+                });
             }
             arg
         };

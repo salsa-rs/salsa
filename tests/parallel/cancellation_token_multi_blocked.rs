@@ -6,7 +6,7 @@
 //! This test verifies that:
 //! 1. When a thread is cancelled, blocked threads recompute rather than propagate cancellation
 //! 2. The final result is correctly computed by the remaining threads
-use salsa::{Cancelled, Database};
+use salsa::Cancelled;
 
 use crate::setup::{Knobs, KnobsDatabase};
 

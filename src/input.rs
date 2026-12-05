@@ -238,11 +238,7 @@ impl<C: Configuration> IngredientImpl<C> {
 
     /// Read a field using the owning ingredient index recorded on its page.
     #[inline]
-    pub fn read_field<'db>(
-        db: &'db StorageCore,
-        id: C::Struct,
-        field_index: usize,
-    ) -> &'db C::Fields {
+    pub fn read_field(db: &StorageCore, id: C::Struct, field_index: usize) -> &C::Fields {
         let zalsa = db.zalsa();
         let id = id.as_id();
         let (value, owner) = zalsa.table().get_with_ingredient::<Value<C>>(id);

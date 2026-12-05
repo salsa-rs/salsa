@@ -6,7 +6,6 @@
 //! These tests verify that local cancellation is disabled during cycle iteration,
 //! allowing multi-threaded cycles to complete successfully before cancellation
 //! can take effect.
-use salsa::Database;
 
 use crate::setup::{Knobs, KnobsDatabase};
 use crate::sync::thread;
