@@ -67,14 +67,6 @@ mod imp {
 
         #[inline(always)]
         pub(crate) fn lookup<'db, J: Jar, const OFFSET: usize>(&self, zalsa: &'db Zalsa) -> &'db I {
-            self.lookup_with_index::<J, OFFSET>(zalsa).1
-        }
-
-        #[inline(always)]
-        pub(crate) fn lookup_with_index<'db, J: Jar, const OFFSET: usize>(
-            &self,
-            zalsa: &'db Zalsa,
-        ) -> (IngredientIndex, &'db I) {
             let cached = self.cached_data.load(Ordering::Relaxed);
             let nonce = zalsa.nonce().into_u32().get();
             let index = if (cached >> 32) as u32 == nonce {
@@ -93,19 +85,14 @@ mod imp {
             };
             // Persistence temporarily removes ingredients during deserialization.
             #[cfg(feature = "persistence")]
-            let ingredient = {
-                let ingredient = zalsa.lookup_ingredient(index).assert_type::<I>();
-                assert_eq!(ingredient.ingredient_index(), index);
-                ingredient
-            };
+            return zalsa.lookup_ingredient(index).assert_type::<I>();
             #[cfg(not(feature = "persistence"))]
             // SAFETY: Registration only appends ingredients. Slots retain their type.
-            let ingredient = unsafe {
+            unsafe {
                 zalsa
                     .lookup_ingredient_unchecked(index)
                     .assert_type_unchecked::<I>()
-            };
-            (index, ingredient)
+            }
         }
     }
 

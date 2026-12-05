@@ -151,9 +151,12 @@ impl<C: Configuration> IngredientImpl<C> {
         revisions: C::Revisions,
         durabilities: C::Durabilities,
     ) -> C::Struct {
-        let (index, ingredient) = cache.lookup_with_index::<JarImpl<C>, 0>(db.zalsa());
+        let ingredient = cache.lookup::<JarImpl<C>, 0>(db.zalsa());
+        // Deserialization can temporarily shift ingredient slots.
+        #[cfg(feature = "persistence")]
+        db.zalsa().check_ingredient(ingredient);
         let id = ingredient.singleton.with_scope(|| {
-            db.allocate(index, |_| Value::<C> {
+            db.allocate(ingredient.ingredient_index, |_| Value::<C> {
                 fields,
                 revisions,
                 durabilities,

@@ -499,6 +499,9 @@ where
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
         let ingredient = cache.lookup::<JarImpl<C>, 0>(db.zalsa());
+        // Deserialization can temporarily shift ingredient slots.
+        #[cfg(feature = "persistence")]
+        db.zalsa().check_ingredient(ingredient);
         let zalsa_local = db.zalsa_local();
 
         let identity_hash = IdentityHash {
