@@ -1,0 +1,122 @@
+//! Snapshot-local identities link histories across ingredients. A persisted
+//! memo stores its own direct reads. Deserialization allocates each record
+//! on first reference, then fills it when its owning memo is encountered.
+//! Once the snapshot scope ends, only memo owners hold strong references.
+//! A missing target fails verification exactly like an evicted member.
+
+use std::cell::RefCell;
+
+use crate::hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use super::{Arc, Member, Ordering, QueryEdge, Read, Record, Zalsa};
+
+#[derive(Default)]
+struct Registry {
+    saved: FxHashMap<*const Record, u32>,
+    loaded: FxHashMap<u32, Member>,
+}
+
+impl Registry {
+    fn id(&mut self, record: *const Record) -> u32 {
+        let next = u32::try_from(self.saved.len()).expect("too many cycle members");
+        *self.saved.entry(record).or_insert(next)
+    }
+}
+
+crate::sync::thread_local! {
+    static REGISTRY: RefCell<Option<Registry>> = RefCell::default();
+}
+
+// Serde visits the ingredients synchronously. A user's serializer may
+// also save another database, so install a fresh registry per operation
+// and restore the previous one even on panic.
+pub(crate) struct Scope(Option<Registry>);
+
+impl Scope {
+    pub(crate) fn enter() -> Self {
+        Self(REGISTRY.with(|slot| slot.replace(Some(Registry::default()))))
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        REGISTRY.with(|registry| registry.replace(self.0.take()));
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct History {
+    id: u32,
+    panic_member: bool,
+    reads: Vec<SavedRead>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+enum SavedRead {
+    Member(u32, u32),
+    External(QueryEdge),
+}
+
+impl History {
+    pub(crate) fn save(member: &Member, zalsa: &Zalsa) -> Option<Self> {
+        REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            let registry = registry.as_mut()?;
+            let snapshot = member.snapshot();
+            let mut reads = Vec::with_capacity(snapshot.len());
+            for read in snapshot.iter() {
+                reads.push(match read {
+                    Read::Member(link, limit) => {
+                        SavedRead::Member(registry.id(link.as_ptr()), *limit)
+                    }
+                    Read::External(edge) => {
+                        let ingredient = zalsa.lookup_ingredient(edge.key().ingredient_index());
+                        if !ingredient.is_persistable() {
+                            return None;
+                        }
+                        SavedRead::External(*edge)
+                    }
+                    Read::Untracked => return None,
+                });
+            }
+            Some(Self {
+                id: registry.id(Arc::as_ptr(&member.0)),
+                panic_member: member.has_panic_member(),
+                reads,
+            })
+        })
+    }
+
+    pub(crate) fn load<E: serde::de::Error>(self) -> Result<Member, E> {
+        REGISTRY.with(|registry| {
+            let mut registry = registry.borrow_mut();
+            let mut local = Registry::default();
+            let registry = registry.as_mut().unwrap_or(&mut local);
+            let mut member = registry.loaded.entry(self.id).or_default().clone();
+            member.1 = u32::try_from(self.reads.len()).map_err(E::custom)?;
+            let reads = self
+                .reads
+                .into_iter()
+                .map(|read| match read {
+                    SavedRead::Member(id, limit) => {
+                        let child = registry.loaded.entry(id).or_default();
+                        Read::Member(Arc::downgrade(&child.0), limit)
+                    }
+                    SavedRead::External(edge) => Read::External(edge),
+                })
+                .collect();
+            member
+                .0
+                .frozen
+                .set(reads)
+                .map_err(|_| E::custom("duplicate cycle history"))?;
+            member.2 = 1;
+            member.0.published.store(member.2, Ordering::Release);
+            if self.panic_member {
+                member.mark_panic_member();
+            }
+            Ok(member)
+        })
+    }
+}

@@ -622,7 +622,7 @@ struct QueryRevisionsExtraInner {
     /// iterate again.
     // Only finalized memos are persisted. Their former heads belong to the
     // source database's execution and have finished before deserialization.
-    #[cfg_attr(feature = "persistence", serde(skip_deserializing))]
+    #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_heads: CycleHeads,
 
     #[cfg_attr(feature = "persistence", serde(skip))]
@@ -2033,12 +2033,23 @@ pub(crate) mod persistence {
     use super::QueryOriginRef;
     use super::{OriginAndExtra, QueryEdge, QueryEdges, QueryRevisions, QueryRevisionsExtra};
     use crate::DatabaseKeyIndex;
-    use crate::sync::atomic::{AtomicBool, Ordering};
+    use crate::function::cycle_graph::persistence::History;
+    use crate::sync::atomic::AtomicBool;
     use crate::{Durability, Revision};
 
     impl OriginAndExtra {
-        pub(crate) fn new(origin: PersistentQueryOrigin, extra: QueryRevisionsExtra) -> Self {
-            match origin {
+        pub(crate) fn new<E: serde::de::Error>(
+            origin: PersistentQueryOrigin,
+            mut extra: QueryRevisionsExtra,
+        ) -> Result<Self, E> {
+            Ok(match origin {
+                PersistentQueryOrigin::Cycle { outputs, history } => {
+                    extra
+                        .0
+                        .get_or_insert_with(super::QueryRevisionsExtraInner::empty)
+                        .member = Some(history.load()?);
+                    Self::derived(outputs.iter().copied(), extra)
+                }
                 PersistentQueryOrigin::Assigned(key) => match extra.0 {
                     Some(extra) => Self::assigned_with_extra(key, extra),
                     None => Self::assigned(key),
@@ -2049,7 +2060,7 @@ pub(crate) mod persistence {
                 PersistentQueryOrigin::DerivedUntracked(edges) => {
                     Self::derived_untracked(edges.iter().copied(), extra)
                 }
-            }
+            })
         }
     }
 
@@ -2100,6 +2111,10 @@ pub(crate) mod persistence {
         Assigned(DatabaseKeyIndex),
         Derived(Box<[QueryEdge]>),
         DerivedUntracked(Box<[QueryEdge]>),
+        Cycle {
+            outputs: Box<[QueryEdge]>,
+            history: History,
+        },
     }
 
     impl PersistentQueryOrigin {
@@ -2127,7 +2142,9 @@ pub(crate) mod persistence {
         pub(crate) const fn as_ref(&self) -> QueryOriginRef<'_> {
             match self {
                 Self::Assigned(key) => QueryOriginRef::Assigned(*key),
-                Self::Derived(edges) => QueryOriginRef::Derived(QueryEdges::wide(edges)),
+                Self::Derived(edges) | Self::Cycle { outputs: edges, .. } => {
+                    QueryOriginRef::Derived(QueryEdges::wide(edges))
+                }
                 Self::DerivedUntracked(edges) => {
                     QueryOriginRef::DerivedUntracked(QueryEdges::wide(edges))
                 }
@@ -2155,9 +2172,9 @@ pub(crate) mod persistence {
             let QueryRevisions {
                 changed_at,
                 durability,
-                ref verified_final,
+                verified_final: _,
                 #[cfg(feature = "accumulator")]
-                    accumulated_inputs: _, // TODO: Support serializing accumulators
+                    accumulated_inputs: _,
                 ref origin_and_extra,
             } = *self;
 
@@ -2166,7 +2183,8 @@ pub(crate) mod persistence {
                 durability,
                 extra: origin_and_extra.extra(),
                 origin: serialized_origin,
-                verified_final: AtomicBool::new(verified_final.load(Ordering::Relaxed)),
+                // Only finalized memos pass should_serialize.
+                verified_final: AtomicBool::new(true),
             }
         }
     }
@@ -2192,7 +2210,7 @@ pub(crate) mod persistence {
             Ok(QueryRevisions {
                 changed_at: revisions.changed_at,
                 durability: revisions.durability,
-                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
+                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra)?,
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
                 verified_final: revisions.verified_final,

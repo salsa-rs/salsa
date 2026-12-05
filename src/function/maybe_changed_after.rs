@@ -627,6 +627,20 @@ fn validate_provisional(
     {
         return false;
     }
+    if !heads_published(zalsa, memo_verified_at, cycle_heads) {
+        return false;
+    }
+    // Relaxed is sufficient here because there are no other writes we need to ensure have
+    // happened before marking this memo as verified-final.
+    memo_revisions.verified_final.store(true, Ordering::Relaxed);
+    true
+}
+
+pub(super) fn heads_published(
+    zalsa: &Zalsa,
+    memo_verified_at: Revision,
+    cycle_heads: &CycleHeads,
+) -> bool {
     for head in cycle_heads {
         let key = head.database_key_index;
         let Some(memo) = zalsa
@@ -647,9 +661,6 @@ fn validate_provisional(
             return false;
         }
     }
-    // Relaxed is sufficient here because there are no other writes we need to ensure have
-    // happened before marking this memo as verified-final.
-    memo_revisions.verified_final.store(true, Ordering::Relaxed);
     true
 }
 

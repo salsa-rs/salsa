@@ -10,6 +10,9 @@
 //! verification fails conservatively. Histories can be extended only in
 //! their creation revision; deep verification reads them in a later revision.
 
+#[cfg(feature = "persistence")]
+pub(crate) mod persistence;
+
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -321,23 +324,21 @@ impl Member {
         })
     }
 
-    /// The on-disk format has no representation for a link to a member
-    /// history. Store direct edges, including outputs, and tell the caller
-    /// whether to require re-execution on the next relevant write.
+    // Serialization can run before the end of the revision. Leave a
+    // pending history open for further reads after saving the snapshot.
+    fn snapshot(&self) -> std::borrow::Cow<'_, [Read]> {
+        match self.0.frozen.get() {
+            Some(reads) => reads.as_ref().into(),
+            None => self.0.pending.lock().reads.clone().into(),
+        }
+    }
+
+    /// A persistable query can depend on a non-persistable cycle member.
+    /// Its ordinary origin can retain external reads and outputs. A missing
+    /// link requires executing the query after the next relevant write.
     pub(crate) fn visit_for_serialization(&self, mut visit: impl FnMut(QueryEdge)) -> bool {
         let mut complete = true;
-        // A same-revision execution can append to the pending history after
-        // serialization. Read a snapshot so the callback can visit other
-        // non-persistent queries without holding this member's lock.
-        let pending;
-        let reads = match self.0.frozen.get() {
-            Some(reads) => reads.as_ref(),
-            None => {
-                pending = self.0.pending.lock().reads.clone();
-                &pending
-            }
-        };
-        for read in reads {
+        for read in self.snapshot().iter() {
             match read {
                 Read::External(edge) => visit(*edge),
                 Read::Member(..) | Read::Untracked => complete = false,
@@ -394,7 +395,9 @@ impl Member {
                     stack.pop();
                     continue;
                 }
-                let read = &record.reads()[*cursor];
+                let Some(read) = record.reads().get(*cursor) else {
+                    return false;
+                };
                 *cursor += 1;
                 match read {
                     Read::Member(link, limit) => {
