@@ -73,7 +73,7 @@ impl<'db> RawDatabase<'db> {
 
     #[inline(always)]
     pub(crate) fn zalsa(self) -> &'db Zalsa {
-        self.storage().shared_engine()
+        self.storage().zalsa()
     }
 
     #[inline(always)]

@@ -41,7 +41,7 @@ where
         opt_old_memo: Option<&'db Memo<C>>,
     ) -> Option<&'db Memo<C>> {
         let database_key_index = claim_guard.database_key_index();
-        let zalsa = db.storage().shared_engine();
+        let zalsa = db.zalsa();
 
         let id = database_key_index.key_index();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
@@ -128,7 +128,7 @@ where
         claim_guard.set_release_mode(ReleaseMode::Default);
 
         let database_key_index = claim_guard.database_key_index();
-        let zalsa = db.storage().shared_engine();
+        let zalsa = db.zalsa();
 
         let id = database_key_index.key_index();
 
@@ -337,17 +337,14 @@ where
         opt_old_header: Option<&MemoHeader>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
         if let Some(old_header) = opt_old_header {
-            old_header.seed_active_query(db.storage().shared_engine(), &active_query);
+            old_header.seed_active_query(db.zalsa(), &active_query);
         }
 
         // Query was not previously executed, or value is potentially
         // stale, or value is absent. Let's execute!
         let new_value = C::execute(
             db,
-            C::id_to_input(
-                db.storage().shared_engine(),
-                active_query.database_key_index.key_index(),
-            ),
+            C::id_to_input(db.zalsa(), active_query.database_key_index.key_index()),
         );
 
         (new_value, active_query)
@@ -745,7 +742,7 @@ fn complete_cycle_participant(
     // from claiming this query (all cycle heads are potential entry points to the same cycle),
     // which would result in them competing for the same locks (we want the locks to converge to a single cycle head).
     claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
-    let zalsa = claim_guard.db().shared_engine();
+    let zalsa = claim_guard.db().zalsa();
 
     let database_key_index = active_query.database_key_index;
     let iteration = iteration.increment_iteration().unwrap_or_else(|| {
@@ -779,7 +776,7 @@ fn try_complete_cycle_head(
     value_converged: bool,
 ) -> Result<CompletedQuery, (CompletedQuery, IterationStamp)> {
     let me = active_query.database_key_index;
-    let zalsa = claim_guard.db().shared_engine();
+    let zalsa = claim_guard.db().zalsa();
 
     let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
 

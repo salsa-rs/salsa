@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, database::DatabaseExt, zalsa_local::ZalsaLocal};
+use crate::{Database, database::DatabaseExt, zalsa::Zalsa, zalsa_local::ZalsaLocal};
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -25,7 +25,11 @@ struct Attached {
     database: Cell<Option<Handle>>,
 }
 
-type Handle = NonNull<dyn Database>;
+#[derive(Clone, Copy)]
+struct Handle {
+    local: NonNull<ZalsaLocal>,
+    db: NonNull<dyn Database>,
+}
 
 /// Clears an attachment installed on a previously empty thread.
 struct RootGuard<'db>(&'db ZalsaLocal);
@@ -50,27 +54,30 @@ impl Attached {
         &self,
         db: &'db Db,
         local: &'db ZalsaLocal,
-        as_db: impl FnOnce(&'db Db) -> &'db dyn Database,
     ) -> Option<RootGuard<'db>> {
-        // DatabaseLayout guarantees the unique owned storage begins at
-        // the database address. All trait views project the same storage.
+        // DatabaseLayout requires an owned Storage<Self>. Its ZalsaLocal is unique
+        // even when two databases of different types share a data address.
+        // A borrowed local is never null, so one comparison covers an empty slot.
         let current = self
             .database
             .get()
-            .map(|handle| handle.cast::<crate::StorageCore>());
-        if current == Some(NonNull::from(db.storage())) {
+            .map_or(std::ptr::null(), |handle| handle.local.as_ptr());
+        if std::ptr::eq(current, local) {
             return None;
         }
 
         std::hint::cold_path();
-        let db = NonNull::from(as_db(db));
+        let db = NonNull::from(db.as_dyn_database());
         if let Some(current) = self.database.get() {
             panic!(
                 "Cannot change database mid-query. current: {:?}, new: {db:?}",
-                current
+                current.db
             );
         }
-        self.database.set(Some(db));
+        self.database.set(Some(Handle {
+            db,
+            local: NonNull::from(local),
+        }));
         Some(RootGuard(local))
     }
 
@@ -89,7 +96,7 @@ impl Attached {
             fn drop(&mut self) {
                 if let Some(current) = self.attached.database.replace(self.prev) {
                     // SAFETY: The database is borrowed for the duration of this scope.
-                    unsafe { current.as_ref().zalsa_local().uncancel() };
+                    unsafe { current.local.as_ref().uncancel() };
                 }
             }
         }
@@ -103,13 +110,10 @@ impl Attached {
             return op();
         }
 
-        self.with(|current| {
-            assert!(
-                current.zalsa_local().active_query().is_none(),
-                "Cannot change database mid-query"
-            );
-        });
-        let db = NonNull::from(db.as_dyn_database());
+        let db = Handle {
+            db: NonNull::from(db.as_dyn_database()),
+            local: NonNull::from(db.zalsa_local()),
+        };
         let _guard = DbGuard {
             attached: self,
             prev: self.database.replace(Some(db)),
@@ -121,28 +125,12 @@ impl Attached {
     /// Databases are attached with `attach_database`.
     #[inline]
     fn with<R>(&self, op: impl FnOnce(&dyn Database) -> R) -> Option<R> {
-        let db = self.database.get()?;
+        let db = self.database.get()?.db;
 
         // SAFETY: We always attach the database in for the entire duration of a function,
         // so it cannot become "unattached" while this function is running.
         Some(op(unsafe { db.as_ref() }))
     }
-}
-
-/// Reject accesses through a different storage, including another local handle
-/// with a shared engine, before they can bypass the attached query stack.
-#[inline(always)]
-pub(crate) fn check_active(storage: &crate::StorageCore) {
-    let active = ATTACHED.with(|a| a.database.get().map(|db| db.cast::<crate::StorageCore>()));
-    if active.is_some() && active != Some(NonNull::from(storage)) {
-        wrong_storage();
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn wrong_storage() -> ! {
-    panic!("Cannot change database mid-query")
 }
 
 /// Attach the database to the current thread and execute `op`.
@@ -152,17 +140,19 @@ pub fn attach<R, Db>(db: &Db, op: impl FnOnce() -> R) -> R
 where
     Db: ?Sized + Database,
 {
-    attach_query(db, |db| db.as_dyn_database(), op)
+    let _guard = ATTACHED.with(|a| a.attach(db, db.zalsa_local()));
+    op()
 }
 
+/// Attach a tracked function using the storage references needed by the query.
 #[inline]
-pub(crate) fn attach_query<'db, R, Db: Database + ?Sized>(
+pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    as_db: impl FnOnce(&'db Db) -> &'db dyn Database,
-    op: impl FnOnce() -> R,
+    op: impl FnOnce(&'db Zalsa, &'db ZalsaLocal) -> R,
 ) -> R {
-    let _guard = ATTACHED.with(|a| a.attach(db, db.zalsa_local(), as_db));
-    op()
+    let (zalsa, local) = db.zalsas();
+    let _guard = ATTACHED.with(|a| a.attach(db, local));
+    op(zalsa, local)
 }
 
 /// Attach the database to the current thread and execute `op`.

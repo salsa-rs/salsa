@@ -235,12 +235,6 @@ impl StorageCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn zalsa(&self) -> &Zalsa {
-        crate::attach::check_active(self);
-        self.shared_engine()
-    }
-
-    #[inline(always)]
-    pub(crate) fn shared_engine(&self) -> &Zalsa {
         &self.handle.zalsa_impl
     }
 
@@ -248,7 +242,6 @@ impl StorageCore {
     #[inline]
     #[doc(hidden)]
     pub(crate) fn zalsa_mut(&mut self) -> &mut Zalsa {
-        crate::attach::check_active(self);
         self.cancel_others()
     }
 

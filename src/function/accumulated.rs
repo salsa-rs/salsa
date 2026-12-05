@@ -16,7 +16,7 @@ where
     where
         A: accumulator::Accumulator,
     {
-        crate::attach::attach_query(db, C::as_database, || self.accumulated_attached(db, key))
+        crate::attach(db, || self.accumulated_attached(db, key))
     }
 
     fn accumulated_attached<'db, A: accumulator::Accumulator>(

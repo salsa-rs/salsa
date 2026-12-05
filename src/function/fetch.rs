@@ -18,9 +18,8 @@ impl<C: Configuration> crate::plumbing::IngredientCache<IngredientImpl<C>> {
         make_key: impl FnOnce() -> Id,
         finish: impl FnOnce(&'db C::Output<'db>) -> R,
     ) -> R {
-        crate::attach::attach_query(db, C::as_database, || {
+        crate::attach::attach_query(db, |zalsa, _| {
             let id = make_key();
-            let zalsa = crate::database::as_storage(db).shared_engine();
             let ingredient = self.lookup::<J, 0>(zalsa);
             finish(ingredient.fetch_from(db, zalsa, id))
         })
@@ -33,8 +32,7 @@ where
 {
     #[inline]
     pub fn fetch<'db>(&'db self, db: &'db C::DbView, id: Id) -> &'db C::Output<'db> {
-        crate::attach::attach_query(db, C::as_database, || {
-            let zalsa = db.storage().shared_engine();
+        crate::attach::attach_query(db, |zalsa, _| {
             self.check_key(zalsa, id);
             self.fetch_from(db, zalsa, id)
         })

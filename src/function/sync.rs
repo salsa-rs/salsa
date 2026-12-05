@@ -141,7 +141,7 @@ impl SyncTable {
                 // boolean is to decide *whether* to acquire the lock,
                 // not to gate future atomic reads.
                 *anyone_waiting = true;
-                match db.shared_engine().runtime().block(
+                match db.zalsa().runtime().block(
                     DatabaseKeyIndex::new(self.ingredient, key_index),
                     id,
                     write,
@@ -228,7 +228,7 @@ impl SyncTable {
         let thread_id = thread::current().id();
 
         match db
-            .shared_engine()
+            .zalsa()
             .runtime()
             .block_transferred(database_key_index, thread_id)
         {
@@ -404,7 +404,7 @@ impl<'me> ClaimGuard<'me> {
             return;
         }
 
-        let runtime = self.db.shared_engine().runtime();
+        let runtime = self.db.zalsa().runtime();
         let database_key_index = self.database_key_index();
 
         if claimed_twice {
@@ -445,7 +445,7 @@ impl<'me> ClaimGuard<'me> {
         // or `transfer_lock` will panic (at least in debug builds).
         let Some(new_owner_thread_id) = self
             .db
-            .shared_engine()
+            .zalsa()
             .lookup_ingredient(new_owner.ingredient_index())
             .as_function()
             .expect("lock owners must be function ingredients")
@@ -482,12 +482,10 @@ impl<'me> ClaimGuard<'me> {
         *id = SyncOwner::Transferred;
         *claimed_twice = false;
 
-        self.db.shared_engine().runtime().transfer_lock(
-            self_key,
-            new_owner,
-            new_owner_thread_id,
-            syncs,
-        )
+        self.db
+            .zalsa()
+            .runtime()
+            .transfer_lock(self_key, new_owner, new_owner_thread_id, syncs)
     }
 
     /// Completes the claim on the memo, releasing or transferring its lock.
