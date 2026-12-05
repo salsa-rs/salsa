@@ -24,7 +24,9 @@ pub struct Lru {
 impl Lru {
     #[inline(never)]
     fn insert(&self, id: Id) {
-        self.set.lock().insert(id);
+        // Track the slot, not the generation: a reused slot's stale `Id` would otherwise
+        // stay queued and evict the memo of the slot's new occupant.
+        self.set.lock().insert(id.with_generation(0));
     }
 }
 
