@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.8](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.28.7...salsa-macros-v0.28.8) - 2026-12-05
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.28.6...salsa-macros-v0.28.7) - 2026-11-28
 
 ### Added
