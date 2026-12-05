@@ -497,9 +497,8 @@ impl QueryRevisions {
         Some(&self.origin_and_extra.versioned()?.step)
     }
 
-    /// The persistence format represents inputs by key and cannot encode
-    /// links to specific executions. Keep the direct edges and require
-    /// recomputation after writes that can affect the linked history.
+    /// Can the direct inputs represent this memo when substituting an
+    /// ephemeral query or falling back from a non-persistable history?
     pub(crate) fn can_serialize_dependencies(&self) -> bool {
         !self.is_derived_untracked() && self.step().is_none()
     }
@@ -646,6 +645,7 @@ struct QueryRevisionsExtraInner {
     /// which must provide the initial provisional value and decide,
     /// after each iteration, whether the cycle has converged or must
     /// iterate again.
+    #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_heads: CycleHeads,
 
     #[cfg_attr(feature = "persistence", serde(skip))]
@@ -1058,10 +1058,21 @@ impl OriginAndExtra {
         } else {
             DerivedOriginKind::Derived
         };
-        let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
-            extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
+        let proof = VersionedProof::Ready(Executions {
             step,
             committed: std::sync::OnceLock::new(),
+        });
+        Self::from_proof(kind, proof, extra)
+    }
+
+    fn from_proof(
+        kind: DerivedOriginKind,
+        proof: VersionedProof,
+        extra: QueryRevisionsExtra,
+    ) -> Self {
+        let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
+            extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
+            proof,
         }));
         Self {
             tag: OriginAndExtraTag::versioned(kind),
@@ -1075,7 +1086,7 @@ impl OriginAndExtra {
     #[inline]
     fn versioned(&self) -> Option<&VersionedOriginAndExtra> {
         if self.tag.is_versioned() {
-            // SAFETY: Only `from_step` sets the versioned bit, and it
+            // SAFETY: Only `from_proof` sets the versioned bit, and it
             // initializes the payload with a Box<VersionedOriginAndExtra>.
             Some(unsafe { self.payload.allocation.cast().as_ref() })
         } else {
@@ -1405,7 +1416,7 @@ impl OriginAndExtra {
 impl Drop for OriginAndExtra {
     fn drop(&mut self) {
         if self.tag.is_versioned() {
-            // SAFETY: `from_step` installed this Box and its tag together.
+            // SAFETY: `from_proof` installed this Box and its tag together.
             let allocation = unsafe { self.payload.allocation };
             // SAFETY: The allocation is exclusively owned by this origin.
             drop(unsafe { Box::from_raw(allocation.cast::<VersionedOriginAndExtra>().as_ptr()) });
@@ -1538,8 +1549,31 @@ struct AssignedOriginAndExtra {
 #[repr(C)]
 struct VersionedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
-    step: Arc<Step>,
-    committed: std::sync::OnceLock<Arc<Step>>,
+    proof: VersionedProof,
+}
+
+pub(crate) struct Executions {
+    pub(crate) step: Arc<Step>,
+    pub(crate) committed: std::sync::OnceLock<Arc<Step>>,
+}
+
+pub(crate) enum VersionedProof {
+    Ready(Executions),
+    /// Only used if the deserializer reorders ingredients or memo entries.
+    #[cfg(feature = "persistence")]
+    Deferred(Arc<std::sync::OnceLock<Executions>>),
+}
+
+impl std::ops::Deref for VersionedOriginAndExtra {
+    type Target = Executions;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.proof {
+            VersionedProof::Ready(run) => run,
+            #[cfg(feature = "persistence")]
+            VersionedProof::Deferred(pending) => pending.get().expect("incomplete cycle snapshot"),
+        }
+    }
 }
 
 /// Owns one allocation containing a header followed by an inline slice:
@@ -2120,8 +2154,14 @@ pub(crate) mod persistence {
     use crate::{Durability, Revision};
 
     impl OriginAndExtra {
-        pub(crate) fn new(origin: PersistentQueryOrigin, extra: QueryRevisionsExtra) -> Self {
-            match origin {
+        pub(crate) fn new<E: serde::de::Error>(
+            origin: PersistentQueryOrigin,
+            extra: QueryRevisionsExtra,
+        ) -> Result<Self, E> {
+            Ok(match origin {
+                PersistentQueryOrigin::Executions(history) => {
+                    Self::from_proof(super::DerivedOriginKind::Derived, history.load()?, extra)
+                }
                 PersistentQueryOrigin::Assigned(key) => match extra.0 {
                     Some(extra) => Self::assigned_with_extra(key, extra),
                     None => Self::assigned(key),
@@ -2132,7 +2172,7 @@ pub(crate) mod persistence {
                 PersistentQueryOrigin::DerivedUntracked(edges) => {
                     Self::derived_untracked(edges.iter().copied(), extra)
                 }
-            }
+            })
         }
     }
 
@@ -2183,6 +2223,7 @@ pub(crate) mod persistence {
         Assigned(DatabaseKeyIndex),
         Derived(Box<[QueryEdge]>),
         DerivedUntracked(Box<[QueryEdge]>),
+        Executions(crate::cycle::step::persistence::History),
     }
 
     impl PersistentQueryOrigin {
@@ -2210,6 +2251,7 @@ pub(crate) mod persistence {
         pub(crate) const fn as_ref(&self) -> QueryOriginRef<'_> {
             match self {
                 Self::Assigned(key) => QueryOriginRef::Assigned(*key),
+                Self::Executions(_) => unreachable!(),
                 Self::Derived(edges) => QueryOriginRef::Derived(QueryEdges::wide(edges)),
                 Self::DerivedUntracked(edges) => {
                     QueryOriginRef::DerivedUntracked(QueryEdges::wide(edges))
@@ -2270,19 +2312,11 @@ pub(crate) mod persistence {
                 extra: QueryRevisionsExtra,
             }
 
-            let mut revisions = DeserializeQueryRevisions::deserialize(deserializer)?;
-            // A lazily promoted participant can still have its old cycle heads.
-            // Their iteration stamps are local to the database that ran the cycle.
-            if *revisions.verified_final.get_mut()
-                && let Some(extra) = &mut revisions.extra.0
-            {
-                extra.cycle_heads = Default::default();
-            }
-
+            let revisions = DeserializeQueryRevisions::deserialize(deserializer)?;
             Ok(QueryRevisions {
                 changed_at: revisions.changed_at,
                 durability: revisions.durability,
-                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
+                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra)?,
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
                 verified_final: revisions.verified_final,

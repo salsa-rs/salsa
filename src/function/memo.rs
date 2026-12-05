@@ -208,6 +208,18 @@ pub(super) struct MemoHeader {
 }
 
 impl MemoHeader {
+    pub(super) fn promote_if_published(&self) {
+        // Promotion requires an exact match with an execution in the
+        // converged round. A coincidentally matching iteration number is
+        // insufficient if an earlier memo was replaced during verification.
+        if self.may_be_provisional()
+            && let Some(root) = self.revisions.step().and_then(|s| s.root())
+        {
+            self.revisions.commit(&root);
+            self.revisions.verified_final.store(true, Ordering::Release);
+        }
+    }
+
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
         debug_assert!(
             !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
@@ -346,9 +358,13 @@ impl<C: Configuration> Memo<C> {
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
-        // TODO: Serialization is a good opportunity to prune old query results based on
-        // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        if self.value.is_none() {
+            return false;
+        }
+        // The root may have completed while this member still has
+        // its provisional header.
+        self.header.promote_if_published();
+        !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {

@@ -711,37 +711,53 @@ mod persistence {
                 );
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
-                    // Flatten the dependencies of this query down to the base inputs.
-                    let flattened_origin = match memo.header.origin() {
-                        QueryOriginRef::Derived(edges)
-                        | QueryOriginRef::DerivedUntracked(edges) => {
-                            let mut complete = memo.header.revisions.can_serialize_dependencies();
-                            for edge in edges {
-                                // SAFETY: Serialization's exclusive storage access prevents database writes.
-                                complete &= unsafe {
-                                    collect_minimum_serialized_edge(
-                                        zalsa,
-                                        edge,
-                                        &mut visited_edges,
-                                        &mut flattened_edges,
+                    // Versioned origins use snapshot-local links instead of
+                    // substituting the transitive inputs for each member.
+                    let revisions = &memo.header.revisions;
+                    let history = revisions.step().and_then(|own| {
+                        crate::cycle::step::persistence::History::save(
+                            zalsa,
+                            own,
+                            revisions.root()?,
+                        )
+                    });
+                    let flattened_origin = if let Some(history) = history {
+                        PersistentQueryOrigin::Executions(history)
+                    } else {
+                        match memo.header.origin() {
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges) => {
+                                let mut complete =
+                                    memo.header.revisions.can_serialize_dependencies();
+                                for edge in edges {
+                                    // SAFETY: Serialization's exclusive storage access prevents database writes.
+                                    complete &= unsafe {
+                                        collect_minimum_serialized_edge(
+                                            zalsa,
+                                            edge,
+                                            &mut visited_edges,
+                                            &mut flattened_edges,
+                                        )
+                                    };
+                                }
+                                if complete {
+                                    PersistentQueryOrigin::derived(flattened_edges.drain(..))
+                                } else {
+                                    PersistentQueryOrigin::derived_untracked(
+                                        flattened_edges.drain(..),
                                     )
-                                };
+                                }
                             }
-                            if complete {
-                                PersistentQueryOrigin::derived(flattened_edges.drain(..))
-                            } else {
-                                PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))
-                            }
-                        }
-                        QueryOriginRef::Assigned(key) => {
-                            let dependency = zalsa.lookup_ingredient(key.ingredient_index());
-                            assert!(
-                                dependency.is_persistable(),
-                                "specified query `{}` must be persistable",
-                                dependency.debug_name()
-                            );
+                            QueryOriginRef::Assigned(key) => {
+                                let dependency = zalsa.lookup_ingredient(key.ingredient_index());
+                                assert!(
+                                    dependency.is_persistable(),
+                                    "specified query `{}` must be persistable",
+                                    dependency.debug_name()
+                                );
 
-                            PersistentQueryOrigin::assigned(key)
+                                PersistentQueryOrigin::assigned(key)
+                            }
                         }
                     };
 

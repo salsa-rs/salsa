@@ -126,7 +126,7 @@ where
         if !memo.header.may_be_provisional()
             && let Some(step) = memo.header.revisions.step()
         {
-            step.publish();
+            step.publish(|key| super::maybe_changed_after::promote_assignment(zalsa, key));
         }
 
         if claim_guard.complete() {

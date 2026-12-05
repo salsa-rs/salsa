@@ -5,6 +5,9 @@
 //! Consequently, these links form a DAG even in a recursive query. They own only
 //! dependency metadata, so replacing a memo can release its value as usual.
 
+#[cfg(feature = "persistence")]
+pub(crate) mod persistence;
+
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
@@ -125,7 +128,8 @@ impl Step {
     /// Publish exactly the executions that contributed to the converged
     /// round. Feedback edges point at earlier rounds and are relevant to
     /// verification, but cannot make the earlier value final.
-    pub(crate) fn publish(self: &Arc<Self>) {
+    pub(crate) fn publish(self: &Arc<Self>, on_output: impl Fn(crate::DatabaseKeyIndex)) {
+        let mut outputs = Vec::new();
         let root = Arc::downgrade(self);
         let mut queue = smallvec::SmallVec::<[&Step; 8]>::new();
         queue.push(self);
@@ -133,11 +137,20 @@ impl Step {
             if step.committed.get().is_some() || step.committed.set(root.clone()).is_err() {
                 continue;
             }
+            if step.specifies {
+                outputs.extend(step.origin().outputs());
+            }
             for read in &step.reads.0 {
                 if read.kind == ReadKind::Current {
                     queue.push(&read.step);
                 }
             }
+        }
+        // Assigned memos have no step of their own. Check their stamps
+        // once all the participating heads have been published, before
+        // another revision can advance their verification times.
+        for output in outputs {
+            on_output(output);
         }
     }
 

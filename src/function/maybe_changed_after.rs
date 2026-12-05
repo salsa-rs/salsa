@@ -313,15 +313,7 @@ impl MemoHeader {
         let zalsa_local = claim_guard.zalsa_local();
         let database_key_index = claim_guard.database_key_index();
 
-        // Promotion requires an exact match with an execution in the
-        // converged round. A coincidentally matching iteration number is
-        // insufficient if an earlier memo was replaced during verification.
-        if self.may_be_provisional()
-            && let Some(root) = self.revisions.step().and_then(|s| s.root())
-        {
-            self.revisions.commit(&root);
-            self.revisions.verified_final.store(true, Ordering::Release);
-        }
+        self.promote_if_published();
 
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
@@ -651,6 +643,26 @@ fn deep_verify_edges(
     old_revisions.accumulated_inputs.store(inputs);
 
     result
+}
+
+pub(super) fn promote_assignment(zalsa: &Zalsa, key: DatabaseKeyIndex) {
+    let Some(memo) = zalsa
+        .lookup_ingredient(key.ingredient_index())
+        .as_function()
+        .and_then(|function| function.memo(zalsa, key.key_index()))
+    else {
+        return;
+    };
+    let header = memo.header();
+    if header.may_be_provisional() && matches!(header.origin(), QueryOriginRef::Assigned(_)) {
+        validate_assignment(
+            zalsa,
+            key,
+            &header.revisions,
+            header.verified_at.load(),
+            header.cycle_heads(),
+        );
+    }
 }
 
 /// Check if this memo's cycle heads have all been finalized. If so, mark it verified final and
