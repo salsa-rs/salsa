@@ -38,12 +38,16 @@ where
     S: FnOnce(&mut C::Fields, F) -> F,
 {
     pub fn new(
-        runtime: &'setter mut Runtime,
+        db: &'setter mut dyn crate::Database,
         id: C::Struct,
         field_index: usize,
-        ingredient: &'setter mut IngredientImpl<C>,
         setter: S,
     ) -> Self {
+        let zalsa = crate::database::as_storage_mut(db).zalsa_mut();
+        zalsa.new_revision();
+        let index = zalsa.lookup_jar_by_type::<super::JarImpl<C>>();
+        let (ingredient, runtime) = zalsa.lookup_ingredient_mut(index);
+        let ingredient = ingredient.assert_type_mut::<IngredientImpl<C>>();
         SetterImpl {
             runtime,
             id,

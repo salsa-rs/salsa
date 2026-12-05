@@ -10,12 +10,11 @@ use accumulated::{Accumulated, AnyAccumulated};
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::{Ingredient, Jar};
-use crate::plumbing::ZalsaLocal;
 use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{Database, DatabaseKeyIndex, Id, Revision};
+use crate::{DatabaseKeyIndex, Id, Revision, StorageCore};
 
 mod accumulated;
 pub(crate) mod accumulated_map;
@@ -26,9 +25,7 @@ pub trait Accumulator: Send + Sync + Any + Sized + UnwindSafe {
     const DEBUG_NAME: &'static str;
 
     /// Accumulate an instance of this in the database for later retrieval.
-    fn accumulate<Db>(self, db: &Db)
-    where
-        Db: ?Sized + Database;
+    fn accumulate(self, db: &StorageCore);
 }
 
 pub struct JarImpl<A: Accumulator> {
@@ -43,7 +40,8 @@ impl<A: Accumulator> Default for JarImpl<A> {
     }
 }
 
-impl<A: Accumulator> Jar for JarImpl<A> {
+// SAFETY: Registration creates only the declared ingredients in order.
+unsafe impl<A: Accumulator> Jar for JarImpl<A> {
     fn create_ingredients(
         _zalsa: &mut Zalsa,
         first_index: IngredientIndex,
@@ -76,7 +74,9 @@ impl<A: Accumulator> IngredientImpl<A> {
         }
     }
 
-    pub fn push(&self, zalsa_local: &ZalsaLocal, value: A) {
+    pub fn push(&self, db: &crate::StorageCore, value: A) {
+        db.zalsa().check_ingredient(self);
+        let zalsa_local = db.zalsa_local();
         if let Err(()) = zalsa_local.accumulate(self.index, value) {
             panic!("cannot accumulate values outside of an active tracked function");
         }
@@ -103,7 +103,6 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &crate::zalsa::Zalsa,
         _db: crate::database::RawDatabase<'_>,
         _input: Id,
         _revision: Revision,
@@ -137,7 +136,7 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
         unreachable!("accumulator does not allocate pages")
     }
 
-    fn flatten_cycle_head_dependencies(
+    unsafe fn flatten_cycle_head_dependencies(
         &self,
         _zalsa: &Zalsa,
         _id: Id,

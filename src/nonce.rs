@@ -1,6 +1,6 @@
-use crate::sync::atomic::{AtomicU32, Ordering};
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// A type to generate nonces. Store it in a static and each nonce it produces will be unique from other nonces.
 /// The type parameter `T` just serves to distinguish different kinds of nonces.
@@ -24,9 +24,12 @@ impl<T> NonceGenerator<T> {
     }
 
     pub(crate) fn nonce(&self) -> Nonce<T> {
-        let value = self.value.fetch_add(1, Ordering::Relaxed);
-
-        assert!(value != 0, "nonce rolled over");
+        // Leave the counter exhausted even if the panic is caught.
+        #[allow(deprecated)] // fetch_update supports the MSRV.
+        let value = self
+            .value
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("database identity exhausted");
 
         Nonce(NonZeroU32::new(value).unwrap(), self.phantom)
     }

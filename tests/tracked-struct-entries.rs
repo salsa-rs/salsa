@@ -1,7 +1,6 @@
 #![cfg(feature = "inventory")]
 
 use salsa::Setter;
-use salsa::plumbing::ZalsaDatabase;
 
 mod deleted {
     use super::*;

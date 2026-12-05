@@ -1,4 +1,5 @@
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
+use crate::database::DatabaseExt;
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
 use crate::function::memo::Memo;
@@ -6,29 +7,54 @@ use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::ZalsaLocal;
 use crate::{Cancelled, DatabaseKeyIndex, Id};
+
+impl<C: Configuration> crate::plumbing::IngredientCache<IngredientImpl<C>> {
+    /// Resolve the ingredient and its memo from the same attached database.
+    #[inline(always)]
+    pub fn fetch_query<'db, J: crate::plumbing::Jar, R>(
+        &self,
+        db: &'db C::DbView,
+        make_key: impl FnOnce() -> Id,
+        finish: impl FnOnce(&'db C::Output<'db>) -> R,
+    ) -> R {
+        crate::attach::attach_query(db, C::as_database, || {
+            let id = make_key();
+            let zalsa = crate::database::as_storage(db).shared_engine();
+            let ingredient = self.lookup::<J, 0>(zalsa);
+            finish(ingredient.fetch_from(db, zalsa, id))
+        })
+    }
+}
 
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
     #[inline]
-    pub fn fetch<'db>(
+    pub fn fetch<'db>(&'db self, db: &'db C::DbView, id: Id) -> &'db C::Output<'db> {
+        crate::attach::attach_query(db, C::as_database, || {
+            let zalsa = db.storage().shared_engine();
+            self.check_key(zalsa, id);
+            self.fetch_from(db, zalsa, id)
+        })
+    }
+
+    #[inline]
+    pub(super) fn fetch_from<'db>(
         &'db self,
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
         id: Id,
     ) -> &'db C::Output<'db> {
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
+        zalsa.unwind_if_revision_cancelled(db.zalsa_local());
 
         let database_key_index = self.database_key_index(id);
 
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
 
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
+        let memo = self.refresh_memo(db, zalsa, id);
 
         // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
         let memo_value = unsafe { memo.value().unwrap_unchecked() };
@@ -36,7 +62,7 @@ where
         self.eviction.record_use(id);
 
         let revisions = &memo.header.revisions;
-        zalsa_local.report_tracked_read(
+        db.zalsa_local().report_tracked_read(
             database_key_index,
             revisions.durability,
             revisions.changed_at,
@@ -55,7 +81,6 @@ where
         &'db self,
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
         id: Id,
     ) -> &'db Memo<C> {
         // Resolve the table once, but reload the pointer after acquiring the claim.
@@ -65,24 +90,23 @@ where
         if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
             return memo;
         }
-        self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
+        self.refresh_memo_cold(db, id, &slot)
     }
 
     fn refresh_memo_cold<'db>(
         &'db self,
         db: &'db C::DbView,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
+        self.caster.get_or_init(|| C::caster(db));
         loop {
-            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
+            if let Some(memo) = self.fetch_cold(db, id, slot) {
                 return memo;
             }
 
             // A different thread may have finished the query while we waited.
-            if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
+            if let Some(memo) = self.fetch_hot(db.zalsa(), id, slot) {
                 return memo;
             }
         }
@@ -120,8 +144,6 @@ where
 
     fn fetch_cold<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
         db: &'db C::DbView,
         id: Id,
         slot: &MemoSlot<'db>,
@@ -130,22 +152,15 @@ where
         // Try to claim this query: if someone else has claimed it already, go back and start again.
         let claim_guard = match self
             .sync_table
-            .try_claim(zalsa, zalsa_local, id, Reentrancy::Allow)
+            .try_claim(db.storage(), id, Reentrancy::Allow)
         {
             ClaimResult::Claimed(guard) => guard,
             ClaimResult::Running(blocked_on) => {
-                let _ = blocked_on.block_on(zalsa);
+                let _ = blocked_on.block_on(db.zalsa());
                 return None;
             }
             ClaimResult::Cycle { .. } => {
-                return Some(self.fetch_cold_cycle(
-                    zalsa,
-                    zalsa_local,
-                    db,
-                    id,
-                    database_key_index,
-                    slot.index(),
-                ));
+                return Some(self.fetch_cold_cycle(db, id, database_key_index, slot.index()));
             }
         };
 
@@ -155,7 +170,7 @@ where
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
             && old_memo.header.verify_memo(
-                db.into(),
+                crate::database::RawDatabase::new(C::as_database(db)),
                 &claim_guard,
                 C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]
@@ -172,13 +187,12 @@ where
     #[inline(never)]
     fn fetch_cold_cycle<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
         db: &'db C::DbView,
         id: Id,
         database_key_index: DatabaseKeyIndex,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db Memo<C> {
+        let (zalsa, zalsa_local) = db.zalsas();
         // no provisional value; create/insert/return initial provisional value
         match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {

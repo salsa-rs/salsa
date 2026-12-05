@@ -5,15 +5,14 @@ use rustc_hash::FxBuildHasher;
 use std::hash::BuildHasher;
 
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::ZalsaLocal;
 use crate::runtime::{
     BlockOnTransferredOwner, BlockResult, BlockTransferredResult, Running, WaitResult,
 };
 use crate::sync::thread::{self};
 use crate::sync::{Mutex, max_parallelism};
-use crate::tracing;
 use crate::zalsa::Zalsa;
 use crate::{Id, IngredientIndex};
+use crate::{StorageCore, tracing};
 
 pub(crate) type SyncGuard<'me> = crate::sync::MutexGuard<'me, HashTable<SyncState>>;
 
@@ -102,8 +101,7 @@ impl SyncTable {
     /// Claims the given key index, or blocks if it is running on another thread.
     pub(crate) fn try_claim<'me>(
         &'me self,
-        zalsa: &'me Zalsa,
-        zalsa_local: &'me ZalsaLocal,
+        db: &'me StorageCore,
         key_index: Id,
         reentrant: Reentrancy,
     ) -> ClaimResult<'me> {
@@ -120,8 +118,7 @@ impl SyncTable {
                     SyncOwner::Thread(id) => id,
                     SyncOwner::Transferred => {
                         return match self.try_claim_transferred(
-                            zalsa,
-                            zalsa_local,
+                            db,
                             occupied_entry,
                             shard,
                             reentrant,
@@ -144,7 +141,7 @@ impl SyncTable {
                 // boolean is to decide *whether* to acquire the lock,
                 // not to gate future atomic reads.
                 *anyone_waiting = true;
-                match zalsa.runtime().block(
+                match db.shared_engine().runtime().block(
                     DatabaseKeyIndex::new(self.ingredient, key_index),
                     id,
                     write,
@@ -162,9 +159,8 @@ impl SyncTable {
                     claimed_twice: false,
                 });
                 ClaimResult::Claimed(ClaimGuard {
+                    db,
                     key_index,
-                    zalsa,
-                    zalsa_local,
                     shard,
                     mode: ReleaseMode::Default,
                 })
@@ -222,8 +218,7 @@ impl SyncTable {
     #[inline(never)]
     fn try_claim_transferred<'me>(
         &'me self,
-        zalsa: &'me Zalsa,
-        zalsa_local: &'me ZalsaLocal,
+        db: &'me StorageCore,
         mut entry: OccupiedEntry<SyncState>,
         shard: &'me SyncShard,
         reentrant: Reentrancy,
@@ -232,7 +227,8 @@ impl SyncTable {
         let database_key_index = DatabaseKeyIndex::new(self.ingredient, key_index);
         let thread_id = thread::current().id();
 
-        match zalsa
+        match db
+            .shared_engine()
             .runtime()
             .block_transferred(database_key_index, thread_id)
         {
@@ -246,9 +242,8 @@ impl SyncTable {
                 *claimed_twice = true;
 
                 Ok(ClaimResult::Claimed(ClaimGuard {
+                    db,
                     key_index,
-                    zalsa,
-                    zalsa_local,
                     shard,
                     mode: ReleaseMode::SelfOnly,
                 }))
@@ -267,9 +262,8 @@ impl SyncTable {
                     claimed_twice: false,
                 };
                 Ok(ClaimResult::Claimed(ClaimGuard {
+                    db,
                     key_index,
-                    zalsa,
-                    zalsa_local,
                     shard,
                     mode: ReleaseMode::Default,
                 }))
@@ -350,28 +344,23 @@ pub enum SyncOwner {
 /// released when this value is dropped.
 #[must_use]
 pub(crate) struct ClaimGuard<'me> {
+    db: &'me StorageCore,
     key_index: Id,
-    zalsa: &'me Zalsa,
     shard: &'me SyncShard,
     mode: ReleaseMode,
-    zalsa_local: &'me ZalsaLocal,
 }
 
 impl<'me> ClaimGuard<'me> {
-    pub(crate) const fn zalsa(&self) -> &'me Zalsa {
-        self.zalsa
-    }
-
-    pub(crate) fn zalsa_local(&self) -> &'me ZalsaLocal {
-        self.zalsa_local
-    }
-
     pub(crate) const fn database_key_index(&self) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
     pub(crate) fn set_release_mode(&mut self, mode: ReleaseMode) {
         self.mode = mode;
+    }
+
+    pub(crate) fn db(&self) -> &'me StorageCore {
+        self.db
     }
 
     #[inline]
@@ -389,7 +378,7 @@ impl<'me> ClaimGuard<'me> {
             .expect("key claimed twice?")
             .remove()
             .0;
-        let result = if self.zalsa_local.should_trigger_local_cancellation() {
+        let result = if self.db.zalsa_local().should_trigger_local_cancellation() {
             WaitResult::Cancelled
         } else {
             WaitResult::Panicked
@@ -415,7 +404,7 @@ impl<'me> ClaimGuard<'me> {
             return;
         }
 
-        let runtime = self.zalsa.runtime();
+        let runtime = self.db.shared_engine().runtime();
         let database_key_index = self.database_key_index();
 
         if claimed_twice {
@@ -455,7 +444,8 @@ impl<'me> ClaimGuard<'me> {
         // The thread id is guaranteed to not be stale because `new_owner` must be blocked on `self_key`
         // or `transfer_lock` will panic (at least in debug builds).
         let Some(new_owner_thread_id) = self
-            .zalsa
+            .db
+            .shared_engine()
             .lookup_ingredient(new_owner.ingredient_index())
             .as_function()
             .expect("lock owners must be function ingredients")
@@ -492,9 +482,12 @@ impl<'me> ClaimGuard<'me> {
         *id = SyncOwner::Transferred;
         *claimed_twice = false;
 
-        self.zalsa
-            .runtime()
-            .transfer_lock(self_key, new_owner, new_owner_thread_id, syncs)
+        self.db.shared_engine().runtime().transfer_lock(
+            self_key,
+            new_owner,
+            new_owner_thread_id,
+            syncs,
+        )
     }
 
     /// Completes the claim on the memo, releasing or transferring its lock.
@@ -593,7 +586,7 @@ impl std::fmt::Debug for ClaimGuard<'_> {
 }
 
 #[cfg(all(not(feature = "shuttle"), target_pointer_width = "64"))]
-const _: [(); std::mem::size_of::<ClaimGuard<'static>>()] = [(); std::mem::size_of::<[usize; 6]>()];
+const _: [(); std::mem::size_of::<ClaimGuard<'static>>()] = [(); std::mem::size_of::<[usize; 5]>()];
 
 #[cfg(all(not(feature = "shuttle"), target_pointer_width = "64"))]
 const _: [(); std::mem::size_of::<CachePadded<SyncShard>>()] =

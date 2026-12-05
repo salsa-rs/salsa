@@ -260,7 +260,6 @@ mod attach;
 mod cancelled;
 mod cycle;
 mod database;
-mod database_impl;
 mod durability;
 mod event;
 mod function;
@@ -282,11 +281,9 @@ mod sync;
 mod table;
 mod tracing;
 mod tracked_struct;
-mod views;
 mod zalsa;
 mod zalsa_local;
 
-#[cfg(not(feature = "inventory"))]
 mod nonce;
 
 #[cfg(feature = "macros")]
@@ -301,8 +298,7 @@ pub use self::active_query::Backtrace;
 pub use self::cancelled::Cancelled;
 
 pub use self::cycle::Cycle;
-pub use self::database::Database;
-pub use self::database_impl::DatabaseImpl;
+pub use self::database::{Database, DatabaseImpl};
 pub use self::durability::Durability;
 pub use self::event::{Event, EventKind};
 pub use self::id::Id;
@@ -313,6 +309,7 @@ pub use self::return_mode::SalsaAsRef;
 pub use self::revision::Revision;
 pub use self::runtime::Runtime;
 pub use self::salsa_value::SalsaValue;
+pub(crate) use self::storage::StorageCore;
 pub use self::storage::{Storage, StorageHandle};
 pub use self::zalsa::IngredientIndex;
 pub use self::zalsa_local::CancellationToken;
@@ -320,9 +317,9 @@ pub use crate::attach::{attach, attach_allow_change, with_attached_database};
 pub use crate::interned::{HashEqLike, Lookup};
 
 pub mod prelude {
+    pub use crate::Setter;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::{Database, Setter};
 }
 
 /// Internal names used by salsa macros.
@@ -333,6 +330,7 @@ pub mod prelude {
 #[doc(hidden)]
 pub mod plumbing {
     pub use std::any::TypeId;
+    pub use std::ops::{Deref, DerefMut};
     pub use std::option::Option::{self, None, Some};
 
     #[cfg(feature = "accumulator")]
@@ -347,9 +345,9 @@ pub mod plumbing {
     pub use crate::SalsaValue;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::attach::{attach, attach_query, with_attached_database};
+    pub use crate::attach::{attach, attach_allow_change, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
-    pub use crate::database::{Database, current_revision};
+    pub use crate::database::{Caster, DatabaseLayout, as_storage, check_alignment};
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
     pub use crate::ingredient::{Ingredient, Jar, Location};
@@ -366,15 +364,14 @@ pub mod plumbing {
     pub use crate::salsa_value::helper::{
         Dispatch as SalsaValueDispatch, Fallback as SalsaValueFallback, assert_salsa_value,
     };
-    pub use crate::storage::{HasStorage, Storage};
+    pub use crate::storage::StorageCore;
     pub use crate::table::memo::MemoTableWithTypes;
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
-    pub use crate::views::DatabaseDownCaster;
     pub use crate::zalsa::{
-        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, register_jar,
-        transmute_data_ptr, views,
+        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, register_jar, transmute_data_ptr,
     };
     pub use crate::zalsa_local::ZalsaLocal;
+    pub use std::mem::offset_of;
 
     #[cfg(feature = "persistence")]
     pub use serde;

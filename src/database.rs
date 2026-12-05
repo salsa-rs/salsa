@@ -1,189 +1,112 @@
-use std::borrow::Cow;
-use std::ptr::NonNull;
+use std::any::Any;
 
-use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, ZalsaDatabase};
-use crate::zalsa_local::CancellationToken;
-use crate::{Durability, Revision};
+use crate::StorageCore;
+use crate::plumbing::ZalsaLocal;
+use crate::zalsa::Zalsa;
+
+/// Layout contract for direct storage access.
+///
+/// # Safety
+/// Self must own a properly aligned Storage<Self> at offset zero.
+/// That storage must be available for the duration of every borrow of Self,
+/// with shared or exclusive access matching the borrow.
+pub unsafe trait DatabaseLayout: Any {
+    #[doc(hidden)]
+    fn storage_ptr(&mut self) -> *mut crate::Storage<Self>
+    where
+        Self: Sized;
+}
+
+pub(crate) trait DatabaseExt: DatabaseLayout {
+    #[inline(always)]
+    fn storage(&self) -> &StorageCore {
+        as_storage(self)
+    }
+
+    #[inline(always)]
+    fn zalsa(&self) -> &Zalsa {
+        as_storage(self).zalsa()
+    }
+
+    #[inline(always)]
+    fn zalsa_local(&self) -> &ZalsaLocal {
+        as_storage(self).zalsa_local()
+    }
+
+    #[inline(always)]
+    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
+        (self.zalsa(), self.zalsa_local())
+    }
+}
+impl<Db: DatabaseLayout + ?Sized> DatabaseExt for Db {}
 
 #[derive(Copy, Clone)]
 #[repr(transparent)]
-pub struct RawDatabase<'db> {
-    pub(crate) ptr: NonNull<()>,
-    _marker: std::marker::PhantomData<&'db dyn Database>,
-}
+pub struct RawDatabase<'db>(&'db dyn Database);
 
 impl<'db, Db: Database + ?Sized> From<&'db Db> for RawDatabase<'db> {
     #[inline]
     fn from(db: &'db Db) -> Self {
-        RawDatabase {
-            ptr: NonNull::from(db).cast(),
-            _marker: std::marker::PhantomData,
-        }
+        Self(db.as_dyn_database())
     }
 }
 
-impl<'db, Db: Database + ?Sized> From<&'db mut Db> for RawDatabase<'db> {
+impl<'db> RawDatabase<'db> {
     #[inline]
-    fn from(db: &'db mut Db) -> Self {
-        RawDatabase {
-            ptr: NonNull::from(db).cast(),
-            _marker: std::marker::PhantomData,
-        }
-    }
-}
-
-/// The trait implemented by all Salsa databases.
-/// You can create your own subtraits of this trait using the `#[salsa::db]`(`crate::db`) procedural macro.
-pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
-    /// Enforces the configured eviction policies for all tracked functions.
-    ///
-    /// Like [`Self::trigger_lru_eviction`], this cancels running queries and
-    /// waits for outstanding snapshots to be dropped.
-    #[cfg(feature = "salsa_unstable")]
-    fn trigger_eviction(&mut self) {
-        self.trigger_lru_eviction();
+    pub(crate) fn new(db: &'db dyn Database) -> Self {
+        Self(db)
     }
 
-    /// Enforces current eviction limits, evicting entries if necessary.
-    ///
-    /// **WARNING:** Just like an ordinary write, this method triggers
-    /// cancellation. If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    fn trigger_lru_eviction(&mut self) {
-        let zalsa_mut = self.zalsa_mut();
-        zalsa_mut.evict_lru();
+    pub(crate) fn view<Db: Database + ?Sized>(self, caster: Caster<Db>) -> &'db Db {
+        let view = caster(self.0);
+        assert!(
+            std::ptr::addr_eq(self.0, view) && Any::type_id(self.0) == Any::type_id(view),
+            "view returned a different database"
+        );
+        view
     }
 
-    /// A "synthetic write" causes the system to act *as though* some
-    /// input of durability `durability` has changed, triggering a new revision.
-    /// This is mostly useful for profiling scenarios.
-    ///
-    /// **WARNING:** Just like an ordinary write, this method triggers
-    /// cancellation. If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `durability` is [`Durability::NEVER_CHANGE`].
-    fn synthetic_write(&mut self, durability: Durability) {
-        let zalsa_mut = self.zalsa_mut();
-        zalsa_mut.new_revision();
-        zalsa_mut.runtime_mut().report_tracked_write(durability);
-    }
-
-    /// This method cancels all outstanding computations.
-    /// If you invoke it while a snapshot exists, it
-    /// will block until that snapshot is dropped -- if that snapshot
-    /// is owned by the current thread, this could trigger deadlock.
-    fn trigger_cancellation(&mut self) {
-        let _ = self.zalsa_mut();
-    }
-
-    /// Retrieves a [`CancellationToken`] for the current database handle.
-    fn cancellation_token(&self) -> CancellationToken {
-        self.zalsa_local().cancellation_token()
-    }
-
-    /// Reports that the query depends on some state unknown to salsa.
-    ///
-    /// Queries which report untracked reads will be re-executed in the next
-    /// revision.
-    fn report_untracked_read(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa_local.report_untracked_read(zalsa.current_revision())
-    }
-
-    /// Return the "debug name" (i.e., the struct name, etc) for an "ingredient",
-    /// which are the fine-grained components we use to track data. This is intended
-    /// for debugging and the contents of the returned string are not semver-guaranteed.
-    ///
-    /// Ingredient indices can be extracted from [`DatabaseKeyIndex`](`crate::DatabaseKeyIndex`) values.
-    fn ingredient_debug_name(&self, ingredient_index: IngredientIndex) -> Cow<'_, str> {
-        Cow::Borrowed(
-            self.zalsa()
-                .lookup_ingredient(ingredient_index)
-                .debug_name(),
-        )
-    }
-
-    /// Starts unwinding the stack if the current revision is cancelled.
-    ///
-    /// This method can be called by query implementations that perform
-    /// potentially expensive computations, in order to speed up propagation of
-    /// cancellation.
-    ///
-    /// Cancellation will automatically be triggered by salsa on any query
-    /// invocation.
-    ///
-    /// This method should not be overridden by `Database` implementors. A
-    /// `salsa_event` is emitted when this method is called, so that should be
-    /// used instead.
-    fn unwind_if_revision_cancelled(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
-    }
-
-    /// Execute `op` with the database in thread-local storage for debug print-outs.
     #[inline(always)]
-    fn attach<R>(&self, op: impl FnOnce(&Self) -> R) -> R
-    where
-        Self: Sized,
-    {
-        crate::attach::attach(self, || op(self))
+    pub(crate) fn storage(self) -> &'db StorageCore {
+        as_storage(self.0)
     }
 
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    fn zalsa_register_downcaster(&self) -> &DatabaseDownCaster<dyn Database> {
-        self.zalsa().views().downcaster_for::<dyn Database>()
-        // The no-op downcaster is special cased in view caster construction.
-    }
-
-    #[doc(hidden)]
     #[inline(always)]
-    fn downcast(&self) -> &dyn Database
-    where
-        Self: Sized,
-    {
-        // No-op
-        self
+    pub(crate) fn zalsa(self) -> &'db Zalsa {
+        self.storage().shared_engine()
     }
-}
 
-/// Upcast to a `dyn Database`.
-///
-/// Only required because upcasting does not work for unsized generic parameters.
-pub trait AsDynDatabase {
-    fn as_dyn_database(&self) -> &dyn Database;
-}
-
-impl<T: Database> AsDynDatabase for T {
     #[inline(always)]
-    fn as_dyn_database(&self) -> &dyn Database {
-        self
+    pub(crate) fn zalsa_local(self) -> &'db ZalsaLocal {
+        self.storage().zalsa_local()
     }
-}
-
-pub fn current_revision<Db: ?Sized + Database>(db: &Db) -> Revision {
-    db.zalsa().current_revision()
 }
 
 #[cfg(feature = "persistence")]
 mod persistence {
     use crate::plumbing::Ingredient;
     use crate::zalsa::Zalsa;
-    use crate::{Database, IngredientIndex, Runtime};
+    use crate::{IngredientIndex, Runtime, StorageCore};
 
     use std::fmt;
 
     use serde::de::{self, DeserializeSeed, SeqAccess};
     use serde::ser::SerializeMap;
 
-    impl dyn Database {
+    impl dyn crate::Database {
+        pub fn as_serialize(&mut self) -> impl serde::Serialize + '_ {
+            super::as_storage_mut(self).as_serialize()
+        }
+
+        pub fn deserialize<'de, D: serde::Deserializer<'de>>(
+            &mut self,
+            d: D,
+        ) -> Result<(), D::Error> {
+            super::as_storage_mut(self).deserialize(d)
+        }
+    }
+
+    impl StorageCore {
         /// Returns a type implementing [`serde::Serialize`], that can be used to serialize the
         /// current state of the database.
         ///
@@ -212,7 +135,7 @@ mod persistence {
 
     impl<'db> SerializeDatabase<'db> {
         /// Acquires exclusive storage access for the lifetime of the serializer.
-        fn new(db: &'db mut dyn Database) -> Self {
+        fn new(db: &'db mut StorageCore) -> Self {
             let zalsa = db.zalsa_mut();
             Self {
                 runtime: zalsa.runtime(),
@@ -427,9 +350,15 @@ pub(crate) use memory_usage::{MemoInfo, SlotInfo};
 mod memory_usage {
     use hashbrown::HashMap;
 
-    use crate::Database;
+    use crate::StorageCore;
 
-    impl dyn Database {
+    impl dyn crate::Database {
+        pub fn memory_usage(&mut self) -> DatabaseInfo {
+            super::as_storage_mut(self).memory_usage()
+        }
+    }
+
+    impl StorageCore {
         /// Returns memory usage information about ingredients in the database.
         ///
         /// **WARNING:** Just like an ordinary write, this method triggers
@@ -704,4 +633,122 @@ mod memory_usage {
             assert_eq!(PageInfo::from_page_fills(128, Vec::new()), None);
         }
     }
+}
+
+pub type Caster<T> = fn(&dyn Database) -> &T;
+
+#[inline(always)]
+pub fn as_storage<T: DatabaseLayout + ?Sized>(db: &T) -> &StorageCore {
+    // SAFETY: DatabaseLayout guarantees the owned Storage at offset zero.
+    // Storage is transparent over StorageCore. We only project the prefix.
+    unsafe { &*(db as *const T as *const StorageCore) }
+}
+
+#[inline(always)]
+pub(crate) fn as_storage_mut<T: DatabaseLayout + ?Sized>(db: &mut T) -> &mut StorageCore {
+    // SAFETY: Same layout guarantee, with exclusive access.
+    unsafe { &mut *(db as *mut T as *mut StorageCore) }
+}
+
+pub trait AsDynDatabase {
+    fn as_dyn_database(&self) -> &dyn Database;
+}
+
+impl<Db: Database> AsDynDatabase for Db {
+    fn as_dyn_database(&self) -> &dyn Database {
+        self
+    }
+}
+
+pub trait Database: DatabaseLayout + AsDynDatabase + Send {
+    #[doc(hidden)]
+    fn __caster(&self) -> Caster<dyn Database> {
+        |db| db
+    }
+
+    #[inline]
+    fn attach<R>(&self, op: impl FnOnce(&Self) -> R) -> R
+    where
+        Self: Sized,
+    {
+        crate::attach(self, || op(self))
+    }
+
+    fn trigger_cancellation(&mut self) {
+        as_storage_mut(self).trigger_cancellation()
+    }
+    fn trigger_lru_eviction(&mut self) {
+        as_storage_mut(self).trigger_lru_eviction()
+    }
+    #[cfg(feature = "salsa_unstable")]
+    fn trigger_eviction(&mut self) {
+        as_storage_mut(self).trigger_eviction()
+    }
+    fn synthetic_write(&mut self, durability: crate::Durability) {
+        as_storage_mut(self).synthetic_write(durability)
+    }
+}
+
+impl std::ops::Deref for dyn Database {
+    type Target = StorageCore;
+    #[inline(always)]
+    fn deref(&self) -> &StorageCore {
+        as_storage(self)
+    }
+}
+
+#[repr(C)]
+#[derive(Default, Clone)]
+pub struct DatabaseImpl {
+    storage: crate::Storage<Self>,
+}
+
+// SAFETY: Its only field is the owned storage, at offset zero.
+unsafe impl DatabaseLayout for DatabaseImpl {
+    fn storage_ptr(&mut self) -> *mut crate::Storage<Self> {
+        &raw mut self.storage
+    }
+}
+impl Database for DatabaseImpl {}
+impl std::ops::Deref for DatabaseImpl {
+    type Target = StorageCore;
+    fn deref(&self) -> &StorageCore {
+        as_storage(self)
+    }
+}
+
+impl DatabaseImpl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn storage(&self) -> &crate::Storage<Self> {
+        &self.storage
+    }
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! impl_database_layout {
+    ($db:ident, $storage:ident) => {
+        const _: [(); 0] = [(); $crate::plumbing::offset_of!($db, $storage)];
+        const _: () = $crate::plumbing::check_alignment::<$db>();
+        // SAFETY: offset_of checks the real field in the final layout;
+        // storage_ptr checks its exact type without deref coercions.
+        unsafe impl $crate::plumbing::DatabaseLayout for $db {
+            fn storage_ptr(&mut self) -> *mut $crate::Storage<Self> {
+                &raw mut self.$storage
+            }
+        }
+        impl $crate::plumbing::Deref for $db {
+            type Target = $crate::plumbing::StorageCore;
+            #[inline(always)]
+            fn deref(&self) -> &Self::Target {
+                $crate::plumbing::as_storage(self)
+            }
+        }
+    };
+}
+
+pub const fn check_alignment<Db>() {
+    assert!(std::mem::align_of::<Db>() >= std::mem::align_of::<crate::Storage<Db>>());
 }

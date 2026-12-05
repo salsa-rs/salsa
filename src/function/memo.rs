@@ -617,7 +617,7 @@ mod _memory_usage {
     use crate::plumbing::{self, IngredientIndices, MemoIngredientSingletonIndex, SalsaStructInDb};
     use crate::table::memo::MemoTableWithTypes;
     use crate::zalsa::Zalsa;
-    use crate::{Database, Id, Revision};
+    use crate::{Id, Revision};
 
     use std::any::TypeId;
     use std::num::NonZeroUsize;
@@ -647,7 +647,7 @@ mod _memory_usage {
             unimplemented!()
         }
 
-        fn cast(_: Id, _: TypeId) -> Option<Self> {
+        fn cast(_: crate::Id, _: TypeId) -> Option<Self> {
             unimplemented!()
         }
 
@@ -669,7 +669,10 @@ mod _memory_usage {
         const PERSIST: bool = false;
         const CYCLE_STRATEGY: CycleRecoveryStrategy = CycleRecoveryStrategy::Panic;
 
-        type DbView = dyn Database;
+        type DbView = dyn crate::Database;
+        fn caster(_: &Self::DbView) -> crate::database::Caster<Self::DbView> {
+            |ptr| ptr
+        }
         type SalsaStruct<'db> = DummyStruct;
         type Input<'db> = ();
         type Output<'db> = NonZeroUsize;
@@ -679,7 +682,7 @@ mod _memory_usage {
             unimplemented!()
         }
 
-        fn id_to_input(_: &Zalsa, _: Id) -> Self::Input<'_> {
+        fn id_to_input(_: &Zalsa, _: crate::Id) -> Self::Input<'_> {
             unimplemented!()
         }
 
@@ -689,7 +692,7 @@ mod _memory_usage {
 
         fn cycle_initial<'db>(
             _: &'db Self::DbView,
-            _: Id,
+            _: crate::Id,
             _: Option<&Self::Output<'db>>,
             _: Self::Input<'db>,
         ) -> Self::Output<'db> {

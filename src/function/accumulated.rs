@@ -1,8 +1,8 @@
 use crate::accumulator::accumulated_map::{AccumulatedMap, InputAccumulatedValues};
 use crate::accumulator::{self};
+use crate::database::DatabaseExt;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
-use crate::zalsa::ZalsaDatabase;
 use crate::zalsa_local::QueryOriginRef;
 use crate::{DatabaseKeyIndex, Id};
 
@@ -16,6 +16,15 @@ where
     where
         A: accumulator::Accumulator,
     {
+        crate::attach::attach_query(db, C::as_database, || self.accumulated_attached(db, key))
+    }
+
+    fn accumulated_attached<'db, A: accumulator::Accumulator>(
+        &self,
+        db: &'db C::DbView,
+        key: Id,
+    ) -> Vec<&'db A> {
+        self.check_key(db.zalsa(), key);
         let (zalsa, zalsa_local) = db.zalsas();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
@@ -37,7 +46,7 @@ where
         let mut output = vec![];
 
         // First ensure the result is up to date
-        self.fetch(db, zalsa, zalsa_local, key);
+        self.fetch_from(db, zalsa, key);
 
         let db_key = self.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
@@ -111,9 +120,8 @@ where
         db: &'db C::DbView,
         key: Id,
     ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (zalsa, zalsa_local) = db.zalsas();
         // NEXT STEP: stash and refactor `fetch` to return an `&Memo` so we can make this work
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, key);
+        let memo = self.refresh_memo(db, db.zalsa(), key);
         (
             memo.header.revisions.accumulated(),
             memo.header.revisions.accumulated_inputs.load(),

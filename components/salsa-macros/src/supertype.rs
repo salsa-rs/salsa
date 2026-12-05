@@ -163,6 +163,7 @@ fn enum_impl(enum_item: syn::ItemEnum) -> syn::Result<TokenStream> {
                 // of the supertype enum.
                 //
                 // SAFETY: Guaranteed by caller.
+                ::core::assert!(Self::LEAF_TYPE_IDS.contains(&zalsa.lookup_page_type_id(id)), "key belongs to a different Salsa struct");
                 unsafe { zalsa.table().dyn_memos(id, current_revision) }
             }
         }

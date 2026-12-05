@@ -1,9 +1,8 @@
-use std::any::{Any, TypeId};
+use std::any::TypeId;
 use std::hash::BuildHasherDefault;
 use std::panic::RefUnwindSafe;
 
 use hashbrown::HashMap;
-use rustc_hash::FxHashMap;
 
 use crate::hash::TypeIdHasher;
 use crate::ingredient::{Ingredient, Jar};
@@ -11,56 +10,14 @@ use crate::plumbing::SalsaStructInDb;
 use crate::runtime::Runtime;
 use crate::table::Table;
 use crate::table::memo::MemoTableWithTypes;
-use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Database, Durability, Id, Revision};
+use crate::{Durability, Id, Revision};
 
-/// Internal plumbing trait.
-///
-/// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
-/// is attached to a database struct. it Contains methods that give access
-/// to the internal data from the `storage` field.
-///
-/// # Safety
-///
-/// The system assumes this is implemented by a salsa procedural macro
-/// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
-/// Do not implement this yourself, instead, apply the [`#[salsa::db]`](`crate::db`) macro
-/// to your database.
-pub unsafe trait ZalsaDatabase: Any {
-    /// Plumbing method: access both zalsa and zalsa-local at once.
-    /// More efficient if you need both as it does only a single vtable dispatch.
-    #[doc(hidden)]
-    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
-        (self.zalsa(), self.zalsa_local())
-    }
-
-    /// Plumbing method: Access the internal salsa methods.
-    #[doc(hidden)]
-    fn zalsa(&self) -> &Zalsa;
-
-    /// Plumbing method: Access the internal salsa methods for mutating the database.
-    ///
-    /// **WARNING:** Triggers cancellation to other database handles.
-    /// This can lead to deadlock!
-    #[doc(hidden)]
-    fn zalsa_mut(&mut self) -> &mut Zalsa;
-
-    /// Access the thread-local state associated with this database
-    #[doc(hidden)]
-    fn zalsa_local(&self) -> &ZalsaLocal;
-}
-
-pub fn views<Db: ?Sized + Database>(db: &Db) -> &Views {
-    db.zalsa().views()
-}
 /// Nonce type representing the underlying database storage.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg(not(feature = "inventory"))]
 pub struct StorageNonce;
 
 // Generator for storage nonces.
-#[cfg(not(feature = "inventory"))]
 static NONCE: crate::nonce::NonceGenerator<StorageNonce> = crate::nonce::NonceGenerator::new();
 
 /// An ingredient index identifies a particular [`Ingredient`] in the database.
@@ -142,11 +99,7 @@ impl MemoIngredientIndex {
 ///
 /// **NOT SEMVER STABLE.**
 pub struct Zalsa {
-    views_of: Views,
-
-    #[cfg(not(feature = "inventory"))]
     nonce: crate::nonce::Nonce<StorageNonce>,
-
     /// Map from the [`IngredientIndex::as_usize`][] of a salsa struct to a list of
     /// [ingredient-indices](`IngredientIndex`) for tracked functions that have this salsa struct
     /// as input.
@@ -158,7 +111,7 @@ pub struct Zalsa {
     /// A map from the `IngredientIndex` to the `TypeId` of its ID struct.
     ///
     /// Notably this is not the reverse mapping of `jar_map`.
-    ingredient_to_id_struct_type_id_map: FxHashMap<IngredientIndex, TypeId>,
+    ingredient_to_id_struct_type_id_map: Vec<TypeId>,
 
     /// Vector of ingredients.
     ingredients_vec: Vec<Box<dyn Ingredient>>,
@@ -181,21 +134,19 @@ pub struct Zalsa {
 impl RefUnwindSafe for Zalsa {}
 
 impl Zalsa {
-    pub(crate) fn new<Db: Database>(
+    pub(crate) fn new(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
         jars: Vec<ErasedJar>,
     ) -> Self {
         let mut zalsa = Self {
-            views_of: Views::new::<Db>(),
             jar_map: HashMap::default(),
+            nonce: NONCE.nonce(),
             ingredient_to_id_struct_type_id_map: Default::default(),
             ingredients_vec: Vec::new(),
             ingredients_requiring_reset: Vec::new(),
             runtime: Runtime::default(),
             memo_ingredient_indices: Default::default(),
             event_callback,
-            #[cfg(not(feature = "inventory"))]
-            nonce: NONCE.nonce(),
         };
 
         // Collect and initialize all registered ingredients.
@@ -219,11 +170,6 @@ impl Zalsa {
         }
 
         zalsa
-    }
-
-    #[cfg(not(feature = "inventory"))]
-    pub(crate) fn nonce(&self) -> crate::nonce::Nonce<StorageNonce> {
-        self.nonce
     }
 
     pub(crate) fn runtime(&self) -> &Runtime {
@@ -255,6 +201,20 @@ impl Zalsa {
 
     /// Returns the ingredient at the given index, or panics if it is out-of-bounds.
     #[inline]
+    pub(crate) fn nonce(&self) -> crate::nonce::Nonce<StorageNonce> {
+        self.nonce
+    }
+
+    pub(crate) fn check_ingredient(&self, ingredient: &dyn Ingredient) {
+        assert!(
+            std::ptr::addr_eq(
+                ingredient,
+                self.lookup_ingredient(ingredient.ingredient_index())
+            ),
+            "ingredient belongs to a different database"
+        );
+    }
+
     pub fn lookup_ingredient(&self, index: IngredientIndex) -> &dyn Ingredient {
         self.ingredients_vec[index.as_u32() as usize].as_ref()
     }
@@ -332,18 +292,10 @@ impl Zalsa {
 /// Semver unstable APIs used by the macro expansions
 impl Zalsa {
     /// **NOT SEMVER STABLE**
-    pub fn views(&self) -> &Views {
-        &self.views_of
-    }
-
-    /// **NOT SEMVER STABLE**
     #[inline]
     pub fn lookup_page_type_id(&self, id: Id) -> TypeId {
         let ingredient_index = self.ingredient_index(id);
-        *self
-            .ingredient_to_id_struct_type_id_map
-            .get(&ingredient_index)
-            .expect("should have the ingredient index available")
+        self.ingredient_to_id_struct_type_id_map[ingredient_index.as_u32() as usize]
     }
 
     /// **NOT SEMVER STABLE**
@@ -388,6 +340,8 @@ impl Zalsa {
                 self.ingredients_requiring_reset.push(expected_index);
             }
 
+            self.ingredient_to_id_struct_type_id_map
+                .push((jar.id_struct_type_id)());
             self.ingredients_vec.push(ingredient);
 
             let actual_index = self.ingredients_vec.len() - 1;
@@ -402,14 +356,11 @@ impl Zalsa {
         }
 
         self.jar_map.insert(jar_type_id, index);
-
-        self.ingredient_to_id_struct_type_id_map
-            .insert(index, (jar.id_struct_type_id)());
     }
 
     /// **NOT SEMVER STABLE**
     #[doc(hidden)]
-    pub fn lookup_ingredient_mut(
+    pub(crate) fn lookup_ingredient_mut(
         &mut self,
         index: IngredientIndex,
     ) -> (&mut dyn Ingredient, &mut Runtime) {
@@ -423,13 +374,19 @@ impl Zalsa {
 
     /// **NOT SEMVER STABLE**
     #[doc(hidden)]
-    pub fn take_ingredient(&mut self, index: IngredientIndex) -> Box<dyn Ingredient> {
+    #[cfg(feature = "persistence")]
+    pub(crate) fn take_ingredient(&mut self, index: IngredientIndex) -> Box<dyn Ingredient> {
         self.ingredients_vec.remove(index.as_u32() as usize)
     }
 
     /// **NOT SEMVER STABLE**
     #[doc(hidden)]
-    pub fn replace_ingredient(&mut self, index: IngredientIndex, ingredient: Box<dyn Ingredient>) {
+    #[cfg(feature = "persistence")]
+    pub(crate) fn replace_ingredient(
+        &mut self,
+        index: IngredientIndex,
+        ingredient: Box<dyn Ingredient>,
+    ) {
         self.ingredients_vec
             .insert(index.as_u32() as usize, ingredient);
     }

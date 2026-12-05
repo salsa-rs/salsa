@@ -1,8 +1,6 @@
 //! Tests that overlapping variant types in supertype enums are detected.
 #![cfg(feature = "inventory")]
 
-use salsa::plumbing::ZalsaDatabase;
-
 #[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX, debug)]
 struct Name {
     text: String,

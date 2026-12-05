@@ -102,10 +102,9 @@ fn reattaching_the_same_database_preserves_cancellation() {
 
 #[salsa::db]
 #[derive(Default)]
-#[repr(C)]
 struct Outer {
-    inner: common::LoggerDatabase,
     storage: salsa::Storage<Self>,
+    inner: common::LoggerDatabase,
 }
 
 #[salsa::db]
@@ -113,14 +112,14 @@ impl Database for Outer {}
 
 #[test]
 #[should_panic(expected = "Cannot change database mid-query")]
-fn attach_rejects_a_different_database_at_the_same_address() {
+fn attach_rejects_a_nested_database() {
     let outer = Outer::default();
     salsa::attach(&outer, || salsa::attach(&outer.inner, || ()));
 }
 
 #[test]
 #[should_panic(expected = "Cannot change database mid-query")]
-fn memo_hit_rejects_a_different_database_at_the_same_address() {
+fn memo_hit_rejects_a_nested_database() {
     let outer = Outer::default();
     uncancelled_query(&outer.inner);
     salsa::attach(&outer, || uncancelled_query(&outer.inner));
@@ -145,10 +144,9 @@ fn cancelled_switch_restores_the_outer_query_handle() {
 }
 
 #[test]
-fn switching_to_a_database_at_the_same_address() {
+fn switching_to_a_nested_database() {
     let outer = Outer::default();
     let inner = &outer.inner;
-    assert!(std::ptr::addr_eq(&outer, inner));
 
     let attached_token = || salsa::with_attached_database(|db| db.cancellation_token()).unwrap();
     salsa::attach(&outer, || {

@@ -310,8 +310,6 @@ fn everything() {
 
 #[test]
 fn partial_query() {
-    use salsa::plumbing::ZalsaDatabase;
-
     #[salsa::tracked(returns(copy), persist)]
     fn query(db: &dyn salsa::Database, input: MyInput) -> usize {
         inner_query(db, input) + 1
@@ -420,7 +418,7 @@ fn partial_query() {
 
 #[test]
 fn partial_query_interned() {
-    use salsa::plumbing::{AsId, ZalsaDatabase};
+    use salsa::plumbing::AsId;
 
     #[salsa::tracked(returns(copy), persist)]
     fn intern(db: &dyn salsa::Database, input: MyInput, value: usize) -> MyInterned<'_> {

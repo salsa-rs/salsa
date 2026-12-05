@@ -14,13 +14,13 @@ use crate::id::{AsId, FromId, FromIdWithDb};
 use crate::ingredient::Ingredient;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, Jar, ZalsaLocal};
+use crate::plumbing::{self, Jar};
 use crate::sync::Arc;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{Durability, Id, Revision, Runtime};
+use crate::{Durability, Id, Revision, Runtime, StorageCore};
 
 pub trait Configuration: Any {
     const DEBUG_NAME: &'static str;
@@ -95,7 +95,8 @@ impl<C: Configuration> Default for JarImpl<C> {
     }
 }
 
-impl<C: Configuration> Jar for JarImpl<C> {
+// SAFETY: Registration creates only the declared ingredients in order.
+unsafe impl<C: Configuration> Jar for JarImpl<C> {
     fn create_ingredients(
         _zalsa: &mut Zalsa,
         struct_index: crate::zalsa::IngredientIndex,
@@ -145,24 +146,23 @@ impl<C: Configuration> IngredientImpl<C> {
 
     pub fn new_input(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        db: &StorageCore,
         fields: C::Fields,
         revisions: C::Revisions,
         durabilities: C::Durabilities,
     ) -> C::Struct {
+        db.zalsa().check_ingredient(self);
         let id = self.singleton.with_scope(|| {
-            zalsa_local
-                .allocate(zalsa, self.ingredient_index, |_| Value::<C> {
-                    fields,
-                    revisions,
-                    durabilities,
-                    memos: MemoTable::default(),
-                })
-                .0
+            db.allocate(self.ingredient_index, |_| Value::<C> {
+                fields,
+                revisions,
+                durabilities,
+                memos: MemoTable::default(),
+            })
+            .0
         });
 
-        FromIdWithDb::from_id(id, zalsa)
+        FromIdWithDb::from_id(id, db.zalsa())
     }
 
     /// Change the value of the field `field_index` to a new value.
@@ -178,7 +178,7 @@ impl<C: Configuration> IngredientImpl<C> {
     /// # Panics
     ///
     /// Panics if the field's current durability is [`Durability::NEVER_CHANGE`].
-    pub fn set_field<R>(
+    pub(crate) fn set_field<R>(
         &mut self,
         runtime: &mut Runtime,
         id: C::Struct,
@@ -217,6 +217,7 @@ impl<C: Configuration> IngredientImpl<C> {
     where
         C: Configuration<Singleton = Singleton>,
     {
+        zalsa.check_ingredient(self);
         self.singleton
             .index()
             .map(|id| FromIdWithDb::from_id(id, zalsa))
@@ -227,17 +228,28 @@ impl<C: Configuration> IngredientImpl<C> {
     /// The caller is responsible for selecting the appropriate element.
     pub fn field<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db StorageCore,
         id: C::Struct,
         field_index: usize,
     ) -> &'db C::Fields {
-        let field_ingredient_index = self.ingredient_index.successor(field_index);
+        db.zalsa().check_ingredient(self);
+        Self::read_field(db, id, field_index)
+    }
+
+    /// Read a field using the owning ingredient index recorded on its page.
+    #[inline]
+    pub fn read_field<'db>(
+        db: &'db StorageCore,
+        id: C::Struct,
+        field_index: usize,
+    ) -> &'db C::Fields {
+        let zalsa = db.zalsa();
         let id = id.as_id();
-        let value = Self::data(zalsa, id);
+        let (value, owner) = zalsa.table().get_with_ingredient::<Value<C>>(id);
+        let field_ingredient_index = owner.successor(field_index);
         let durability = value.durabilities[field_index];
         let revision = value.revisions[field_index];
-        zalsa_local.report_tracked_read_simple(
+        db.zalsa_local().report_tracked_read_simple(
             DatabaseKeyIndex::new(field_ingredient_index, id),
             durability,
             revision,
@@ -247,6 +259,7 @@ impl<C: Configuration> IngredientImpl<C> {
 
     /// Returns all data corresponding to the input struct.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        zalsa.check_ingredient(self);
         zalsa
             .table()
             .slots_of::<Value<C>>()
@@ -259,6 +272,7 @@ impl<C: Configuration> IngredientImpl<C> {
     /// Peek at the field values without recording any read dependency.
     /// Used for debug printouts.
     pub fn leak_fields<'db>(&'db self, zalsa: &'db Zalsa, id: C::Struct) -> &'db C::Fields {
+        zalsa.check_ingredient(self);
         let id = id.as_id();
         let value = Self::data(zalsa, id);
         &value.fields
@@ -306,7 +320,6 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &crate::zalsa::Zalsa,
         _db: crate::database::RawDatabase<'_>,
         _input: Id,
         _revision: Revision,
@@ -326,7 +339,7 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
         panic!("nothing should ever depend on an input struct directly")
     }
 
-    fn flatten_cycle_head_dependencies(
+    unsafe fn flatten_cycle_head_dependencies(
         &self,
         _zalsa: &Zalsa,
         _id: Id,
@@ -356,7 +369,7 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
     #[cfg(feature = "salsa_unstable")]
     unsafe fn memory_usage(
         &self,
-        db: &dyn crate::Database,
+        db: &crate::StorageCore,
     ) -> Option<Vec<crate::database::SlotInfo>> {
         let memory_usage = self
             .entries(db.zalsa())
