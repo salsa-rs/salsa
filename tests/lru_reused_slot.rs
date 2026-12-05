@@ -49,3 +49,29 @@ fn lru_does_not_evict_live_value_through_stale_generation() {
     assert_eq!(eval(&db, make(&db, input)), 3);
     db.assert_logs_len(0);
 }
+
+#[test]
+fn lru_evicts_reused_slot_not_a_recent_value() {
+    let mut db = common::LoggerDatabase::default();
+    let input = MyInput::new(&db, 1);
+    let a = MyInput::new(&db, 100);
+    let b = MyInput::new(&db, 200);
+
+    for value in 1..=3 {
+        input.set_field(&mut db).to(value);
+        eval(&db, make(&db, input));
+    }
+    eval(&db, make(&db, a));
+    eval(&db, make(&db, b));
+    db.clear_logs();
+
+    // Three live values, capacity two: only the least recently used one may go.
+    db.trigger_eviction();
+    eval(&db, make(&db, a));
+    eval(&db, make(&db, b));
+    eval(&db, make(&db, input));
+    db.assert_logs(expect_test::expect![[r#"
+        [
+            "eval(3)",
+        ]"#]]);
+}
