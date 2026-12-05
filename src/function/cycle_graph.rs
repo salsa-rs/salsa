@@ -358,29 +358,27 @@ impl Member {
         // graph succeeds. No locks are held while following an edge.
         let mut visited = FxIndexMap::default();
         visited.insert(Arc::as_ptr(&self.0), (self.0.clone(), 0usize));
-        let mut stack = Vec::new();
-        let result = Self::visit_graph(&mut visited, &mut stack, now, visit);
-        if result {
-            for (record, _) in visited.into_values() {
+        let result = Self::visit_graph(&mut visited, now, visit);
+        // A prefix can have been explored in full before a late input
+        // changes. Other members could otherwise repeat the same prefix
+        // under each of their claims. On failure, conservatively
+        // invalidate the histories whose reads we already examined.
+        for (record, cursor) in visited.into_values() {
+            if result {
                 record.verified_at.store(now);
+            } else if cursor > 0 {
+                record.failed_at.store(now);
             }
-        } else {
-            // Remember failures on the path to the changed read. This
-            // avoids repeatedly retracing it when entering other members.
-            for (index, _) in stack {
-                visited[index].0.failed_at.store(now);
-            }
-            self.0.failed_at.store(now);
         }
         result
     }
 
     fn visit_graph(
         visited: &mut FxIndexMap<*const Record, (Arc<Record>, usize)>,
-        stack: &mut Vec<(usize, usize)>,
         now: Revision,
         mut visit: impl FnMut(QueryEdge) -> bool,
     ) -> bool {
+        let mut stack = Vec::new();
         let mut next = 0;
         // Replay only the direct reads that had happened at a member when
         // its provisional result was observed. Traversing its whole suffix
@@ -446,4 +444,50 @@ fn ready(key: DatabaseKeyIndex, zalsa: &Zalsa) -> bool {
         || zalsa
             .lookup_ingredient(slot)
             .ready_for_validation(zalsa, key.key_index())
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use crate::{Id, IngredientIndex};
+
+    /// A shared seed can read many inputs before a later flag disables
+    /// recursion for all its participants. In the new revision each
+    /// participant's proof encounters the flag after the shared prefix.
+    #[test]
+    fn failed_proofs_examine_a_shared_prefix_once() {
+        let now = Revision::start().next();
+        let field = |i| {
+            QueryEdge::input(DatabaseKeyIndex::new(
+                IngredientIndex::new(0),
+                Id::from_bits(i),
+            ))
+        };
+        let seed = Member::default();
+        seed.0
+            .frozen
+            .set(Box::new([Read::External(field(1))]))
+            .unwrap();
+        let mut checked = 0;
+        for _ in 0..2 {
+            let participant = Member::default();
+            participant
+                .0
+                .frozen
+                .set(Box::new([
+                    Read::Member(Arc::downgrade(&seed.0), 1),
+                    Read::External(field(2)),
+                ]))
+                .unwrap();
+            assert!(!participant.visit(now, |read| {
+                if read == field(1) {
+                    checked += 1;
+                    true
+                } else {
+                    false
+                }
+            }));
+        }
+        assert_eq!(checked, 1);
+    }
 }
