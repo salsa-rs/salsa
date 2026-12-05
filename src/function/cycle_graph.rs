@@ -97,10 +97,9 @@ impl Pending {
                 state.children.push((child.clone(), *seq));
             }
         }
-        let reads = &mut state.reads;
+        let State { reads, index, .. } = &mut *state;
         debug_assert!(member.0.frozen.get().is_none());
         let previous_len = reads.len();
-        let mut index = None;
         let mut expected = 0;
         if previous_len == 0 {
             reads.reserve(edges.len() + self.links.len());
@@ -130,7 +129,7 @@ impl Pending {
                             crate::hash::hash(&reads[j])
                         });
                     }
-                    table
+                    Box::new(table)
                 });
                 let hash = crate::hash::hash(&read);
                 if let Some(&i) = index.find(hash, |&i| reads[i] == read) {
@@ -199,6 +198,10 @@ struct State {
     seq: u32,
     children: ThinVec<(Weak<Record>, u32)>,
     reads: Vec<Read>,
+    // Build the index on the first out-of-order read of a large history.
+    // Keep it until publication so adding one new input per round has
+    // amortized constant cost.
+    index: Option<Box<hashbrown::HashTable<usize>>>,
 }
 #[derive(Debug)]
 struct Record {
@@ -213,9 +216,9 @@ struct Record {
 impl Record {
     fn reads(&self) -> &[Read] {
         self.frozen.get_or_init(|| {
-            std::mem::take(&mut self.pending.lock().reads)
-                .into_iter()
-                .collect()
+            let mut pending = self.pending.lock();
+            pending.index = None;
+            std::mem::take(&mut pending.reads).into_iter().collect()
         })
     }
 }
@@ -262,6 +265,7 @@ impl Member {
             if state.seq != self.2 || self.published() {
                 return;
             }
+            state.index = None;
             self.0.published.store(self.2, Ordering::Release);
             std::mem::take(&mut state.children)
         };
@@ -278,6 +282,7 @@ impl Member {
             if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
                 continue;
             }
+            state.index = None;
             // The reader can finish before the head observes a new input.
             // Include that input when verifying from the reader's memo.
             if !state
