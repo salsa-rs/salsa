@@ -246,6 +246,8 @@ impl Default for Member {
     }
 }
 
+type Visited = FxIndexMap<*const Record, (Arc<Record>, usize)>;
+
 impl Member {
     pub(crate) fn mark_panic_member(&self) {
         self.0.panic_member.store(true, Ordering::Relaxed);
@@ -310,17 +312,35 @@ impl Member {
         previous: Revision,
         executor: DatabaseKeyIndex,
     ) -> bool {
-        self.visit(zalsa.current_revision(), |edge| {
+        self.visit(zalsa.current_revision(), |edge, visited| {
             let key = edge.key();
             if edge.kind() == QueryEdgeKind::Output {
                 key.mark_validated_output(zalsa, executor);
                 return true;
             }
-            // A later member can read this finalized value through its
-            // ordinary key. Its reads are already covered by the root
-            // of this traversal, including the seed and the final suffix.
-            key == executor
-                || ready(key, zalsa) && key.maybe_changed_after(db, zalsa, previous).is_unchanged()
+            if key == executor {
+                return true;
+            }
+            if !ready(key, zalsa) {
+                return false;
+            }
+            // A participant can be read provisionally and later by its
+            // ordinary key. If this traversal already includes its exact
+            // published history, it will check that history's suffix too.
+            // Claiming the key again here can create a validation cycle.
+            if visited.len() > 1
+                && let Some(memo) = zalsa
+                    .lookup_ingredient(key.ingredient_index())
+                    .as_function()
+                    .and_then(|f| f.memo(zalsa, key.key_index()))
+                && let Some(member) = memo.header().revisions.cycle_member()
+                && member.published()
+                && memo.header().revisions.changed_at <= previous
+                && visited.contains_key(&Arc::as_ptr(&member.0))
+            {
+                return true;
+            }
+            key.maybe_changed_after(db, zalsa, previous).is_unchanged()
         })
     }
 
@@ -347,7 +367,7 @@ impl Member {
         complete
     }
 
-    fn visit(&self, now: Revision, visit: impl FnMut(QueryEdge) -> bool) -> bool {
+    fn visit(&self, now: Revision, visit: impl FnMut(QueryEdge, &Visited) -> bool) -> bool {
         if self.0.verified_at.load() == now {
             return true;
         }
@@ -375,9 +395,9 @@ impl Member {
     }
 
     fn visit_graph(
-        visited: &mut FxIndexMap<*const Record, (Arc<Record>, usize)>,
+        visited: &mut Visited,
         now: Revision,
-        mut visit: impl FnMut(QueryEdge) -> bool,
+        mut visit: impl FnMut(QueryEdge, &Visited) -> bool,
     ) -> bool {
         let mut stack = Vec::new();
         let mut next = 0;
@@ -420,7 +440,9 @@ impl Member {
                     }
                     Read::External(edge) => {
                         // Output validation is the responsibility of the owner.
-                        if (index == 0 || edge.kind() == QueryEdgeKind::Input) && !visit(*edge) {
+                        if (index == 0 || edge.kind() == QueryEdgeKind::Input)
+                            && !visit(*edge, visited)
+                        {
                             return false;
                         }
                     }
@@ -482,7 +504,7 @@ mod tests {
                     Read::External(field(2)),
                 ]))
                 .unwrap();
-            assert!(!participant.visit(now, |read| {
+            assert!(!participant.visit(now, |read, _| {
                 if read == field(1) {
                     checked += 1;
                     true

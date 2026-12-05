@@ -175,3 +175,41 @@ fn late_untracked_read_reaches_participant() {
     db.synthetic_write(salsa::Durability::LOW);
     assert_eq!(observes_untracked(&db), 2);
 }
+
+/// The first iteration of inner reads head. Later it short-circuits
+/// and finishes its own cycle, so head sees both a provisional read
+/// and an ordinary read of the same member through the bridge.
+#[test]
+fn verifies_a_member_read_both_provisionally_and_after_publication() {
+    thread_local! {
+        static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn head(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        (bridge(db, input) && inner(db, input)) || input.early(db) != 0
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn bridge(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        inner(db, input)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn inner(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        inner(db, input) || head(db, input)
+    }
+
+    let mut db = salsa::DatabaseImpl::default();
+    let input = Input::new(&db, 1, 0);
+    assert!(head(&db, input));
+    db.synthetic_write(salsa::Durability::LOW);
+    CALLS.set(0);
+    assert!(head(&db, input));
+    assert_eq!(CALLS.get(), 0);
+    input.set_early(&mut db).to(0);
+    assert!(!head(&db, input));
+}
