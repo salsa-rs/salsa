@@ -97,10 +97,15 @@ impl Pending {
                 && let Read::Member(child, _) = read
                 && child.as_ptr() != Arc::as_ptr(&member.0)
             {
-                state.children.push((child.clone(), *seq));
+                state.children.push(Publish::Member(child.clone(), *seq));
             }
         }
-        let State { reads, index, .. } = &mut *state;
+        let State {
+            reads,
+            index,
+            children,
+            ..
+        } = &mut *state;
         debug_assert!(member.0.frozen.get().is_none());
         let previous_len = reads.len();
         let mut expected = 0;
@@ -154,7 +159,10 @@ impl Pending {
                 record(link);
             }
             record(Read::External(*edge));
-            has_output |= edge.kind() == QueryEdgeKind::Output;
+            if edge.kind() == QueryEdgeKind::Output {
+                children.push(Publish::Output(edge.key()));
+                has_output = true;
+            }
         }
         for (_, link, _) in links {
             record(link);
@@ -196,10 +204,17 @@ impl Hash for Read {
     }
 }
 
+/// The final execution can publish child executions and specified values.
+#[derive(Debug)]
+enum Publish {
+    Member(Weak<Record>, u32),
+    Output(DatabaseKeyIndex),
+}
+
 #[derive(Debug, Default)]
 struct State {
     seq: u32,
-    children: ThinVec<(Weak<Record>, u32)>,
+    children: ThinVec<Publish>,
     reads: Vec<Read>,
     // Build the index on the first out-of-order read of a large history.
     // Keep it until publication so adding one new input per round has
@@ -264,7 +279,7 @@ impl Member {
     /// can leave an earlier value in a memo slot. Its iteration number can
     /// coincide with a completed head that never read it. Compare the exact
     /// generation observed by the producer before marking a member final.
-    pub(crate) fn publish(&self) {
+    pub(crate) fn publish(&self, zalsa: &Zalsa) {
         let children = {
             let mut state = self.0.pending.lock();
             if state.seq != self.2 || self.published() {
@@ -279,7 +294,15 @@ impl Member {
         }
         let root = Arc::downgrade(&self.0);
         let mut queue = children;
-        while let Some((target, seq)) = queue.pop() {
+        let mut assignments = Vec::new();
+        while let Some(target) = queue.pop() {
+            let (target, seq) = match target {
+                Publish::Member(child, seq) => (child, seq),
+                Publish::Output(key) => {
+                    assignments.push(key);
+                    continue;
+                }
+            };
             let Some(record) = target.upgrade() else {
                 continue;
             };
@@ -302,6 +325,11 @@ impl Member {
                 record.panic_member.store(true, Ordering::Relaxed);
             }
             record.published.store(seq, Ordering::Release);
+        }
+        // An assignment has no execution of its own. Check its stamps
+        // once all heads are published, while they identify this run.
+        for key in assignments {
+            super::maybe_changed_after::promote_assignment(zalsa, key);
         }
     }
 

@@ -98,6 +98,8 @@ fn snapshot_keeps_the_final_assignment() {
 
     let mut db = salsa::DatabaseImpl::default();
     assert!(outer(&db).is_some());
+    db.synthetic_write(salsa::Durability::LOW);
+    assert!(outer(&db).is_some());
     let snapshot = serde_json::to_string(&<dyn Database>::as_serialize(&mut db)).unwrap();
     let mut restored = salsa::DatabaseImpl::default();
     <dyn Database>::deserialize(

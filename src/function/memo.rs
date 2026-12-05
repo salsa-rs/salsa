@@ -348,30 +348,16 @@ impl<C: Configuration> Memo<C> {
     }
 
     /// Returns `true` if this memo should be serialized.
-    pub(super) fn should_serialize(&self, zalsa: &Zalsa) -> bool {
+    pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
-        if self.value.is_none() {
-            return false;
-        }
-        if !self.header.may_be_provisional() {
-            return true;
-        }
-
-        // Publication can finalize an unfetched participant. An assigned
-        // memo carries just the head stamps of the execution that wrote it.
-        match self.header.origin() {
-            QueryOriginRef::Assigned(_) => super::maybe_changed_after::heads_published(
-                zalsa,
-                self.header.verified_at.load(),
-                self.header.cycle_heads(),
-            ),
-            _ => self
-                .header
-                .revisions
-                .cycle_member()
-                .is_some_and(|member| member.published()),
-        }
+        self.value.is_some()
+            && (!self.header.may_be_provisional()
+                || self
+                    .header
+                    .revisions
+                    .cycle_member()
+                    .is_some_and(|member| member.published()))
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {

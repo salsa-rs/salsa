@@ -536,7 +536,7 @@ where
             let memo =
                 self.get_memo_from_table_for(zalsa, entry.key_index(), memo_ingredient_index);
 
-            if memo.is_some_and(|memo| memo.should_serialize(zalsa)) {
+            if memo.is_some_and(|memo| memo.should_serialize()) {
                 return true;
             }
         }
@@ -698,7 +698,7 @@ mod persistence {
                         memo_ingredient_index,
                     );
 
-                    memo.is_some_and(|memo| memo.should_serialize(zalsa))
+                    memo.is_some_and(|memo| memo.should_serialize())
                 })
                 .count();
 
@@ -718,7 +718,7 @@ mod persistence {
                     memo_ingredient_index,
                 );
 
-                if let Some(memo) = memo.filter(|memo| memo.should_serialize(zalsa)) {
+                if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Cycles preserve direct reads and links across ingredients.
                     // Other origins substitute base inputs for ephemeral queries.
                     let member = memo.header.revisions.cycle_member();

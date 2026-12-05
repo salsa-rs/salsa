@@ -132,7 +132,7 @@ where
         if !memo.header.may_be_provisional()
             && let Some(m) = memo.header.revisions.cycle_member()
         {
-            m.publish();
+            m.publish(zalsa);
         }
         if claim_guard.complete() {
             None
