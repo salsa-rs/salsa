@@ -494,15 +494,15 @@ where
     }
 
     pub fn new_struct<'db>(
-        &'db self,
+        cache: &plumbing::IngredientCache<Self>,
         db: &'db StorageCore,
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
-        db.zalsa().check_ingredient(self);
+        let ingredient = cache.lookup::<JarImpl<C>, 0>(db.zalsa());
         let zalsa_local = db.zalsa_local();
 
         let identity_hash = IdentityHash {
-            ingredient_index: self.ingredient_index,
+            ingredient_index: ingredient.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
@@ -513,11 +513,11 @@ where
             // The struct already exists in the intern map.
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
-                id = self.database_key_index(id)
+                id = ingredient.database_key_index(id)
             );
 
             // SAFETY: The `id` was present in the interned map, so the value must be initialized.
-            let update_result = unsafe { self.update(db.zalsa(), id, &current_deps, fields) };
+            let update_result = unsafe { ingredient.update(db.zalsa(), id, &current_deps, fields) };
 
             fields = match update_result {
                 // Overwrite the previous ID if we are reusing the old slot with new fields.
@@ -536,10 +536,10 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(db, &current_deps, fields);
+        let id = ingredient.allocate(db, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
-            key = self.database_key_index(id)
+            key = ingredient.database_key_index(id)
         );
         zalsa_local.store_tracked_struct_id(identity, id);
         FromId::from_id(id)

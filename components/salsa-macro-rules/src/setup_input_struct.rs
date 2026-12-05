@@ -86,6 +86,9 @@ macro_rules! setup_input_struct {
 
             type $Configuration = $Struct;
 
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
+
             impl $zalsa::HasJar for $Struct {
                 type Jar = $zalsa_struct::JarImpl<$Configuration>;
                 const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
@@ -153,13 +156,10 @@ macro_rules! setup_input_struct {
                 }
 
                 fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
                     // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
                     // `IngredientImpl<$Configuration>`.
                     unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
+                        $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
 
@@ -331,9 +331,8 @@ macro_rules! setup_input_struct {
                 #[must_use]
                 pub fn new(self, db: &$zalsa::StorageCore) -> $Struct {
                     let current_revision = db.current_revision();
-                    let ingredient = $Configuration::ingredient(db);
                     let (fields, revision, durabilities) = builder::builder_into_inner(self, current_revision);
-                    ingredient.new_input(db.into(), fields, revision, durabilities)
+                    $zalsa_struct::IngredientImpl::new_input(&$CACHE, db, fields, revision, durabilities)
                 }
             }
 

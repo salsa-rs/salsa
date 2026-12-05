@@ -123,6 +123,9 @@ macro_rules! setup_tracked_struct {
 
             type $Configuration = $Struct<'static>;
 
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
+
             #[allow(unused_lifetimes)]
             fn _assert_fields_are_salsa_values<$db_lt>() {
                 use $zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
@@ -240,13 +243,10 @@ macro_rules! setup_tracked_struct {
 
                 #[inline]
                 fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
                     // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
                     // `IngredientImpl<$Configuration>`.
                     unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
+                        $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
             }
@@ -340,7 +340,8 @@ macro_rules! setup_tracked_struct {
 
             impl<$db_lt> $Struct<$db_lt> {
                 pub fn $new_fn(db: &$db_lt $zalsa::StorageCore, $($field_id: $field_ty),*) -> Self {
-                    $Configuration::ingredient(db).new_struct(
+                    $zalsa_struct::IngredientImpl::new_struct(
+                        &$CACHE,
                         db,
                         ($($field_id,)*)
                     )

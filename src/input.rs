@@ -145,15 +145,15 @@ impl<C: Configuration> IngredientImpl<C> {
     }
 
     pub fn new_input(
-        &self,
+        cache: &plumbing::IngredientCache<Self>,
         db: &StorageCore,
         fields: C::Fields,
         revisions: C::Revisions,
         durabilities: C::Durabilities,
     ) -> C::Struct {
-        db.zalsa().check_ingredient(self);
-        let id = self.singleton.with_scope(|| {
-            db.allocate(self.ingredient_index, |_| Value::<C> {
+        let (index, ingredient) = cache.lookup_with_index::<JarImpl<C>, 0>(db.zalsa());
+        let id = ingredient.singleton.with_scope(|| {
+            db.allocate(index, |_| Value::<C> {
                 fields,
                 revisions,
                 durabilities,
