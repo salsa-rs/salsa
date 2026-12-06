@@ -34,7 +34,7 @@ mod execute;
 mod fetch;
 mod maybe_changed_after;
 mod memo;
-pub(crate) use memo::IterationMemo;
+pub(crate) use memo::{HeaderStorage, IterationMemo};
 mod specify;
 mod sync;
 

@@ -320,18 +320,26 @@ impl ZalsaLocal {
     pub(crate) fn report_tracked_read(
         &self,
         input: DatabaseKeyIndex,
-        revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
-        execution: Option<&crate::function::IterationMemo>,
+        header: &crate::function::HeaderStorage,
+        strategy: crate::cycle::CycleRecoveryStrategy,
     ) {
-        crate::tracing::debug!(
-            "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
-            input,
-            revisions.durability,
-            revisions.changed_at
-        );
         self.with_active_query_mut(|query| {
-            query.record_iteration(input, execution);
+            let revisions = &header.revisions;
+            let cycle_heads = header.cycle_heads();
+            crate::tracing::debug!(
+                "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
+                input,
+                revisions.durability,
+                revisions.changed_at
+            );
+            if strategy == crate::cycle::CycleRecoveryStrategy::Fixpoint {
+                let execution = if cycle_heads.is_empty() {
+                    None
+                } else {
+                    header.execution()
+                };
+                query.record_iteration(input, execution);
+            }
             query.add_read(input, revisions, cycle_heads);
         });
     }

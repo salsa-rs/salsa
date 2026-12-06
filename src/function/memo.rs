@@ -250,13 +250,13 @@ impl std::ops::Deref for IterationHeader {
 
 /// Only a provisional allocation lends its header to dependent memos.
 #[derive(Debug)]
-pub(super) enum HeaderStorage {
+pub(crate) enum HeaderStorage {
     Inline(MemoHeader),
     Iteration(IterationMemo),
 }
 
 impl HeaderStorage {
-    pub(super) fn execution(&self) -> Option<&IterationMemo> {
+    pub(crate) fn execution(&self) -> Option<&IterationMemo> {
         match self {
             Self::Iteration(header) => Some(header),
             Self::Inline(_) => None,
@@ -322,7 +322,7 @@ impl MemoHeader {
 
     /// Cycle heads that should be propagated to dependent queries.
     #[inline(always)]
-    pub(super) fn cycle_heads(&self) -> &CycleHeads {
+    pub(crate) fn cycle_heads(&self) -> &CycleHeads {
         if self.may_be_provisional() {
             self.revisions.cycle_heads()
         } else {
