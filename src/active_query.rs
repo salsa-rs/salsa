@@ -53,6 +53,8 @@ pub(crate) struct ActiveQuery {
     /// Map from tracked struct keys (which include the hash + disambiguator) to their
     /// final id.
     tracked_struct_ids: IdentityMap,
+    /// The previous cycle could have used a different seed for a reused identity.
+    pub(crate) reusing_cycle_outputs: bool,
 
     /// Stores the values accumulated to the given ingredient.
     /// The type of accumulated value is erased but known to the ingredient.
@@ -95,6 +97,39 @@ impl ActiveQuery {
             .seed(active_tracked_ids.iter().map(|(id, _)| id));
     }
 
+    pub(crate) fn tracked_output_stamp(&mut self, now: Revision) -> Stamp {
+        let mut stamp = self.stamp();
+        if !self.cycle_heads.is_empty() {
+            // A different entry can supply a different provisional value at
+            // this point. Replaying a later query keyed by the output would
+            // read-lock its old slot before its creator can update the fields.
+            self.cycle_member
+                .get_or_insert_default()
+                .has_provisional_fields = true;
+            // The seed can omit reads that lower durability in later rounds.
+            stamp.durability = Durability::MIN;
+            stamp.changed_at = now;
+        } else if self.reusing_cycle_outputs {
+            // A previous round can have stored a different field value for
+            // this identity even when the new inputs were all backdated.
+            // update_fields stamps only the fields that actually change.
+            stamp.changed_at = now;
+        }
+        stamp
+    }
+
+    pub(crate) fn record_local_fields(&mut self, identity: Identity, id: Id, count: usize) {
+        if count > 0
+            && let Some(pending) = self
+                .cycle_member
+                .as_mut()
+                .filter(|p| p.has_provisional_fields)
+        {
+            let ingredient = identity.ingredient_index();
+            pending.local_fields = Some((id, ingredient.successor(0)..ingredient.successor(count)));
+        }
+    }
+
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {
         std::mem::take(&mut self.cycle_heads)
     }
@@ -125,7 +160,20 @@ impl ActiveQuery {
         if !cycle_heads.is_empty() {
             self.link_member(revisions.cycle_member(), true);
         } else if record_input {
-            self.input_outputs.insert(QueryEdge::input(input));
+            if let Some(pending) = self
+                .cycle_member
+                .as_mut()
+                .filter(|p| p.has_provisional_fields)
+            {
+                // The callee may consume the provisional fields through its
+                // key or another query. If it has independent inputs, stop
+                // verification here and recreate the output before the call.
+                if !pending.is_local_projection(revisions) {
+                    pending.link(self.input_outputs.len(), None, false);
+                }
+            } else {
+                self.input_outputs.insert(QueryEdge::input(input));
+            }
         }
 
         self.cycle_heads.extend(cycle_heads);
@@ -144,6 +192,13 @@ impl ActiveQuery {
         self.durability = self.durability.min(durability);
         self.add_changed_at(revision);
 
+        if self
+            .cycle_member
+            .as_ref()
+            .is_some_and(|p| p.local_field(input))
+        {
+            return;
+        }
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
             self.input_outputs.insert(QueryEdge::input(input));
         }
@@ -225,6 +280,7 @@ impl ActiveQuery {
             untracked_read: false,
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
+            reusing_cycle_outputs: false,
             cycle_heads: Default::default(),
             cycle_member: None,
             #[cfg(feature = "accumulator")]
@@ -249,6 +305,7 @@ impl ActiveQuery {
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
+            reusing_cycle_outputs: _,
             ref mut cycle_heads,
             #[cfg(feature = "accumulator")]
             ref mut accumulated,
@@ -310,6 +367,7 @@ impl ActiveQuery {
             untracked_read: _,
             disambiguator_map,
             tracked_struct_ids,
+            reusing_cycle_outputs: _,
             cycle_heads,
             cycle_member,
             #[cfg(feature = "accumulator")]
@@ -335,6 +393,7 @@ impl ActiveQuery {
             untracked_read,
             disambiguator_map,
             tracked_struct_ids,
+            reusing_cycle_outputs: _,
             cycle_heads,
             cycle_member,
             #[cfg(feature = "accumulator")]
@@ -347,6 +406,7 @@ impl ActiveQuery {
         *durability = Durability::MAX;
         *changed_at = Revision::start();
         *untracked_read = false;
+        self.reusing_cycle_outputs = false;
         debug_assert!(
             input_outputs.is_empty(),
             "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"

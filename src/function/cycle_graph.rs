@@ -32,14 +32,45 @@ pub(crate) struct Pending {
     member: Option<Member>,
     links: Vec<(usize, Read, u32)>,
     panic_member: bool,
+    pub(crate) has_provisional_fields: bool,
+    // Only needed during this execution, to recognize projections of
+    // the most recently created struct.
+    pub(crate) local_fields: Option<(crate::Id, std::ops::Range<crate::IngredientIndex>)>,
 }
 
 impl Pending {
+    pub(crate) fn local_field(&self, key: DatabaseKeyIndex) -> bool {
+        self.local_fields.as_ref().is_some_and(|(id, fields)| {
+            key.key_index() == *id && fields.contains(&key.ingredient_index())
+        })
+    }
+
+    /// A projection of our own output has no independent inputs. Its
+    /// value follows from the reads that produced the fields. Checking
+    /// this here costs at most one comparison per field of the struct,
+    /// since inputs are distinct and the first nonlocal input stops us.
+    pub(crate) fn is_local_projection(
+        &self,
+        revisions: &crate::zalsa_local::QueryRevisions,
+    ) -> bool {
+        let crate::zalsa_local::QueryOriginRef::Derived(edges) = revisions.origin() else {
+            return false;
+        };
+        self.local_fields.is_some()
+            && revisions.cycle_member().is_none()
+            && revisions.tracked_struct_ids().is_empty()
+            && edges
+                .iter()
+                .all(|edge| edge.kind() == QueryEdgeKind::Input && self.local_field(edge.key()))
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
-        self.member.is_none() && self.links.is_empty()
+        !self.has_provisional_fields && self.member.is_none() && self.links.is_empty()
     }
 
     pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
+        self.has_provisional_fields |=
+            member.is_some_and(|m| m.record.has_provisional_fields.load(Ordering::Relaxed));
         self.panic_member |= member.is_some_and(Member::has_panic_member);
         let seq = if current {
             member.map_or(0, |m| m.sequence)
@@ -63,6 +94,7 @@ impl Pending {
     }
 
     pub(crate) fn reuse(&mut self, member: &Member) {
+        self.has_provisional_fields |= member.record.has_provisional_fields.load(Ordering::Relaxed);
         if self
             .member
             .as_ref()
@@ -74,6 +106,13 @@ impl Pending {
 
     pub(crate) fn finish(&mut self, edges: &mut FxIndexSet<QueryEdge>, untracked: bool) -> Member {
         let mut member = self.member.take().unwrap_or_default();
+        self.local_fields = None;
+        if std::mem::take(&mut self.has_provisional_fields) {
+            member
+                .record
+                .has_provisional_fields
+                .store(true, Ordering::Relaxed);
+        }
         if std::mem::take(&mut self.panic_member) {
             member.mark_panic_member();
         }
@@ -223,6 +262,7 @@ struct Record {
     pending: Mutex<State>,
     published: AtomicU32,
     panic_member: AtomicBool,
+    has_provisional_fields: AtomicBool,
     frozen: OnceLock<Box<[Read]>>,
     verified_at: AtomicRevision,
     failed_at: AtomicRevision,
@@ -271,6 +311,7 @@ impl Default for Record {
             pending: Mutex::default(),
             published: AtomicU32::new(0),
             panic_member: AtomicBool::new(false),
+            has_provisional_fields: AtomicBool::new(false),
             frozen: OnceLock::default(),
             verified_at: AtomicRevision::from(Revision::start()),
             failed_at: AtomicRevision::from(Revision::start()),

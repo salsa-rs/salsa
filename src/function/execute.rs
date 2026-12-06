@@ -231,7 +231,7 @@ where
             // This is not only important to ensure that the re-created tracked structs have the same ids,
             // it's also important to ensure that these tracked structs get removed
             // if they aren't recreated when reaching the final iteration.
-            active_query.seed_tracked_struct_ids(&last_stale_tracked_ids);
+            active_query.seed_tracked_struct_ids(&last_stale_tracked_ids, true);
 
             let (mut new_value, active_query) = Self::execute_query(
                 db,
@@ -490,7 +490,10 @@ impl MemoHeader {
     fn seed_active_query(&self, zalsa: &Zalsa, active_query: &ActiveQueryGuard<'_>) {
         // If we already executed this query once, then use the tracked-struct ids from the
         // previous execution as the starting point for the new one.
-        active_query.seed_tracked_struct_ids(self.revisions.tracked_struct_ids());
+        active_query.seed_tracked_struct_ids(
+            self.revisions.tracked_struct_ids(),
+            self.revisions.cycle_member().is_some(),
+        );
 
         // Carry over outputs and revision metadata from a previous iteration so that
         // tracked structs owned by the query remain alive even if this iteration no
