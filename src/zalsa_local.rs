@@ -771,6 +771,9 @@ enum Membership {
     Inactive(Option<RunToken>),
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Membership>() == size_of::<Member>());
+
 impl Default for Membership {
     fn default() -> Self {
         Self::Inactive(None)
@@ -2713,6 +2716,3 @@ mod tests {
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }
 }
-
-#[cfg(target_pointer_width = "64")]
-const _: () = assert!(size_of::<Membership>() == size_of::<Member>());

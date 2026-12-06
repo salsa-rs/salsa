@@ -127,7 +127,9 @@ where
         completed_query.revisions.discard_edges_if_never_change();
 
         if let Some(evicted) = opt_old_memo.filter(|m| m.value.is_none()) {
-            completed_query.revisions.inherit_run(&evicted.header.revisions);
+            completed_query
+                .revisions
+                .inherit_run(&evicted.header.revisions);
         }
 
         let memo = self.insert_memo(

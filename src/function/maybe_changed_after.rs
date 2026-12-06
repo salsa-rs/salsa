@@ -501,7 +501,15 @@ impl MemoHeader {
                     // If some member lacks recovery, force execution from
                     // the real entry point whenever a dependency is dirty.
                     let local = claim_guard.zalsa_local();
-                    let _history = local.verify_history(member.has_panic_member());
+                    // Entering through a different member or under an active
+                    // caller can change which head owns the next round. A dirty
+                    // input executed here could leave participants stamped with
+                    // the validating head's seed before its body starts. Let the
+                    // current entry establish its heads when it executes.
+                    let defer = member.has_panic_member()
+                        || self.was_cycle_participant()
+                        || local.with_query_stack(|stack| !stack.is_empty());
+                    let _history = local.verify_history(defer);
                     let valid = member.verify(db, zalsa, verified_at, database_key_index);
                     if valid {
                         self.mark_outputs_as_verified(zalsa, database_key_index);
