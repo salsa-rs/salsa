@@ -120,7 +120,7 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input = durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = durability != Durability::NEVER_CHANGE;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
@@ -231,7 +231,11 @@ impl ActiveQuery {
     }
 
     /// Build the completed query, leaving the frame and its edge set ready for reuse.
-    fn complete(&mut self, iteration: IterationStamp, cycle_query: bool) -> CompletedQuery {
+    pub(super) fn complete(
+        &mut self,
+        iteration: IterationStamp,
+        cycle_query: bool,
+    ) -> CompletedQuery {
         let &mut Self {
             database_key_index: _,
             durability,
@@ -261,7 +265,6 @@ impl ActiveQuery {
             active_tracked_structs,
             cycle_heads,
             iteration,
-            cycle_query,
         );
         // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
         // This preserves the dependency order of `drain(..)` while using a plain slice iterator
@@ -431,21 +434,6 @@ impl QueryStack {
     #[cfg(debug_assertions)]
     pub(crate) fn len(&self) -> usize {
         self.len
-    }
-
-    pub(crate) fn pop_into_revisions(
-        &mut self,
-        key: DatabaseKeyIndex,
-        iteration: IterationStamp,
-        versioned: bool,
-        #[cfg(debug_assertions)] push_len: usize,
-    ) -> CompletedQuery {
-        let active_query = self.pop_active_query(
-            key,
-            #[cfg(debug_assertions)]
-            push_len,
-        );
-        active_query.complete(iteration, versioned)
     }
 
     pub(crate) fn pop_active_query(
