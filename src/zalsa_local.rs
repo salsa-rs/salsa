@@ -495,8 +495,7 @@ impl ExecutionOrigin {
 }
 
 pub(crate) enum ExecutionRead<'a> {
-    Output(DatabaseKeyIndex),
-    Input(DatabaseKeyIndex),
+    Edge(QueryEdge),
     Memo(&'a crate::function::IterationMemo),
 }
 
@@ -530,10 +529,7 @@ impl<'a> Iterator for ExecutionReads<'a> {
         }
         let edge = self.edges.next()?;
         self.position += 1;
-        Some(match edge.kind() {
-            QueryEdgeKind::Input => ExecutionRead::Input(edge.key()),
-            QueryEdgeKind::Output => ExecutionRead::Output(edge.key()),
-        })
+        Some(ExecutionRead::Edge(edge))
     }
 }
 
@@ -548,13 +544,10 @@ impl QueryRevisions {
                 None => {
                     stack.pop();
                 }
-                Some(ExecutionRead::Output(key)) => {
-                    if stack.len() == 1 {
-                        result.insert(QueryEdge::output(key));
+                Some(ExecutionRead::Edge(edge)) => {
+                    if edge.kind() == QueryEdgeKind::Input || stack.len() == 1 {
+                        result.insert(edge);
                     }
-                }
-                Some(ExecutionRead::Input(key)) => {
-                    result.insert(QueryEdge::input(key));
                 }
                 Some(ExecutionRead::Memo(header)) => {
                     if visited.insert(std::sync::Arc::as_ptr(header)) {

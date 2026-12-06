@@ -497,25 +497,15 @@ impl MemoHeader {
 
                 let verified_at = self.verified_at.load();
 
-                let result = if self.revisions.execution_origin().is_some() {
-                    verify_execution(
-                        db,
-                        zalsa,
-                        claim_guard.zalsa_local(),
-                        &self.revisions,
-                        verified_at,
-                        database_key_index,
-                    )
-                } else {
-                    deep_verify_edges(
-                        db,
-                        zalsa,
-                        &self.revisions,
-                        verified_at,
-                        self.revisions.local_origin().edges(),
-                        database_key_index,
-                    )
-                };
+                let result = Verification {
+                    db,
+                    zalsa,
+                    owner: database_key_index,
+                    since: verified_at,
+                    #[cfg(feature = "accumulator")]
+                    inputs: InputAccumulatedValues::Empty,
+                }
+                .verify(&self.revisions, claim_guard.zalsa_local());
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -572,126 +562,53 @@ fn maybe_changed_after_cold_cycle(
     }
 }
 
-// A historical edge points to an already completed execution. Traverse that
-// acyclic history at its original read position. End the walk immediately if
-// an earlier read invalidates the path to a later one.
-fn verify_execution(
-    db: RawDatabase,
-    zalsa: &Zalsa,
-    local: &ZalsaLocal,
-    revisions: &QueryRevisions,
-    since: Revision,
+struct Verification<'db> {
+    db: RawDatabase<'db>,
+    zalsa: &'db Zalsa,
     owner: DatabaseKeyIndex,
-) -> VerifyResult {
-    let interval = super::memo::CheckInterval {
-        since,
-        now: zalsa.current_revision(),
-        cancellation: zalsa.runtime().cancellation_count(),
-    };
-    let start = local.provisional_checks.get();
-    // Rechecking an input field only compares its revision. Deduplicate
-    // other keys to preserve validation order and effects (e.g. interning).
-    // Keep the first such key inline for histories with one query dependency.
-    let mut first_input = None;
-    let mut seen_inputs = crate::hash::FxHashSet::default();
-    let mut first_check = |key| match first_input {
-        None => {
-            first_input = Some(key);
-            true
-        }
-        Some(first) => first != key && seen_inputs.insert(key),
-    };
-    let mut local_only = crate::hash::FxHashSet::default();
-    let mut stack: smallvec::SmallVec<[_; 4]> =
-        smallvec::smallvec![(None, ExecutionReads::new(revisions))];
+    since: Revision,
     #[cfg(feature = "accumulator")]
-    let mut inputs = InputAccumulatedValues::Empty;
-    while let Some((_, frame)) = stack.last_mut() {
-        match frame.next() {
-            Some(ExecutionRead::Output(key)) => {
-                if stack.len() == 1 {
-                    key.mark_validated_output(zalsa, owner);
-                }
-            }
-            Some(ExecutionRead::Memo(header)) => {
-                if *header.checked.lock() != Some(interval)
-                    && !local_only.contains(&std::sync::Arc::as_ptr(header))
-                {
-                    stack.push((Some(header), ExecutionReads::new(&header.revisions)));
-                }
-            }
-            Some(ExecutionRead::Input(key))
-                if !zalsa
-                    .lookup_ingredient(key.ingredient_index())
-                    .is_input_field()
-                    && !first_check(key) =>
-            {
-                continue;
-            }
-            Some(ExecutionRead::Input(key)) => match key.maybe_changed_after(db, zalsa, since) {
-                VerifyResult::Changed => return VerifyResult::changed(),
-                #[cfg(feature = "accumulator")]
-                VerifyResult::Unchanged { accumulated } => inputs |= accumulated,
-                #[cfg(not(feature = "accumulator"))]
-                VerifyResult::Unchanged { .. } => {}
-            },
-            None => {
-                // Publish only after every input of this execution passed. The
-                // stamp cannot move the logical slot's verified_at. Concurrent
-                // walks may overlap, and never hold the lock across a fetch.
-                if let Some((Some(header), _)) = stack.pop() {
-                    let share = start == local.provisional_checks.get();
-                    // The stamp represents a successful check with no
-                    // accumulated values to propagate to another reader.
-                    #[cfg(feature = "accumulator")]
-                    let share = share && inputs.is_empty();
-                    if share {
-                        *header.checked.lock() = Some(interval);
-                    } else {
-                        local_only.insert(std::sync::Arc::as_ptr(header));
-                    }
-                }
-            }
-        }
-    }
-    #[cfg(feature = "accumulator")]
-    revisions.accumulated_inputs.store(inputs);
-    VerifyResult::unchanged_with_accumulated(
-        #[cfg(feature = "accumulator")]
-        inputs,
-    )
+    inputs: InputAccumulatedValues,
 }
 
-fn deep_verify_edges(
-    db: crate::database::RawDatabase,
-    zalsa: &Zalsa,
-    #[allow(unused)] old_revisions: &QueryRevisions,
-    old_verified_at: Revision,
-    edges: impl IntoIterator<Item = QueryEdge>,
-    database_key_index: DatabaseKeyIndex,
-) -> VerifyResult {
-    #[cfg(feature = "accumulator")]
-    let mut inputs = InputAccumulatedValues::Empty;
+impl Verification<'_> {
+    fn verify(mut self, revisions: &QueryRevisions, local: &ZalsaLocal) -> VerifyResult {
+        // Stop at the first changed input. Later reads and outputs may be on
+        // a branch the current execution will never take.
+        let unchanged = if revisions.execution_origin().is_some() {
+            self.verify_history(revisions, local)
+        } else {
+            revisions
+                .local_origin()
+                .edges()
+                .iter()
+                .all(|edge| self.verify_edge(edge))
+        };
+        if !unchanged {
+            return VerifyResult::changed();
+        }
+        #[cfg(feature = "accumulator")]
+        revisions.accumulated_inputs.store(self.inputs);
+        VerifyResult::unchanged_with_accumulated(
+            #[cfg(feature = "accumulator")]
+            self.inputs,
+        )
+    }
 
-    // Fully tracked inputs? Iterate over the inputs and check them, one by one.
-    //
-    // NB: It's important here that we are iterating the inputs in the order that
-    // they executed. It's possible that if the value of some input I0 is no longer
-    // valid, then some later input I1 might never have executed at all, so verifying
-    // it is still up to date is meaningless.
-    for edge in edges {
+    fn verify_edge(&mut self, edge: QueryEdge) -> bool {
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
-                let input_result = dependency_index.maybe_changed_after(db, zalsa, old_verified_at);
+                let input_result =
+                    dependency_index.maybe_changed_after(self.db, self.zalsa, self.since);
 
                 match input_result {
                     VerifyResult::Changed => {
-                        return VerifyResult::changed();
+                        return false;
                     }
                     #[cfg(feature = "accumulator")]
                     VerifyResult::Unchanged { accumulated } => {
-                        inputs |= accumulated;
+                        self.inputs |= accumulated;
                     }
                     #[cfg(not(feature = "accumulator"))]
                     VerifyResult::Unchanged { .. } => {}
@@ -715,21 +632,83 @@ fn deep_verify_edges(
                 // by this function cannot be read until this function is marked green,
                 // so even if we mark them as valid here, the function will re-execute
                 // and overwrite the contents.
-                dependency_index.mark_validated_output(zalsa, database_key_index);
+                dependency_index.mark_validated_output(self.zalsa, self.owner);
             }
         }
+        true
     }
-    let result = VerifyResult::unchanged_with_accumulated(
-        #[cfg(feature = "accumulator")]
-        inputs,
-    );
 
-    // This value is only read once the memo is verified. It's therefore safe
-    // to write a non-final value here.
-    #[cfg(feature = "accumulator")]
-    old_revisions.accumulated_inputs.store(inputs);
-
-    result
+    fn verify_history(&mut self, revisions: &QueryRevisions, local: &ZalsaLocal) -> bool {
+        let interval = super::memo::CheckInterval {
+            since: self.since,
+            now: self.zalsa.current_revision(),
+            cancellation: self.zalsa.runtime().cancellation_count(),
+        };
+        let start = local.provisional_checks.get();
+        // Rechecking an input field only compares its revision. Deduplicate
+        // other keys to preserve validation order and effects (e.g. interning).
+        // Keep the first such key inline for histories with one query dependency.
+        let mut first_input = None;
+        let mut seen_inputs = crate::hash::FxHashSet::default();
+        let mut first_check = |key| match first_input {
+            None => {
+                first_input = Some(key);
+                true
+            }
+            Some(first) => first != key && seen_inputs.insert(key),
+        };
+        let mut local_only = crate::hash::FxHashSet::default();
+        let mut stack: smallvec::SmallVec<[_; 4]> =
+            smallvec::smallvec![(None, ExecutionReads::new(revisions))];
+        while let Some((_, frame)) = stack.last_mut() {
+            match frame.next() {
+                Some(ExecutionRead::Memo(header)) => {
+                    if *header.checked.lock() != Some(interval)
+                        && !local_only.contains(&std::sync::Arc::as_ptr(header))
+                    {
+                        stack.push((Some(header), ExecutionReads::new(&header.revisions)));
+                    }
+                }
+                Some(ExecutionRead::Edge(edge)) => {
+                    match edge.kind() {
+                        // Only the current query owns its outputs.
+                        QueryEdgeKind::Output if stack.len() > 1 => continue,
+                        QueryEdgeKind::Input
+                            if !self
+                                .zalsa
+                                .lookup_ingredient(edge.key().ingredient_index())
+                                .is_input_field()
+                                && !first_check(edge.key()) =>
+                        {
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    if !self.verify_edge(edge) {
+                        return false;
+                    }
+                }
+                None => {
+                    // Publish only after every input of this execution passed. The
+                    // stamp cannot move the logical slot's verified_at. Concurrent
+                    // walks may overlap, and never hold the lock across a fetch.
+                    if let Some((Some(header), _)) = stack.pop() {
+                        let share = start == local.provisional_checks.get();
+                        // The stamp represents a successful check with no
+                        // accumulated values to propagate to another reader.
+                        #[cfg(feature = "accumulator")]
+                        let share = share && self.inputs.is_empty();
+                        if share {
+                            *header.checked.lock() = Some(interval);
+                        } else {
+                            local_only.insert(std::sync::Arc::as_ptr(header));
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// Check if this memo's cycle heads have all been finalized. If so, mark it verified final and
