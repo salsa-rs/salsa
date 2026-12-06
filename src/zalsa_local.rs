@@ -315,31 +315,17 @@ impl ZalsaLocal {
     pub(crate) fn report_tracked_read(
         &self,
         input: DatabaseKeyIndex,
-        durability: Durability,
-        changed_at: Revision,
+        revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
-        #[cfg(feature = "accumulator")] has_accumulated: bool,
-        #[cfg(feature = "accumulator")] accumulated_inputs: &AtomicInputAccumulatedValues,
     ) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
             input,
-            durability,
-            changed_at
+            revisions.durability,
+            revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| {
-            query.add_read(
-                input,
-                durability,
-                changed_at,
-                cycle_heads,
-                #[cfg(feature = "accumulator")]
-                has_accumulated,
-                #[cfg(feature = "accumulator")]
-                accumulated_inputs,
-            );
-        });
+        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
     }
 
     /// Register that the active query reads the given input.

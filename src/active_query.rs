@@ -108,25 +108,24 @@ impl ActiveQuery {
     pub(super) fn add_read(
         &mut self,
         input: DatabaseKeyIndex,
-        durability: Durability,
-        changed_at: Revision,
+        revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
-        #[cfg(feature = "accumulator")] has_accumulated: bool,
-        #[cfg(feature = "accumulator")] accumulated_inputs: &AtomicInputAccumulatedValues,
     ) {
-        self.durability = self.durability.min(durability);
-        self.changed_at = self.changed_at.max(changed_at);
+        self.durability = self.durability.min(revisions.durability);
+        self.changed_at = self.changed_at.max(revisions.changed_at);
 
         #[cfg(feature = "accumulator")]
-        let accumulated_inputs = match has_accumulated {
-            true => InputAccumulatedValues::Any,
-            false => accumulated_inputs.load(),
+        let accumulated_inputs = if revisions.accumulated().is_some() {
+            InputAccumulatedValues::Any
+        } else {
+            revisions.accumulated_inputs.load()
         };
 
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input = durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input =
+            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
