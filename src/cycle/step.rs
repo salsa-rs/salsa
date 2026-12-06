@@ -7,7 +7,7 @@
 
 use smallvec::SmallVec;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::revision::AtomicRevision;
 use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryEdgeIter, QueryOriginRef};
@@ -42,6 +42,30 @@ impl Reads {
     pub(crate) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+
+    // A common self-cycle reads the same external inputs in every round:
+    // prefix, previous value, suffix. If the previous execution did the
+    // same, both prefixes and both suffixes are consecutive duplicates
+    // when walking the history. Skip that execution, retaining its own
+    // feedback edge in the same position. Membership uses Current edges
+    // only, so the skipped identity is irrelevant to publication.
+    fn skip_duplicate_feedback(&mut self, origin: QueryOriginRef<'_>) {
+        let [read] = self.0.as_mut_slice() else {
+            return;
+        };
+        if read.kind != ReadKind::Feedback
+            || !origin.edges().iter().eq(read.step.origin().edges().iter())
+        {
+            return;
+        }
+        match read.step.reads.0.as_slice() {
+            [] => self.0.clear(),
+            [previous] if previous.before == read.before && previous.kind == ReadKind::Feedback => {
+                read.step = Arc::clone(&previous.step);
+            }
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -53,6 +77,7 @@ struct Read {
 }
 
 pub(crate) struct Step {
+    committed: OnceLock<Weak<Step>>,
     origin: OriginAndExtra,
     reads: Reads,
     pub(crate) durability: Durability,
@@ -74,7 +99,7 @@ impl fmt::Debug for Step {
 impl Step {
     pub(crate) fn new(
         origin: OriginAndExtra,
-        reads: Reads,
+        mut reads: Reads,
         durability: Durability,
         panic_only_member: bool,
     ) -> Arc<Self> {
@@ -82,15 +107,42 @@ impl Step {
             panic_only_member || reads.0.iter().any(|r| r.step.panic_only_member);
         let specifies = origin.origin().edges().iter_outputs().next().is_some()
             || reads.0.iter().any(|r| r.step.specifies);
+        if !specifies {
+            reads.skip_duplicate_feedback(origin.origin());
+        }
         Arc::new(Self {
             specifies,
             panic_only_member,
+            committed: OnceLock::new(),
             origin,
             reads,
             durability,
             verified_at: AtomicRevision::start(),
             dirty_at: AtomicRevision::start(),
         })
+    }
+
+    /// Publish exactly the executions that contributed to the converged
+    /// round. Feedback edges point at earlier rounds and are relevant to
+    /// verification, but cannot make the earlier value final.
+    pub(crate) fn publish(self: &Arc<Self>) {
+        let root = Arc::downgrade(self);
+        let mut queue = smallvec::SmallVec::<[&Step; 8]>::new();
+        queue.push(self);
+        while let Some(step) = queue.pop() {
+            if step.committed.get().is_some() || step.committed.set(root.clone()).is_err() {
+                continue;
+            }
+            for read in &step.reads.0 {
+                if read.kind == ReadKind::Current {
+                    queue.push(&read.step);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn root(&self) -> Option<Arc<Step>> {
+        self.committed.get()?.upgrade()
     }
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -105,7 +157,12 @@ impl Step {
     /// bounds the native stack even for histories spanning many iterations.
     /// Cache success on immutable steps so that shared subgraphs are checked
     /// once across requests for different participants.
-    pub(crate) fn verify(&self, now: Revision, mut check: impl FnMut(QueryEdge) -> bool) -> bool {
+    pub(crate) fn verify(
+        &self,
+        own: &Self,
+        now: Revision,
+        mut check: impl FnMut(QueryEdge) -> bool,
+    ) -> bool {
         if self.verified_at.load() == now {
             return true;
         }
@@ -115,8 +172,14 @@ impl Step {
         if self.specifies || self.dirty_at.load() == now {
             return false;
         }
+        // This member may have created an interned key before calling
+        // the original head. Check its reads first, then the full run
+        // (which can depend on inputs read after this member returned).
         let mut stack = Vec::new();
         stack.push(Frame::new(self));
+        if !std::ptr::eq(own, self) && own.verified_at.load() != now {
+            stack.push(Frame::new(own));
+        }
         while let Some(frame) = stack.last_mut() {
             if let Some(read) = frame.next_read() {
                 if read.verified_at.load() != now {
