@@ -6,9 +6,8 @@ use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
-use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
+use crate::cycle::CycleRecoveryStrategy;
 use crate::database::RawDatabase;
 use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
@@ -36,6 +35,7 @@ mod maybe_changed_after;
 mod memo;
 mod specify;
 mod sync;
+pub(crate) mod versions;
 
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
@@ -186,38 +186,21 @@ impl<'db> FunctionIngredientRef<'db> {
     pub(crate) fn sync_table(&self) -> &'db SyncTable {
         self.ingredient.sync_table()
     }
-
-    /// Returns information about the current provisional status of `input`.
-    ///
-    /// Is it a provisional value, a poisoned provisional memo, or has it been finalized and in
-    /// which iteration.
-    ///
-    /// Returns `None` if `input` doesn't exist.
-    pub(crate) fn provisional_status(
-        &self,
-        zalsa: &'db Zalsa,
-        input: Id,
-    ) -> Option<ProvisionalStatus<'db>> {
-        self.ingredient.provisional_status(zalsa, input)
-    }
 }
 
 pub(crate) trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
 
-    fn sync_table(&self) -> &SyncTable;
-
-    /// Returns information about the current provisional status of `input`.
-    ///
-    /// Is it a provisional value, a poisoned provisional memo, or has it been finalized and in
-    /// which iteration.
-    ///
-    /// Returns `None` if `input` doesn't exist.
-    fn provisional_status<'db>(
+    /// # Safety
+    /// The raw database must belong to this ingredient.
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_for_accumulation<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        input: Id,
-    ) -> Option<ProvisionalStatus<'db>>;
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions;
+
+    fn sync_table(&self) -> &SyncTable;
 }
 
 /// Function ingredients are the "workhorse" of salsa.
@@ -318,10 +301,8 @@ where
 
     fn insert_memo<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        id: Id,
+        slot: &crate::table::memo::MemoSlot<'db>,
         mut memo: memo::Memo<C>,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<C> {
         if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
             tracked_struct_ids.shrink_to_fit();
@@ -332,9 +313,7 @@ where
         // FIXME: Use `Box::into_non_null` once stable
         let memo = NonNull::from(Box::leak(Box::new(memo)));
 
-        if let Some(old_value) =
-            self.insert_memo_into_table_for(zalsa, id, memo, memo_ingredient_index)
-        {
+        if let Some(old_value) = slot.insert(memo) {
             // In case there is a reference to the old memo out there, we have to store it
             // in the deleted entries. This will get cleared when a new revision starts.
             //
@@ -376,31 +355,24 @@ where
         memo_slot.get_erased()
     }
 
-    fn sync_table(&self) -> &SyncTable {
-        &self.sync_table
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_for_accumulation<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions {
+        // SAFETY: The caller supplied the database this ingredient belongs to.
+        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        use crate::zalsa::ZalsaDatabase;
+        let (zalsa, local) = db.zalsas();
+        &self
+            .refresh_memo::<false>(db, zalsa, local, key)
+            .header
+            .revisions
     }
 
-    /// Returns `final` if the memo has the `verified_final` flag set.
-    ///
-    /// Otherwise, the value is still provisional or the provisional memo has been poisoned. It
-    /// also returns the iteration in which this memo was created (always 0 except for cycle
-    /// heads).
-    fn provisional_status<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        input: Id,
-    ) -> Option<ProvisionalStatus<'db>> {
-        let memo =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
-
-        if memo.value.is_none() && memo.header.may_be_provisional() {
-            return Some(ProvisionalStatus::Poisoned {
-                iteration: memo.header.revisions.iteration(),
-                verified_at: memo.header.verified_at.load(),
-            });
-        }
-
-        Some(memo.header.provisional_status())
+    fn sync_table(&self) -> &SyncTable {
+        &self.sync_table
     }
 }
 
@@ -448,23 +420,6 @@ where
 
     fn as_function(&self) -> Option<FunctionIngredientRef<'_>> {
         Some(FunctionIngredientRef::new(self))
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        flatten_cycle_head_dependencies(
-            self,
-            zalsa,
-            self.database_key_index(id),
-            C::CYCLE_STRATEGY,
-            flattened_input_outputs,
-            seen,
-        );
     }
 
     fn mark_validated_output(
@@ -532,8 +487,8 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
-        self.accumulated_map(db, key_index)
+        let revisions = unsafe { self.refresh_for_accumulation(db, key_index) };
+        (revisions.accumulated(), revisions.accumulated_inputs.load())
     }
 
     fn is_persistable(&self) -> bool {
@@ -601,7 +556,8 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges.insert(edge);
 
     // Collect the minimum dependency tree.
-    for edge in memo.header().origin().edges() {
+    let mut snapshot = Vec::new();
+    for edge in memo.header().snapshot_edges(zalsa, &mut snapshot) {
         // Avoid forming cycles.
         if visited_edges.contains(&edge) {
             continue;
@@ -622,103 +578,6 @@ unsafe fn collect_minimum_serialized_edges(
                 visited_edges,
             );
         }
-    }
-}
-
-fn flatten_cycle_head_dependencies(
-    ingredient: &dyn FunctionIngredient,
-    zalsa: &Zalsa,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    let Some(memo) = ingredient.memo(zalsa, database_key_index.key_index()) else {
-        return;
-    };
-
-    let memo_header = memo.header();
-
-    // Only flatten dependencies of provisional queries, because only those
-    // contain cyclic dependencies.
-    if !memo_header.may_be_provisional() {
-        flattened_input_outputs.insert(QueryEdge::input(database_key_index));
-        return;
-    }
-
-    // There's nothing to do if we've visited this query before.
-    if !seen.insert(database_key_index) {
-        return;
-    }
-
-    let inputs = memo_header.origin().inputs();
-
-    match cycle_recovery_strategy {
-        // Queries with cycle handling already flattened their own dependencies when completing
-        // the query. Cycle participants commonly share most of those inputs, often in long
-        // contiguous runs, so compare by ordered index to avoid a hash-table lookup for every
-        // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
-        // expected index.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            let mut expected_index = 0;
-            for input in inputs.map(QueryEdge::input) {
-                if flattened_input_outputs.get_index(expected_index) == Some(&input) {
-                    expected_index += 1;
-                } else {
-                    let (index, _) = flattened_input_outputs.insert_full(input);
-                    expected_index = index + 1;
-                }
-            }
-        }
-        // For regular queries, recurse
-        CycleRecoveryStrategy::Panic => {
-            for input in inputs {
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened_input_outputs,
-                    seen,
-                );
-            }
-        }
-    }
-}
-
-impl memo::MemoHeader {
-    fn provisional_status(&self) -> ProvisionalStatus<'_> {
-        let iteration = self.revisions.iteration();
-        let verified_at = self.verified_at.load();
-
-        if self.revisions.verified_final.load(Ordering::Relaxed) {
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at,
-            }
-        } else {
-            ProvisionalStatus::Provisional {
-                iteration,
-                verified_at,
-                cycle_heads: self.cycle_heads(),
-            }
-        }
-    }
-
-    fn set_cycle_iteration_count(
-        &self,
-        database_key_index: DatabaseKeyIndex,
-        iteration: IterationStamp,
-    ) {
-        self.revisions
-            .set_iteration_count(database_key_index, iteration);
-    }
-
-    fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
-    }
-
-    fn cycle_converged(&self) -> bool {
-        self.revisions.cycle_converged()
     }
 }
 
@@ -800,8 +659,10 @@ mod persistence {
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
+                    let mut snapshot = Vec::new();
+                    let edges = memo.header.snapshot_edges(zalsa, &mut snapshot);
                     let flattened_origin = match memo.header.origin() {
-                        QueryOriginRef::Derived(edges) => {
+                        QueryOriginRef::Derived(_) => {
                             // SAFETY: Serialization's exclusive storage access prevents database writes.
                             unsafe {
                                 collect_minimum_serialized_edges(
@@ -814,7 +675,7 @@ mod persistence {
 
                             PersistentQueryOrigin::derived(flattened_edges.drain(..))
                         }
-                        QueryOriginRef::DerivedUntracked(edges) => {
+                        QueryOriginRef::DerivedUntracked(_) => {
                             // SAFETY: Serialization's exclusive storage access prevents database writes.
                             unsafe {
                                 collect_minimum_serialized_edges(

@@ -364,6 +364,22 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
+    /// Reusing a transferred result leaves its claim with the original owner.
+    /// Executing its body makes it an independent claim until it transfers again.
+    /// A nested commit or abort may finish the old owner while this body runs.
+    pub(super) fn start_execution(&mut self) {
+        if self.reclaimed() {
+            self.zalsa
+                .runtime()
+                .undo_transfer_lock(self.database_key_index());
+            self.mode = ReleaseMode::Default;
+        }
+    }
+
+    pub(super) fn reclaimed(&self) -> bool {
+        matches!(self.mode, ReleaseMode::SelfOnly)
+    }
+
     pub(crate) fn set_release_mode(&mut self, mode: ReleaseMode) {
         self.mode = mode;
     }
@@ -383,6 +399,9 @@ impl<'me> ClaimGuard<'me> {
             .expect("key claimed twice?")
             .remove()
             .0;
+        self.zalsa
+            .versions
+            .abort(self.zalsa, self.database_key_index());
         let result = if self.zalsa_local.should_trigger_local_cancellation() {
             WaitResult::Cancelled
         } else {

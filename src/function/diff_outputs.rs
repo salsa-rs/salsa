@@ -13,6 +13,7 @@ impl MemoHeader {
         zalsa: &Zalsa,
         key: DatabaseKeyIndex,
         completed_query: &CompletedQuery,
+        versioned: bool,
     ) {
         let (QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges)) =
             self.origin()
@@ -24,6 +25,9 @@ impl MemoHeader {
         // that need to be reported as stale.
         for (identity, id) in &completed_query.stale_tracked_structs {
             let output = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
+            if versioned {
+                zalsa.versions.disown(*id);
+            }
             report_stale_output(zalsa, key, output);
         }
 

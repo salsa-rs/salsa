@@ -424,3 +424,6 @@ pub mod plumbing {
         pub use crate::tracked_struct::{Configuration, IngredientImpl, JarImpl, Value};
     }
 }
+
+#[cfg(test)]
+extern crate self as salsa;

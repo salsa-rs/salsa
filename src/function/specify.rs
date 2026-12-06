@@ -4,7 +4,6 @@ use crate::active_query::CompletedQuery;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
-use crate::sync::atomic::AtomicBool;
 use crate::table::memo::MemoSlot;
 use crate::tracked_struct::TrackedStructInDb;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
@@ -59,13 +58,13 @@ where
 
         let revision = zalsa.current_revision();
         let database_key_index = self.database_key_index(key);
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
+        let slot = self.memo_slot(zalsa, key, self.memo_ingredient_index(zalsa, key));
 
         zalsa.unwind_if_revision_cancelled(zalsa_local);
-        let _claim_guard =
+        let mut claim_guard =
             match self
                 .sync_table
-                .try_claim(zalsa, zalsa_local, key, Reentrancy::Deny)
+                .try_claim(zalsa, zalsa_local, key, Reentrancy::Allow)
             {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
@@ -76,11 +75,12 @@ where
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
-        let old_memo = self.get_memo_from_table_for(zalsa, key, memo_ingredient_index);
+        let private = zalsa.versions.private::<C>(database_key_index);
+        let old_memo = private.as_ref().map(|r| r.memo).or_else(|| slot.get());
 
         if let Some(old_memo) = old_memo
             && old_memo.header.verified_at.load() == revision
-            && old_memo.value.is_some()
+            && old_memo.value().is_some()
         {
             // A value produced by another query wins this revision.
             let QueryOriginRef::Assigned(owner) = old_memo.header.origin() else {
@@ -91,46 +91,45 @@ where
             let first_assignment_in_execution = zalsa_local.add_output(database_key_index);
             // Outputs from a prior provisional iteration are seeded into the active query,
             // so they don't count as duplicate calls in this execution.
-            if cycle_heads.is_empty()
-                && !old_memo.header.was_cycle_participant()
-                && !first_assignment_in_execution
-            {
+            if cycle_heads.is_empty() && private.is_none() && !first_assignment_in_execution {
                 panic!("cannot call `specify` twice for the same key in one query execution");
             }
         }
 
         let is_provisional = !cycle_heads.is_empty();
         let mut completed_query = CompletedQuery {
+            working: super::versions::Working {
+                cycle_heads,
+                ..Default::default()
+            },
             revisions: QueryRevisions {
                 changed_at: current_deps.changed_at,
                 durability: current_deps.durability,
                 origin_and_extra: OriginAndExtra::assigned(active_query_key),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(),
-                verified_final: AtomicBool::new(!is_provisional),
+                state: Default::default(),
             },
             stale_tracked_structs: Vec::new(),
         };
-        if is_provisional {
-            // Assigned memos aren't cycle heads, so only their inherited head stamps matter.
-            completed_query
-                .revisions
-                .set_cycle_heads(cycle_heads, Default::default());
-        }
-
         if let Some(old_memo) = old_memo {
             completed_query
                 .stale_tracked_structs
                 .extend_from_slice(old_memo.header.revisions.tracked_struct_ids());
-            self.backdate_if_appropriate(
-                old_memo,
+            if !is_provisional && private.is_none() {
+                self.backdate_if_appropriate(
+                    old_memo,
+                    database_key_index,
+                    &mut completed_query.revisions,
+                    &value,
+                );
+            }
+            old_memo.header.diff_outputs(
+                zalsa,
                 database_key_index,
-                &mut completed_query.revisions,
-                &value,
+                &completed_query,
+                is_provisional,
             );
-            old_memo
-                .header
-                .diff_outputs(zalsa, database_key_index, &completed_query);
         }
 
         let memo = Memo::new(Some(value), revision, completed_query.revisions);
@@ -140,7 +139,14 @@ where
             memo.tracing_debug(),
             key
         );
-        self.insert_memo(zalsa, key, memo, memo_ingredient_index);
+        if is_provisional {
+            claim_guard.set_release_mode(super::sync::ReleaseMode::TransferTo(active_query_key));
+            zalsa
+                .versions
+                .stage(database_key_index, memo, completed_query.working);
+        } else {
+            self.insert_memo(&slot, memo);
+        }
 
         // Record that the current query *specified* a value for this cell.
         zalsa_local.add_output(database_key_index);

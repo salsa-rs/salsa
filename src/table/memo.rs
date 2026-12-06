@@ -217,8 +217,8 @@ impl<'a> MemoSlot<'a> {
         }
     }
 
-    pub(crate) fn index(&self) -> MemoIngredientIndex {
-        self.memo_ingredient_index
+    pub(crate) fn insert<M: Memo>(&self, memo: NonNull<M>) -> Option<NonNull<M>> {
+        self.table.insert(self.memo_ingredient_index, memo)
     }
 
     /// Loads the current memo and checks its registered type.
@@ -240,7 +240,7 @@ impl<'a> MemoSlot<'a> {
 
 impl<'a> MemoTableWithTypes<'a> {
     pub(crate) fn insert<M: Memo>(
-        self,
+        &self,
         memo_ingredient_index: MemoIngredientIndex,
         memo: NonNull<M>,
     ) -> Option<NonNull<M>> {

@@ -142,6 +142,7 @@ impl MemoIngredientIndex {
 ///
 /// **NOT SEMVER STABLE.**
 pub struct Zalsa {
+    pub(crate) versions: crate::function::versions::VersionStore,
     views_of: Views,
 
     #[cfg(not(feature = "inventory"))]
@@ -186,6 +187,7 @@ impl Zalsa {
         jars: Vec<ErasedJar>,
     ) -> Self {
         let mut zalsa = Self {
+            versions: Default::default(),
             views_of: Views::new::<Db>(),
             jar_map: HashMap::default(),
             ingredient_to_id_struct_type_id_map: Default::default(),
@@ -460,6 +462,12 @@ impl Zalsa {
             self.ingredients_vec[ingredient.as_u32() as usize]
                 .reset_for_new_revision(self.runtime.table_mut());
         }
+        if !self.versions.is_empty() {
+            self.versions.collect();
+            for (output, owner) in self.versions.expired_outputs() {
+                output.remove_stale_output(self, owner);
+            }
+        }
 
         new_revision
     }
@@ -473,6 +481,7 @@ impl Zalsa {
             self.ingredients_vec[ingredient.as_u32() as usize]
                 .reset_for_new_revision(self.runtime.table_mut());
         }
+        self.versions.collect();
     }
 
     #[inline]

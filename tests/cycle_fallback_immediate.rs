@@ -42,3 +42,52 @@ fn two_queries() {
     assert_eq!(two_queries1(&db), 1);
     assert_eq!(two_queries2(&db), 1);
 }
+
+mod eviction {
+    use salsa::{Database, Setter};
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        recursive: bool,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1, lru = 1)]
+    fn a(db: &dyn Database, input: Input) -> u32 {
+        if input.recursive(db) {
+            b(db, input) + 2
+        } else {
+            2
+        }
+    }
+
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1)]
+    fn b(db: &dyn Database, input: Input) -> u32 {
+        a(db, input) + 10
+    }
+
+    #[test]
+    fn rematerializing_evicted_fallback_rediscovers_cycle() {
+        for start_at_b in [false, true] {
+            let mut db = salsa::DatabaseImpl::new();
+            let input = Input::new(&db, true);
+            let other = Input::new(&db, false);
+            let warm = if start_at_b {
+                b(&db, input)
+            } else {
+                a(&db, input)
+            };
+            assert_eq!(warm, 1);
+            assert_eq!(a(&db, other), 2);
+            db.trigger_lru_eviction();
+            // A's payload is gone. If A reuses B's public fallback instead
+            // of discovering the back edge, A returns 1 + 2 rather than 1.
+            assert_eq!(b(&db, input), 1);
+            assert_eq!(a(&db, input), 1);
+
+            input.set_recursive(&mut db).to(false);
+            assert_eq!(a(&db, input), 2);
+            assert_eq!(b(&db, input), 12);
+        }
+    }
+}

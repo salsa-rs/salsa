@@ -3,30 +3,15 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::cycle::{CycleHeads, empty_cycle_heads};
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
-use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
 use crate::{Event, EventKind, Id, Revision};
 
 impl<C: Configuration> IngredientImpl<C> {
-    /// Inserts the memo for the given key; (atomically) overwrites and returns any previously existing memo
-    pub(super) fn insert_memo_into_table_for(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        memo: NonNull<Memo<C>>,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> Option<NonNull<Memo<C>>> {
-        zalsa
-            .memo_table_for::<C::SalsaStruct<'_>>(id)
-            .insert(memo_ingredient_index, memo)
-    }
-
     /// Loads the current memo for `key_index`. This does not hold any sort of
     /// lock on the `memo_map` once it returns, so this memo could immediately
     /// become outdated if other threads store into the `memo_map`.
@@ -90,6 +75,7 @@ impl<C: Configuration> IngredientImpl<C> {
             if memo.header.can_evict_value() {
                 // Set the memo value to `None`.
                 memo.value = None;
+                memo.header.revisions.evict_publication();
             }
         };
 
@@ -209,10 +195,6 @@ pub(super) struct MemoHeader {
 
 impl MemoHeader {
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
-        debug_assert!(
-            !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
-            "Memo must be finalized if it has no cycle heads"
-        );
         Self {
             verified_at: AtomicRevision::from(revision_now),
             revisions,
@@ -230,32 +212,6 @@ impl MemoHeader {
         // or those with untracked inputs
         // as their values cannot be reconstructed.
         matches!(self.origin(), QueryOriginRef::Derived(_))
-    }
-
-    /// True if this may be a provisional cycle-iteration result.
-    #[inline]
-    pub(super) fn may_be_provisional(&self) -> bool {
-        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
-        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
-        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
-        // we might go validate it again unnecessarily.
-        !self.revisions.verified_final.load(Ordering::Relaxed)
-    }
-
-    /// Cycle heads that should be propagated to dependent queries.
-    #[inline(always)]
-    pub(super) fn cycle_heads(&self) -> &CycleHeads {
-        if self.may_be_provisional() {
-            self.revisions.cycle_heads()
-        } else {
-            empty_cycle_heads()
-        }
-    }
-
-    /// Returns `true` if this memo was part of a cycle in it's last iteration.
-    #[inline(always)]
-    pub(super) fn was_cycle_participant(&self) -> bool {
-        !self.revisions.cycle_heads().is_empty()
     }
 
     /// Mark memo as having been verified in the `revision_now`, which should
@@ -339,7 +295,7 @@ impl<C: Configuration> Memo<C> {
         }
     }
 
-    pub(super) fn value(&self) -> Option<&C::Output<'_>> {
+    pub(super) fn own_value(&self) -> Option<&C::Output<'_>> {
         self.value.as_ref().map(|value| {
             // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
             // bounded by the borrow of this memo.
@@ -347,21 +303,27 @@ impl<C: Configuration> Memo<C> {
         })
     }
 
+    #[inline]
+    pub(super) fn value(&self) -> Option<&C::Output<'_>> {
+        self.own_value()
+            .or_else(|| self.header.revisions.publication()?.value::<C>())
+    }
+
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        self.value().is_some() && !self.header.revisions.invalid()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
-        self.header.tracing_debug(self.value.is_some())
+        self.header.tracing_debug(self.value().is_some())
     }
 }
 
 impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
     fn has_value(&self) -> bool {
-        self.value.is_some()
+        self.value().is_some()
     }
 
     fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {

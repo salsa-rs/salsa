@@ -1,9 +1,8 @@
-use crate::accumulator::accumulated_map::{AccumulatedMap, InputAccumulatedValues};
-use crate::accumulator::{self};
+use crate::accumulator;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
 use crate::zalsa::ZalsaDatabase;
-use crate::zalsa_local::QueryOriginRef;
+use crate::zalsa_local::QueryEdgeKind;
 use crate::{DatabaseKeyIndex, Id};
 
 impl<C> IngredientImpl<C>
@@ -41,35 +40,30 @@ where
 
         let db_key = self.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
-        let mut stack: Vec<DatabaseKeyIndex> = vec![db_key];
+        let mut stack = vec![db_key];
 
-        // Do a depth-first search across the dependencies of `key`, reading the values accumulated by
-        // each dependency.
         while let Some(k) = stack.pop() {
-            let ingredient = zalsa.lookup_ingredient(k.ingredient_index());
-
-            // Only function ingredients can accumulate values or have inputs that do.
-            // Filtering them out before the `visited` lookup keeps all the other ingredients
-            // (interned, input and tracked structs) out of the set, which is the hottest
-            // part of this traversal.
-            let Some(function) = ingredient.as_function() else {
-                continue;
-            };
-
             // Already visited `k`?
             if !visited.insert(k) {
                 continue;
             }
 
+            let function = zalsa
+                .lookup_ingredient(k.ingredient_index())
+                .as_function()
+                .unwrap();
             // Extend `output` with any values accumulated by `k`.
-            // SAFETY: `db` owns the `ingredient`
-            let (accumulated_map, input) =
-                unsafe { ingredient.accumulated(db.into(), k.key_index()) };
-            if let Some(accumulated_map) = accumulated_map {
+            // SAFETY: We resolved the function against this database.
+            let revisions = unsafe {
+                function
+                    .ingredient
+                    .refresh_for_accumulation(db.into(), k.key_index())
+            };
+            if let Some(accumulated_map) = revisions.accumulated() {
                 accumulated_map.extend_with_accumulated(accumulator.index(), &mut output);
             }
             // Skip over the inputs because we know that the entire sub-graph has no accumulated values
-            if input.is_empty() {
+            if revisions.accumulated_inputs.load().is_empty() {
                 continue;
             }
 
@@ -79,44 +73,22 @@ where
             // output vector, we want to push in execution order, so reverse order to
             // ensure the first child that was executed will be the first child popped
             // from the stack.
-            let Some(origin) = function
-                .memo(zalsa, k.key_index())
-                .map(|memo| memo.header().origin())
-            else {
-                continue;
-            };
-
-            if let QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) = origin
-            {
-                stack.reserve(edges.len());
+            let edges = revisions.origin().edges();
+            stack.reserve(edges.len());
+            for edge in edges.iter().rev() {
+                if edge.kind() == QueryEdgeKind::Input
+                    && zalsa
+                        .lookup_ingredient(edge.ingredient_index())
+                        .as_function()
+                        .is_some()
+                {
+                    stack.push(edge.key());
+                }
             }
-
-            // Only push the inputs that can contribute accumulated values (see above), so that
-            // the stack stays small and non-function ingredients are never popped and looked up.
-            stack.extend(origin.inputs().rev().filter(|input| {
-                zalsa
-                    .lookup_ingredient(input.ingredient_index())
-                    .as_function()
-                    .is_some()
-            }));
 
             visited.reserve(stack.len());
         }
 
         output
-    }
-
-    pub(super) fn accumulated_map<'db>(
-        &'db self,
-        db: &'db C::DbView,
-        key: Id,
-    ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (zalsa, zalsa_local) = db.zalsas();
-        // NEXT STEP: stash and refactor `fetch` to return an `&Memo` so we can make this work
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, key);
-        (
-            memo.header.revisions.accumulated(),
-            memo.header.revisions.accumulated_inputs.load(),
-        )
     }
 }

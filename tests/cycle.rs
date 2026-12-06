@@ -983,14 +983,8 @@ fn cycle_unchanged_nested_intertwined() {
         a.assert_value(&db, 59);
         b.assert_value(&db, 60);
 
-        // First time we run this test, don't fetch c/d/e here; this means they won't get marked
-        // `verified_final` in R6 (this revision), which will leave us in the next revision (R7)
-        // with a chain of could-be-provisional memos from the previous revision which should be
-        // final but were never confirmed as such; this triggers the case in `deep_verify_memo`
-        // where we need to double-check `validate_provisional` after traversing dependencies.
-        //
-        // Second time we run this test, fetch everything in R6, to check the behavior of
-        // `maybe_changed_after` with all validated-final memos.
+        // Validate in R7 both with and without demanding the committed
+        // participants individually in R6.
         if i == 1 {
             c.assert_value(&db, 60);
             d.assert_value(&db, 60);
@@ -1078,9 +1072,9 @@ fn cycle_sibling_interference() {
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidValidateMemoizedValue { database_key: min_panic(Id(2)) })",
-            "salsa_event(WillExecute { database_key: min_panic(Id(3)) })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(0)) })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(1)) })",
+            "salsa_event(WillExecute { database_key: min_panic(Id(3)) })",
             "salsa_event(WillIterateCycle { database_key: min_iterate(Id(0)), iteration: 1 })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(1)) })",
             "salsa_event(DidFinalizeCycle { database_key: min_iterate(Id(0)), iteration: 1 })",
@@ -1267,10 +1261,15 @@ fn repeat_query_participating_in_cycle() {
         [
             "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: head(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_a(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_b(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_c(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_d(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_hot(Id(0)) })",
             "salsa_event(WillIterateCycle { database_key: head(Id(0)), iteration: 1 })",
             "salsa_event(WillExecute { database_key: query_a(Id(0)) })",
@@ -1381,11 +1380,23 @@ fn repeat_query_participating_in_cycle2() {
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: head(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_a(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_hot(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_b(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_c(Id(0)) })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
+            "salsa_event(DidValidateInternedValue { key: Interned(Id(80)), revision: R2 })",
             "salsa_event(WillExecute { database_key: query_d(Id(0)) })",
             "salsa_event(WillIterateCycle { database_key: head(Id(0)), iteration: 1 })",
             "salsa_event(WillExecute { database_key: query_a(Id(0)) })",
