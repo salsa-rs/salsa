@@ -90,15 +90,14 @@ where
         };
 
         if let Some(old_memo) = opt_old_memo {
-            // A different entry point can drop dependencies of the published
-            // execution. Its replacement must not move the stamp backwards.
+            // A different entry or a cycle exit can change the result while
+            // all reads on the new path are older than the last verification.
+            // Report the change now unless equality and durability allow the
+            // usual cutoff below.
             if completed_query.revisions.executions().is_some()
                 || old_memo.header.revisions.executions().is_some()
             {
-                completed_query.revisions.changed_at = completed_query
-                    .revisions
-                    .changed_at
-                    .max(old_memo.header.revisions.changed_at);
+                completed_query.revisions.changed_at = zalsa.current_revision();
             }
 
             // If the new value is equal to the old one, then it didn't
