@@ -40,20 +40,20 @@ where
 
         let db_key = self.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
-        let root = zalsa
-            .lookup_ingredient(db_key.ingredient_index())
-            .as_function()
-            .unwrap();
-        let mut stack = vec![(db_key, root)];
+        let mut stack = vec![db_key];
 
-        while let Some((k, function)) = stack.pop() {
+        while let Some(k) = stack.pop() {
             // Already visited `k`?
             if !visited.insert(k) {
                 continue;
             }
 
+            let function = zalsa
+                .lookup_ingredient(k.ingredient_index())
+                .as_function()
+                .unwrap();
             // Extend `output` with any values accumulated by `k`.
-            // SAFETY: All functions in the stack were resolved against this database.
+            // SAFETY: We resolved the function against this database.
             let revisions = unsafe {
                 function
                     .ingredient
@@ -77,11 +77,12 @@ where
             stack.reserve(edges.len());
             for edge in edges.iter().rev() {
                 if edge.kind() == QueryEdgeKind::Input
-                    && let Some(function) = zalsa
+                    && zalsa
                         .lookup_ingredient(edge.ingredient_index())
                         .as_function()
+                        .is_some()
                 {
-                    stack.push((edge.key(), function));
+                    stack.push(edge.key());
                 }
             }
 
