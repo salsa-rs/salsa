@@ -219,3 +219,37 @@ fn converge_diverge_nested(bencher: divan::Bencher) {
             assert_eq!(infer_definition(db, *def_x0), Type::Values(Box::from([0])));
         });
 }
+
+/// A ring of assignments: x0 = x1, x1 = x2, ..., with either x0 or the
+/// literal 0 reaching the last assignment. Every inferred type is just `{0}`.
+///
+/// After an unrelated write, request each definition again, as a type checker
+/// would when revisiting the file. There are only linearly many distinct inputs,
+/// but flattening the cycle's dependencies into every memo makes verification
+/// quadratic even though no type needs to be recomputed.
+#[divan::bench(name = "benches::dataflow::verify_cycle", args = [32, 64, 128])]
+fn verify_cycle(bencher: divan::Bencher, len: usize) {
+    bencher
+        .with_inputs(|| {
+            let mut db = salsa::DatabaseImpl::new();
+            let defs: Vec<_> = (0..len).map(|_| Definition::new(&db, None, 0)).collect();
+            let seed = Definition::new(&db, None, 0);
+            for pair in defs.windows(2) {
+                let base = Use::new(&db, vec![pair[1]]);
+                pair[0].set_base(&mut db).to(Some(base));
+            }
+            let base = Use::new(&db, vec![defs[0], seed]);
+            defs[len - 1].set_base(&mut db).to(Some(base));
+
+            for &def in &defs {
+                assert_eq!(infer_definition(&db, def), Type::Values(Box::from([0])));
+            }
+            db.synthetic_write(salsa::Durability::LOW);
+            (db, defs)
+        })
+        .bench_local_refs(|(db, defs)| {
+            for &def in defs.iter() {
+                divan::black_box(infer_definition(db, def));
+            }
+        });
+}
