@@ -17,9 +17,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
-};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
@@ -321,26 +319,15 @@ impl ZalsaLocal {
         &self,
         input: DatabaseKeyIndex,
         header: &crate::function::HeaderStorage,
-        strategy: crate::cycle::CycleRecoveryStrategy,
     ) {
         self.with_active_query_mut(|query| {
-            let revisions = &header.revisions;
-            let cycle_heads = header.cycle_heads();
             crate::tracing::debug!(
                 "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
                 input,
-                revisions.durability,
-                revisions.changed_at
+                header.revisions.durability,
+                header.revisions.changed_at
             );
-            if strategy == crate::cycle::CycleRecoveryStrategy::Fixpoint {
-                let execution = if cycle_heads.is_empty() {
-                    None
-                } else {
-                    header.execution()
-                };
-                query.record_iteration(input, execution);
-            }
-            query.add_read(input, revisions, cycle_heads);
+            query.add_read(input, header);
         });
     }
 
@@ -471,11 +458,13 @@ pub(crate) struct QueryRevisions {
 }
 
 /// Position of an exact execution among this memo's ordinary local edges.
+#[derive(Debug)]
 pub(crate) struct IterationLink {
     position: usize,
     pub(crate) header: crate::function::IterationMemo,
 }
 
+#[derive(Debug, Default)]
 pub(crate) struct ExecutionOrigin {
     links: ThinVec<IterationLink>,
 }
@@ -486,17 +475,28 @@ impl ExecutionOrigin {
         self.links.iter().map(|link| &link.header)
     }
 
-    pub(crate) fn with_capacity(cap: usize) -> Self {
-        Self {
-            links: ThinVec::with_capacity(cap),
-        }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.links.is_empty()
     }
-    pub(crate) fn push(&mut self, position: usize, header: crate::function::IterationMemo) {
-        self.links.push(IterationLink { position, header });
+
+    pub(crate) fn push(&mut self, position: usize, header: &crate::function::IterationMemo) {
+        if let Some(last) = self.links.last()
+            && std::sync::Arc::ptr_eq(header, &last.header)
+        {
+            return;
+        }
+        if self.links.is_empty() {
+            self.links = ThinVec::with_capacity(1);
+        }
+        self.links.push(IterationLink {
+            position,
+            header: header.clone(),
+        });
     }
 }
 
 pub(crate) enum ExecutionRead<'a> {
+    Output(DatabaseKeyIndex),
     Input(DatabaseKeyIndex),
     Memo(&'a crate::function::IterationMemo),
 }
@@ -529,15 +529,17 @@ impl<'a> Iterator for ExecutionReads<'a> {
             self.links = rest;
             return Some(ExecutionRead::Memo(&first.header));
         }
-        // Outputs stay with the execution that owns them.
-        let edge = self.edges.find(|e| e.kind() == QueryEdgeKind::Input)?;
+        let edge = self.edges.next()?;
         self.position += 1;
-        Some(ExecutionRead::Input(edge.key()))
+        Some(match edge.kind() {
+            QueryEdgeKind::Input => ExecutionRead::Input(edge.key()),
+            QueryEdgeKind::Output => ExecutionRead::Output(edge.key()),
+        })
     }
 }
 
 impl QueryRevisions {
-    // Compatibility for serialization, accumulator enumeration, and cycles with outputs.
+    // Compatibility for serialization and accumulator enumeration.
     fn projected(&self) -> Vec<QueryEdge> {
         let mut result = crate::hash::FxIndexSet::default();
         let mut visited = crate::hash::FxHashSet::default();
@@ -546,6 +548,11 @@ impl QueryRevisions {
             match cursor.next() {
                 None => {
                     stack.pop();
+                }
+                Some(ExecutionRead::Output(key)) => {
+                    if stack.len() == 1 {
+                        result.insert(QueryEdge::output(key));
+                    }
                 }
                 Some(ExecutionRead::Input(key)) => {
                     result.insert(QueryEdge::input(key));
@@ -571,7 +578,11 @@ impl QueryRevisions {
         match self.execution_origin() {
             Some(_) => {
                 *temp = self.projected();
-                QueryOriginRef::Derived(QueryEdges::wide(temp))
+                if self.is_derived_untracked() {
+                    QueryOriginRef::DerivedUntracked(QueryEdges::wide(temp))
+                } else {
+                    QueryOriginRef::Derived(QueryEdges::wide(temp))
+                }
             }
             None => self.local_origin(),
         }
@@ -1724,7 +1735,7 @@ impl<H, T: Copy> Drop for SliceWithHeaderBuilder<H, T> {
 pub struct QueryEdge {
     // Store a normalized zero-based index rather than nesting an `Id`, whose index uses a
     // `NonZeroU32(index + 1)` representation. Packed origins unpack many transient
-    // `QueryEdge`s while flattening cycles; keeping the fields split lets that conversion,
+    // `QueryEdge`s during validation; keeping the fields split lets that conversion,
     // `kind`, `Hash`, and `Eq` operate on the decoded words directly.
     index: u32,
     generation: u32,
@@ -2057,27 +2068,12 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Record a read of the previous result before passing it to a cycle callback.
-    pub(crate) fn report_previous_result_read(
-        &self,
-        previous: &QueryRevisions,
-        source: Option<&crate::function::IterationMemo>,
-    ) {
-        self.with_frame_mut(|frame| {
-            frame.record_iteration(frame.database_key_index, source);
-            frame.add_previous_result_read(previous);
-        })
+    pub(crate) fn report_previous_result_read(&self, previous: &crate::function::HeaderStorage) {
+        self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
 
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
-    }
-
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
     }
 
     /// Invoked when the query has successfully completed execution.
@@ -2100,57 +2096,6 @@ impl<'me> ActiveQueryGuard<'me> {
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
         self.complete(iteration)
-    }
-
-    fn pop_detached_completion(
-        self,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let completion = self.local_state.with_query_stack_mut(move |stack| {
-            stack.pop_detached_completion(
-                self.database_key_index,
-                iteration,
-                detached_input_outputs,
-                force_extra,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-        });
-        std::mem::forget(self);
-        completion
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn iteration_reads(&self) -> &[crate::active_query::IterationRead] {
-        &self.input_outputs.reads
-    }
-
-    pub(crate) fn is_tracked(&self) -> bool {
-        self.input_outputs.is_tracked()
-    }
-
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
-    }
-
-    pub(crate) fn pop_completion(
-        self,
-        iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
-        guard.pop_detached_completion(iteration, input_outputs, force_extra)
     }
 }
 

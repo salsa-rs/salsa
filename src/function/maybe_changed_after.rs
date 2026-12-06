@@ -486,20 +486,9 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // If the old memo participate in a cycle, but the query doesn't have cycle handling,
-                // always return changed. The reasoning here is:
-                //
-                // * cycle heads flatten their dependecies. Therefore, no query with cycle handling
-                //   participating in the same cycle should ever call `maybe_changed_after` on any other query.
-                //   (we don't get here).
-                // * the query can't be reached from any other query without cycle handling because,
-                //   executing it would immediately panic because of the cycle.
-                // * The only other place where we can reach this code is from `fetch`, this is when
-                //   the outer cycle is being re-executed. Given that the cycle re-executes, this
-                //   query must always be considered changed.
-                //
-                // For queries with cycle handling, verify the observed inputs
-                // through the retained history or conventional edges.
+                // An ordinary participant can have a valid history ending at the
+                // head's old initializer. When the head restarts, it needs to
+                // see the current provisional value in order to join the solve.
                 if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
                     && self.was_cycle_participant()
                 {
@@ -515,6 +504,7 @@ impl MemoHeader {
                         claim_guard.zalsa_local(),
                         &self.revisions,
                         verified_at,
+                        database_key_index,
                     )
                 } else {
                     deep_verify_edges(
@@ -570,11 +560,8 @@ fn maybe_changed_after_cold_cycle(
                 Query stack:\n{stack:#?}",
             );
         }
-        // We flatten the dependencies of queries with cycle handling that participate in a query.
-        // Verifying those queries should never result in a cycle because all function dependencies were removed.
-        // That means, if we hit this path, then some query introduced a new cycle that didn't exist
-        // in the previous revision. We have to consider this query changed so that we ultimately
-        // insert the fixpoint initial value in `fetch_cold_cycle`.
+        // Historical links point only to earlier executions. A cycle reached
+        // through a logical key needs to be rediscovered during execution.
         CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
             crate::tracing::debug!(
                 "hit cycle at {database_key_index:?} in `maybe_changed_after`,  returning changed",
@@ -594,6 +581,7 @@ fn verify_execution(
     local: &ZalsaLocal,
     revisions: &QueryRevisions,
     since: Revision,
+    owner: DatabaseKeyIndex,
 ) -> VerifyResult {
     let interval = super::memo::CheckInterval {
         since,
@@ -620,6 +608,11 @@ fn verify_execution(
     let mut inputs = InputAccumulatedValues::Empty;
     while let Some((_, frame)) = stack.last_mut() {
         match frame.next() {
+            Some(ExecutionRead::Output(key)) => {
+                if stack.len() == 1 {
+                    key.mark_validated_output(zalsa, owner);
+                }
+            }
             Some(ExecutionRead::Memo(header)) => {
                 if *header.checked.lock() != Some(interval)
                     && !local_only.contains(&std::sync::Arc::as_ptr(header))

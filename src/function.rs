@@ -447,23 +447,6 @@ where
         Some(FunctionIngredientRef::new(self))
     }
 
-    fn flatten_cycle_head_dependencies(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        flatten_cycle_head_dependencies(
-            self,
-            zalsa,
-            self.database_key_index(id),
-            C::CYCLE_STRATEGY,
-            flattened_input_outputs,
-            seen,
-        );
-    }
-
     fn mark_validated_output(
         &self,
         zalsa: &Zalsa,
@@ -623,74 +606,6 @@ unsafe fn collect_minimum_serialized_edges(
                 serialized_edges,
                 visited_edges,
             );
-        }
-    }
-}
-
-fn flatten_cycle_head_dependencies(
-    ingredient: &dyn FunctionIngredient,
-    zalsa: &Zalsa,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    let Some(memo) = ingredient.memo(zalsa, database_key_index.key_index()) else {
-        return;
-    };
-
-    let memo_header = memo.header();
-
-    // Only flatten dependencies of provisional queries, because only those
-    // contain cyclic dependencies.
-    if !memo_header.may_be_provisional() {
-        flattened_input_outputs.insert(QueryEdge::input(database_key_index));
-        return;
-    }
-
-    // There's nothing to do if we've visited this query before.
-    if !seen.insert(database_key_index) {
-        return;
-    }
-
-    let mut temp = Vec::new();
-    let inputs = memo_header.revisions.projected_origin(&mut temp).inputs();
-
-    match cycle_recovery_strategy {
-        // Queries with cycle handling already flattened their own dependencies when completing
-        // the query. Cycle participants commonly share most of those inputs, often in long
-        // contiguous runs, so compare by ordered index to avoid a hash-table lookup for every
-        // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
-        // expected index.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            extend_flattened_inputs(flattened_input_outputs, inputs);
-        }
-        // For regular queries, recurse
-        CycleRecoveryStrategy::Panic => {
-            for input in inputs {
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened_input_outputs,
-                    seen,
-                );
-            }
-        }
-    }
-}
-
-fn extend_flattened_inputs(
-    flattened: &mut FxIndexSet<QueryEdge>,
-    inputs: impl Iterator<Item = DatabaseKeyIndex>,
-) {
-    let mut expected_index = 0;
-    for input in inputs.map(QueryEdge::input) {
-        if flattened.get_index(expected_index) == Some(&input) {
-            expected_index += 1;
-        } else {
-            let (index, _) = flattened.insert_full(input);
-            expected_index = index + 1;
         }
     }
 }

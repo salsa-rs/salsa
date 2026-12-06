@@ -6,6 +6,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
+use crate::function::HeaderStorage;
 use crate::hash::FxIndexSet;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
@@ -38,7 +39,7 @@ pub(crate) struct ActiveQuery {
     input_outputs: FxIndexSet<QueryEdge>,
 
     /// Fetches whose logical dependency can denote a different execution by completion.
-    iteration_reads: thin_vec::ThinVec<IterationRead>,
+    iteration_reads: crate::zalsa_local::ExecutionOrigin,
 
     /// True if there was an untracked read.
     untracked_read: bool,
@@ -82,7 +83,7 @@ impl ActiveQuery {
         assert!(self.input_outputs.is_empty());
 
         // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
-        // result is read, either through dependency flattening or cycle recovery.
+        // execution is read by the body or the recovery callback.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);
@@ -104,46 +105,9 @@ impl ActiveQuery {
         &self.cycle_heads
     }
 
-    pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
-        DetachedInputOutputs {
-            edges: std::mem::take(&mut self.input_outputs),
-            reads: std::mem::take(&mut self.iteration_reads),
-            untracked: self.untracked_read,
-        }
-    }
-
-    pub(super) fn record_iteration(
-        &mut self,
-        key: DatabaseKeyIndex,
-        source: Option<&crate::function::IterationMemo>,
-    ) {
-        if source.is_none() && !self.iteration_reads.iter().any(|read| read.key == key) {
-            return;
-        }
-        let position = self.input_outputs.len();
-        let new_edge = !self.input_outputs.contains(&QueryEdge::input(key));
-        // A second read of the same immutable execution adds no dependency.
-        if let Some(last) = self.iteration_reads.last()
-            && last.key == key
-            && let (Some(previous), Some(source)) = (&last.source, source)
-            && std::sync::Arc::ptr_eq(previous, source)
-        {
-            return;
-        }
-        self.iteration_reads.push(IterationRead {
-            key,
-            position,
-            new_edge,
-            source: source.cloned(),
-        });
-    }
-
-    pub(super) fn add_read(
-        &mut self,
-        input: DatabaseKeyIndex,
-        revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
-    ) {
+    pub(super) fn add_read(&mut self, input: DatabaseKeyIndex, header: &HeaderStorage) {
+        let revisions = &header.revisions;
+        let cycle_heads = header.cycle_heads();
         self.durability = self.durability.min(revisions.durability);
         self.changed_at = self.changed_at.max(revisions.changed_at);
 
@@ -153,12 +117,14 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = revisions.durability != Durability::NEVER_CHANGE;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
-        if record_input {
+        if !cycle_heads.is_empty() {
+            self.iteration_reads
+                .push(self.input_outputs.len(), header.provisional_execution());
+        } else if record_input {
             self.input_outputs.insert(QueryEdge::input(input));
         }
 
@@ -193,11 +159,10 @@ impl ActiveQuery {
         self.changed_at = changed_at;
     }
 
-    pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
-        // The memo table still holds the previous result. Cycle completion flattens
-        // this self-dependency before the new memo replaces it.
-        self.input_outputs
-            .insert(QueryEdge::input(self.database_key_index));
+    pub(super) fn add_previous_result_read(&mut self, previous: &HeaderStorage) {
+        self.iteration_reads
+            .push(self.input_outputs.len(), previous.provisional_execution());
+        let previous = &previous.revisions;
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();
@@ -264,7 +229,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             input_outputs: _,
-            ref mut iteration_reads,
+            iteration_reads: _,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
@@ -275,11 +240,6 @@ impl ActiveQuery {
             accumulated_inputs,
         } = self;
 
-        // Cycle completion detaches these reads before preparing the frame.
-        // Keep releasing any leftover headers off the ordinary completion path.
-        if !iteration_reads.is_empty() {
-            clear_iteration_reads(iteration_reads);
-        }
         disambiguator_map.clear();
 
         #[cfg(feature = "accumulator")]
@@ -323,7 +283,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
         } = self;
-        iteration_reads.clear();
+        *iteration_reads = Default::default();
         clear_input_outputs(input_outputs);
         disambiguator_map.clear();
         tracked_struct_ids.clear();
@@ -376,32 +336,6 @@ impl ActiveQuery {
                 "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
             );
         }
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct IterationRead {
-    // A repeated read of a logical key may return a different iteration. Position
-    // the observation between the surrounding ordinary edges even in that case.
-    pub(crate) key: DatabaseKeyIndex,
-    pub(crate) position: usize,
-    pub(crate) new_edge: bool,
-    pub(crate) source: Option<crate::function::IterationMemo>,
-}
-
-pub(crate) struct DetachedInputOutputs {
-    edges: FxIndexSet<QueryEdge>,
-    pub(crate) reads: thin_vec::ThinVec<IterationRead>,
-    untracked: bool,
-}
-
-impl DetachedInputOutputs {
-    pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
-        &self.edges
-    }
-
-    pub(crate) fn is_tracked(&self) -> bool {
-        !self.untracked
     }
 }
 
@@ -480,34 +414,15 @@ impl QueryStack {
             #[cfg(debug_assertions)]
             push_len,
         );
-        let completion = active_query.prepare_completion(iteration, false);
-        completion.finish(&mut active_query.input_outputs)
-    }
-
-    pub(crate) fn pop_detached_completion(
-        &mut self,
-        key: DatabaseKeyIndex,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-        #[cfg(debug_assertions)] push_len: usize,
-    ) -> QueryCompletion {
-        let active_query = self.pop_active_query(
-            key,
-            #[cfg(debug_assertions)]
-            push_len,
-        );
-        let completion = active_query.prepare_completion(iteration, force_extra);
-        let DetachedInputOutputs {
-            edges: mut reusable_frame_input_outputs,
-            mut reads,
-            ..
-        } = detached_input_outputs;
-        reads.clear();
-        active_query.iteration_reads = reads;
-        clear_input_outputs(&mut reusable_frame_input_outputs);
-        active_query.input_outputs = reusable_frame_input_outputs;
-        completion
+        let has_links = !active_query.iteration_reads.is_empty();
+        let completion = active_query.prepare_completion(iteration, has_links);
+        let mut completed = completion.finish(&mut active_query.input_outputs);
+        if has_links {
+            completed
+                .revisions
+                .set_execution_origin(std::mem::take(&mut active_query.iteration_reads));
+        }
+        completed
     }
 
     pub(crate) fn pop_active_query(
@@ -565,12 +480,7 @@ impl QueryCompletion {
     }
 }
 
-#[cold]
-fn clear_iteration_reads(reads: &mut thin_vec::ThinVec<IterationRead>) {
-    reads.clear();
-}
-
-/// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
+/// Clears a frame's edges for reuse.
 fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     // Clearing a nonempty IndexSet resets hash control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.

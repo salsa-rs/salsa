@@ -255,10 +255,10 @@ pub(crate) enum HeaderStorage {
 }
 
 impl HeaderStorage {
-    pub(crate) fn execution(&self) -> Option<&IterationMemo> {
+    pub(crate) fn provisional_execution(&self) -> &IterationMemo {
         match self {
-            Self::Iteration(header) => Some(header),
-            Self::Inline(_) => None,
+            Self::Iteration(header) => header,
+            Self::Inline(_) => unreachable!("provisional memo must share its header"),
         }
     }
 }
@@ -411,9 +411,7 @@ impl<C: Configuration> Memo<C> {
             ids.shrink_to_fit();
         }
         let header = MemoHeader::new(revision_now, revisions);
-        let header = if C::CYCLE_STRATEGY == crate::cycle::CycleRecoveryStrategy::Fixpoint
-            && header.may_be_provisional()
-        {
+        let header = if header.may_be_provisional() {
             HeaderStorage::Iteration(std::sync::Arc::new(IterationHeader {
                 header,
                 checked: std::panic::AssertUnwindSafe(crate::sync::Mutex::new(None)),
@@ -427,19 +425,6 @@ impl<C: Configuration> Memo<C> {
                 unsafe { std::mem::transmute::<C::Output<'_>, C::Output<'static>>(value) }
             }),
             header,
-        }
-    }
-
-    /// Only fixpoint queries can construct an iteration header. Expose that
-    /// invariant to the optimizer on the typed fetch path.
-    #[inline]
-    pub(super) fn header(&self) -> &MemoHeader {
-        match &self.header {
-            HeaderStorage::Inline(header) => header,
-            HeaderStorage::Iteration(header) => {
-                assert!(C::CYCLE_STRATEGY == crate::cycle::CycleRecoveryStrategy::Fixpoint);
-                header
-            }
         }
     }
 
