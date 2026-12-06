@@ -777,7 +777,7 @@ impl VersionStore {
         };
         if target.key_index() != entry.key_index() {
             let mut reached = false;
-            if !self.verify_reads(db, zalsa, selected, |key| {
+            if !self.verify_reads(db, zalsa, selected, true, |key| {
                 reached |= key.key_index() == target.key_index()
             }) {
                 return false;
@@ -786,7 +786,7 @@ impl VersionStore {
                 return false;
             }
         }
-        self.verify_reads(db, zalsa, decision, |_| {})
+        self.verify_reads(db, zalsa, decision, false, |_| {})
     }
 
     /// A member can reach only an initializer of a nested head. A later
@@ -831,7 +831,9 @@ impl VersionStore {
             }
             if let Some(versions) = pending.remove(&argument) {
                 for version in versions {
-                    if !self.verify_reads(db, zalsa, version, |key| ready.push(key.key_index())) {
+                    if !self
+                        .verify_reads(db, zalsa, version, true, |key| ready.push(key.key_index()))
+                    {
                         return false;
                     }
                 }
@@ -845,6 +847,7 @@ impl VersionStore {
         db: crate::database::RawDatabase<'_>,
         zalsa: &Zalsa,
         root: VersionId,
+        witness: bool,
         mut visit: impl FnMut(DatabaseKeyIndex),
     ) -> bool {
         use crate::zalsa_local::QueryEdgeKind;
@@ -857,6 +860,13 @@ impl VersionStore {
             let (verified_at, origin) = memo.parts();
             let since = verified_at.load();
             if since != now {
+                // This search runs before the decision has checked its
+                // inputs. Validating a reader of a tracked output here
+                // can read-lock the old fields even if the decision will
+                // change or drop them. Establish the key by execution.
+                if witness && !origin.tracked_struct_ids().is_empty() {
+                    return false;
+                }
                 let QueryOriginRef::Derived(edges) = origin.origin() else {
                     return false;
                 };

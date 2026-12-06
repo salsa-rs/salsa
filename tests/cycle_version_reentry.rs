@@ -243,3 +243,88 @@ mod same_entry {
         }
     }
 }
+
+mod stale_field {
+    use salsa::{Database, Setter};
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        enabled: bool,
+        #[returns(copy)]
+        report: bool,
+    }
+
+    #[salsa::tracked]
+    struct Report<'db> {
+        #[tracked]
+        #[returns(copy)]
+        value: bool,
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn read<'db>(db: &'db dyn Database, report: Report<'db>) -> bool {
+        report.value(db)
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+    enum Node {
+        Head,
+        Middle,
+        Tail,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, input: Input, _, _| { input.report(db); false })]
+    fn node(db: &dyn Database, input: Input, prune: bool, key: Node) -> bool {
+        let get = |key| node(db, input, prune, key);
+        match key {
+            Node::Head => {
+                if input.enabled(db) {
+                    return true;
+                }
+                get(Node::Middle);
+                false
+            }
+            Node::Middle => {
+                let value = get(Node::Head);
+                if !prune || !value {
+                    get(Node::Tail);
+                }
+                value
+            }
+            Node::Tail => {
+                if !input.report(db) {
+                    return false;
+                }
+                let value = get(Node::Middle);
+                read(db, Report::new(db, value))
+            }
+        }
+    }
+
+    fn check(prune: bool) {
+        let fresh = salsa::DatabaseImpl::new();
+        let x = Input::new(&fresh, true, true);
+        assert!(node(&fresh, x, prune, Node::Tail));
+        let mut db = salsa::DatabaseImpl::new();
+        let x = Input::new(&db, false, true);
+        assert!(!node(&db, x, prune, Node::Head));
+        x.set_enabled(&mut db).to(true);
+        assert!(node(&db, x, prune, Node::Tail));
+        // Collect unreferenced historical outputs and revisit the cycle.
+        db.synthetic_write(salsa::Durability::LOW);
+        assert!(node(&db, x, prune, Node::Tail));
+        x.set_enabled(&mut db).to(false);
+        assert!(!node(&db, x, prune, Node::Head));
+    }
+
+    #[test]
+    fn replacing_a_report_after_verifying_its_reader() {
+        check(false);
+    }
+
+    #[test]
+    fn pruning_a_report_after_verifying_its_reader() {
+        check(true);
+    }
+}
