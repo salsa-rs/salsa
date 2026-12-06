@@ -292,10 +292,8 @@ where
 
     fn insert_memo<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        id: Id,
+        slot: &crate::table::memo::MemoSlot<'db>,
         mut memo: memo::Memo<C>,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<C> {
         if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
             tracked_struct_ids.shrink_to_fit();
@@ -306,9 +304,7 @@ where
         // FIXME: Use `Box::into_non_null` once stable
         let memo = NonNull::from(Box::leak(Box::new(memo)));
 
-        if let Some(old_value) =
-            self.insert_memo_into_table_for(zalsa, id, memo, memo_ingredient_index)
-        {
+        if let Some(old_value) = slot.insert(memo) {
             // In case there is a reference to the old memo out there, we have to store it
             // in the deleted entries. This will get cleared when a new revision starts.
             //

@@ -35,13 +35,11 @@ where
         &'db self,
         db: &'db C::DbView,
         mut claim_guard: ClaimGuard<'db>,
+        slot: &crate::table::memo::MemoSlot<'db>,
         opt_old_memo: Option<Fetched<'db, C>>,
     ) -> Option<Fetched<'db, C>> {
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
-
-        let id = database_key_index.key_index();
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
 
         crate::tracing::info!("{:?}: executing query", database_key_index);
 
@@ -141,13 +139,10 @@ where
                 memo
             } else {
                 zalsa.versions.commit(zalsa, database_key_index);
-                Fetched::ordinary(
-                    self.get_memo_from_table_for(zalsa, id, memo_ingredient_index)
-                        .unwrap(),
-                )
+                Fetched::ordinary(slot.get().unwrap())
             }
         } else {
-            Fetched::ordinary(self.insert_memo(zalsa, id, memo, memo_ingredient_index))
+            Fetched::ordinary(self.insert_memo(slot, memo))
         };
 
         if claim_guard.complete() {

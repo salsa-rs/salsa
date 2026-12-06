@@ -142,7 +142,7 @@ where
             return if reuse {
                 Some(private)
             } else {
-                self.execute(db, claim_guard, Some(private))
+                self.execute(db, claim_guard, slot, Some(private))
             };
         }
 
@@ -159,7 +159,7 @@ where
             return Some(Fetched::ordinary(old_memo));
         }
 
-        self.execute(db, claim_guard, opt_old_memo.map(Fetched::ordinary))
+        self.execute(db, claim_guard, slot, opt_old_memo.map(Fetched::ordinary))
     }
 
     #[cold]

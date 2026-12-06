@@ -133,10 +133,8 @@ impl<C: Configuration> Execution for Memo<C> {
             .assert_type::<IngredientImpl<C>>();
         let id = key.key_index();
         ingredient.insert_memo(
-            zalsa,
-            id,
+            &ingredient.memo_slot(zalsa, id, ingredient.memo_ingredient_index(zalsa, id)),
             Memo::new(None, zalsa.current_revision(), revisions),
-            ingredient.memo_ingredient_index(zalsa, id),
         );
     }
 

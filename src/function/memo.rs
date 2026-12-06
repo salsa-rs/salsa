@@ -13,19 +13,6 @@ use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
 use crate::{Event, EventKind, Id, Revision};
 
 impl<C: Configuration> IngredientImpl<C> {
-    /// Inserts the memo for the given key; (atomically) overwrites and returns any previously existing memo
-    pub(super) fn insert_memo_into_table_for(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        memo: NonNull<Memo<C>>,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> Option<NonNull<Memo<C>>> {
-        zalsa
-            .memo_table_for::<C::SalsaStruct<'_>>(id)
-            .insert(memo_ingredient_index, memo)
-    }
-
     /// Loads the current memo for `key_index`. This does not hold any sort of
     /// lock on the `memo_map` once it returns, so this memo could immediately
     /// become outdated if other threads store into the `memo_map`.

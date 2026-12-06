@@ -232,6 +232,7 @@ where
                 let fetched = self.execute(
                     db,
                     claim_guard,
+                    memo_slot,
                     Some(super::versions::Fetched::ordinary(old_memo)),
                 )?;
                 let memo = fetched.memo;

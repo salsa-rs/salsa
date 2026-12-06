@@ -59,7 +59,7 @@ where
 
         let revision = zalsa.current_revision();
         let database_key_index = self.database_key_index(key);
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
+        let slot = self.memo_slot(zalsa, key, self.memo_ingredient_index(zalsa, key));
 
         zalsa.unwind_if_revision_cancelled(zalsa_local);
         let mut claim_guard =
@@ -77,10 +77,7 @@ where
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
         let private = zalsa.versions.private::<C>(database_key_index);
-        let old_memo = private
-            .as_ref()
-            .map(|r| r.memo)
-            .or_else(|| self.get_memo_from_table_for(zalsa, key, memo_ingredient_index));
+        let old_memo = private.as_ref().map(|r| r.memo).or_else(|| slot.get());
 
         if let Some(old_memo) = old_memo
             && old_memo.header.verified_at.load() == revision
@@ -146,7 +143,7 @@ where
                 .versions
                 .stage(database_key_index, memo, completed_query.working);
         } else {
-            self.insert_memo(zalsa, key, memo, memo_ingredient_index);
+            self.insert_memo(&slot, memo);
         }
 
         // Record that the current query *specified* a value for this cell.
