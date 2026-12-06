@@ -110,7 +110,9 @@ impl Pending {
         let previous_len = reads.len();
         let mut expected = 0;
         if previous_len == 0 {
-            reads.reserve(edges.len() + self.links.len());
+            // Member links can be self-reads, which we discard below. Do not
+            // allocate until we have at least one retained dependency.
+            reads.reserve(edges.len());
         }
         let mut record = |read: Read| {
             if let Read::Member(target, _) = &read
