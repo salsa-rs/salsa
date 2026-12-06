@@ -1,6 +1,5 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::cycle::CycleHeads;
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
@@ -285,20 +284,10 @@ impl MemoHeader {
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
-        let zalsa_local = claim_guard.zalsa_local();
         let database_key_index = claim_guard.database_key_index();
 
         if self.invalid() {
             return false;
-        }
-        if self.is_private() {
-            return validate_same_iteration(
-                zalsa,
-                zalsa_local,
-                database_key_index,
-                self.verified_at.load(),
-                self.cycle_heads(),
-            );
         }
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
@@ -529,50 +518,6 @@ fn deep_verify_edges(
     old_revisions.accumulated_inputs.store(inputs);
 
     result
-}
-
-/// If this is a provisional memo, validate that it was cached in the same iteration of the
-/// same cycle(s) that we are still executing. If so, it is valid for reuse. This avoids
-/// runaway re-execution of the same queries within a fixpoint iteration.
-fn validate_same_iteration(
-    zalsa: &Zalsa,
-    zalsa_local: &ZalsaLocal,
-    memo_database_key_index: DatabaseKeyIndex,
-    memo_verified_at: Revision,
-    cycle_heads: &CycleHeads,
-) -> bool {
-    crate::tracing::trace!("validate_same_iteration({memo_database_key_index:?})",);
-
-    // This is an optimization to avoid unnecessary re-execution within the same revision.
-    // Don't apply it when verifying memos from past revisions. We want them to re-execute
-    // to verify their cycle heads and all participating queries.
-    if memo_verified_at != zalsa.current_revision() {
-        return false;
-    }
-
-    // Always return `false` for cycle initial values "unless" they are running in the same thread.
-    if cycle_heads
-        .iter_not_eq(memo_database_key_index)
-        .next()
-        .is_none()
-    {
-        let on_stack = zalsa_local.with_query_stack(|stack| {
-            stack
-                .iter()
-                .rev()
-                .any(|query| query.database_key_index == memo_database_key_index)
-        });
-
-        return on_stack;
-    }
-
-    // The caller holds the member claim (including transferred ownership).
-    cycle_heads.iter().all(|head| {
-        zalsa
-            .versions
-            .private(head.database_key_index)
-            .is_some_and(|memo| memo.header().revisions.iteration() == head.iteration.load())
-    })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

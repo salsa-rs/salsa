@@ -46,7 +46,7 @@ use thin_vec::{ThinVec, thin_vec};
 use crate::Id;
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
-use crate::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// The maximum number of times we'll fixpoint-iterate before panicking.
 ///
@@ -101,7 +101,7 @@ impl CycleHead {
     pub const fn new(database_key_index: DatabaseKeyIndex, iteration: IterationStamp) -> Self {
         Self {
             database_key_index,
-            iteration: AtomicIterationStamp(AtomicU16::new(iteration.0)),
+            iteration: AtomicIterationStamp(AtomicU8::new(iteration.0)),
             removed: AtomicBool::new(false),
         }
     }
@@ -117,26 +117,11 @@ impl Clone for CycleHead {
     }
 }
 
-/// A stamp combining the fixpoint iteration with the within-revision cancellation count.
-///
-/// The lower byte stores the fixpoint iteration and the upper byte stores the number of global
-/// cancellations in the current revision. Including both ensures that provisional memos created
-/// before a cancellation aren't reused afterwards. The cancellation count resets on a new revision.
-///
-/// Within a revision, stamps are ordered first by cancellation count and then by fixpoint
-/// iteration. Stamps created after a cancellation compare greater than stamps created before it.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
-pub struct IterationStamp(u16);
+/// Fixpoint iteration within an active solve.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct IterationStamp(u8);
 
 impl IterationStamp {
-    const fn new(iteration: u8, cancellation_count: u8) -> Self {
-        Self(u16::from_le_bytes([iteration, cancellation_count]))
-    }
-
-    pub(crate) const fn initial(cancellation_count: u8) -> Self {
-        Self::new(0, cancellation_count)
-    }
-
     pub(crate) const fn is_default(self) -> bool {
         self.0 == 0
     }
@@ -158,26 +143,13 @@ impl IterationStamp {
         self.iteration() as u32
     }
 
-    pub(crate) const fn cancellation_count(self) -> u8 {
-        self.0.to_le_bytes()[1]
-    }
-
     pub(crate) const fn iteration(self) -> u8 {
-        self.0.to_le_bytes()[0]
-    }
-}
-
-impl std::fmt::Debug for IterationStamp {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("IterationStamp")
-            .field("iteration", &self.iteration())
-            .field("cancellation", &self.cancellation_count())
-            .finish()
+        self.0
     }
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct AtomicIterationStamp(AtomicU16);
+pub(crate) struct AtomicIterationStamp(AtomicU8);
 
 impl AtomicIterationStamp {
     pub(crate) fn load(&self) -> IterationStamp {
@@ -189,18 +161,10 @@ impl AtomicIterationStamp {
     }
 
     pub(crate) fn store_iteration(&self, iteration: IterationStamp) {
-        debug_assert_eq!(
-            self.load().cancellation_count(),
-            iteration.cancellation_count()
-        );
         self.0.store(iteration.0, Ordering::Release);
     }
 
     pub(crate) fn set_iteration(&mut self, iteration: IterationStamp) {
-        debug_assert_eq!(
-            self.load_mut().cancellation_count(),
-            iteration.cancellation_count()
-        );
         *self.0.get_mut() = iteration.0;
     }
 }

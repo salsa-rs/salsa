@@ -393,13 +393,22 @@ impl VersionStore {
         visible.store(true, Ordering::Release);
     }
 
+    /// At exclusive access no worker can resume a solve, even if the
+    /// revision stays the same. Successful solve seeds live until collection.
+    pub(crate) fn discard_private(&mut self) {
+        if *self.active.get_mut() {
+            let state = self.state.get_mut();
+            state.private.clear();
+            state.owners.clear();
+            state.children.clear();
+            *self.active.get_mut() = false;
+        }
+    }
+
     pub(crate) fn collect(&mut self) {
+        self.discard_private();
         let state = self.state.get_mut();
         state.seeds.clear();
-        state.private.clear();
-        state.owners.clear();
-        state.children.clear();
-        self.active.store(false, Ordering::Release);
         let mut live = FxHashSet::default();
         let mut todo = Vec::new();
         for entry in state.entries.values() {
@@ -612,6 +621,21 @@ mod tests {
         db.trigger_lru_eviction();
         assert!(db.zalsa().versions.get(first).is_none());
         assert!(db.zalsa().versions.get(second).is_none());
+    }
+
+    #[test]
+    fn repeated_cancellation_keeps_the_committed_revision() {
+        let mut db = DatabaseImpl::new();
+        let input = Input::new(&db, 1, 1);
+        assert_eq!(head(&db, input), 1);
+        let revision = db.zalsa().current_revision();
+        let next = db.zalsa().versions.state.lock().next;
+        for _ in 0..=u8::MAX {
+            db.trigger_cancellation();
+        }
+        assert_eq!(db.zalsa().current_revision(), revision);
+        assert_eq!(participant(&db, input), 1);
+        assert_eq!(db.zalsa().versions.state.lock().next, next);
     }
 
     #[test]

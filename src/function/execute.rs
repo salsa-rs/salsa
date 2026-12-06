@@ -67,8 +67,6 @@ where
                     opt_old_memo.map(|memo| &memo.header),
                 );
 
-                // Ordinary queries don't need a cycle iteration stamp. Keeping the default avoids
-                // allocating `QueryRevisionsExtra` after a revision-preserving cancellation.
                 (new_value, active_query.pop(IterationStamp::default()))
             }
             CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
@@ -173,8 +171,7 @@ where
 
         let mut last_stale_tracked_ids: Vec<(Identity, Id)> = Vec::new();
         let current_revision = zalsa.current_revision();
-        let cancellation_count = zalsa.runtime().cancellation_count();
-        let mut iteration = IterationStamp::initial(cancellation_count);
+        let mut iteration = IterationStamp::default();
         if let Some(previous) = opt_old_memo.filter(|m| m.header.revisions.version().is_some()) {
             iteration = previous.header.revisions.iteration();
             if previous.header.cycle_heads().contains(&database_key_index) {
@@ -352,7 +349,7 @@ where
         let mut active_query = active_query;
         active_query.zalsa = Some(zalsa);
         if let Some(old_header) = opt_old_header {
-            old_header.seed_active_query(zalsa, &active_query);
+            old_header.seed_active_query(&active_query);
         }
 
         // Query was not previously executed, or value is potentially
@@ -382,7 +379,7 @@ enum QueryExecutionOutcome<'db> {
 }
 
 impl MemoHeader {
-    fn seed_active_query(&self, zalsa: &Zalsa, active_query: &ActiveQueryGuard<'_>) {
+    fn seed_active_query(&self, active_query: &ActiveQueryGuard<'_>) {
         // If we already executed this query once, then use the tracked-struct ids from the
         // previous execution as the starting point for the new one.
         active_query.seed_tracked_struct_ids(self.revisions.tracked_struct_ids());
@@ -390,7 +387,7 @@ impl MemoHeader {
         // Carry over outputs and revision metadata from a previous iteration so that
         // tracked structs owned by the query remain alive even if this iteration no
         // longer creates them. Inputs are recorded when the previous result is read.
-        if self.is_private() && self.verified_at.load() == zalsa.current_revision() {
+        if self.is_private() {
             active_query.seed_iteration(&self.revisions);
         }
     }

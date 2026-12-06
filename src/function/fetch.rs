@@ -1,4 +1,4 @@
-use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
+use crate::cycle::CycleRecoveryStrategy;
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
 use crate::function::memo::Memo;
@@ -135,13 +135,27 @@ where
             }
         };
 
-        // Now that we've claimed the item, check again to see if there's a "hot" value.
-        let opt_old_memo = zalsa
-            .versions
-            .private(database_key_index)
-            .map(|m| m.typed::<C>())
-            .or_else(|| slot.get::<Memo<C>>());
+        if let Some(private) = zalsa.versions.private(database_key_index) {
+            let memo = private.typed::<C>();
+            // A self-only head is the previous approximation for a recursive
+            // read (ClaimResult::Cycle). With a claim we must execute its body.
+            let heads = memo.header.cycle_heads();
+            if heads.iter_not_eq(database_key_index).next().is_some()
+                && heads.iter().all(|head| {
+                    zalsa
+                        .versions
+                        .private(head.database_key_index)
+                        .is_some_and(|current| {
+                            current.header().revisions.iteration() == head.iteration.load()
+                        })
+                })
+            {
+                return Some(memo);
+            }
+            return self.execute(db, claim_guard, Some(memo));
+        }
 
+        let opt_old_memo = slot.get::<Memo<C>>();
         if let Some(old_memo) = opt_old_memo
             && old_memo.value().is_some()
             && old_memo.header.verify_memo(
@@ -178,20 +192,10 @@ where
                 );
             }
             CycleRecoveryStrategy::Fixpoint | CycleRecoveryStrategy::FallbackImmediate => {
-                let cancellation_count = zalsa.runtime().cancellation_count();
-                // check if there's a provisional value for this query
-                // Note we don't `validate_is_private` the memo here as we want to reuse an
-                // existing provisional memo if it exists
                 let last_provisional_memo = zalsa
                     .versions
                     .private(database_key_index)
-                    .map(|m| m.typed::<C>())
-                    .filter(|memo| {
-                        memo.header.verified_at.load() == zalsa.current_revision()
-                            && memo.header.is_private()
-                            && memo.header.revisions.iteration().cancellation_count()
-                                == cancellation_count
-                    });
+                    .map(|m| m.typed::<C>());
                 if let Some(memo) = last_provisional_memo {
                     let revisions = &memo.header.revisions;
                     // An existing cycle head can reuse its memo directly. Otherwise, call
@@ -219,7 +223,7 @@ where
 
                 let iteration = last_provisional_memo
                     .map(|memo| memo.header.revisions.iteration())
-                    .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
+                    .unwrap_or_default();
                 let last_provisional_memo = last_provisional_memo.or_else(|| {
                     zalsa
                         .versions

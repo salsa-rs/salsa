@@ -5,7 +5,7 @@ use crate::durability::Durability;
 use crate::function::{SyncGuard, SyncOwner};
 use crate::key::DatabaseKeyIndex;
 use crate::sync::Mutex;
-use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::thread::{self, ThreadId};
 use crate::table::Table;
 use crate::zalsa::Zalsa;
@@ -20,11 +20,6 @@ pub struct Runtime {
     /// is set back to false once the input has been changed.
     #[cfg_attr(feature = "persistence", serde(skip))]
     revision_cancelled: AtomicBool,
-
-    /// Distinguishes provisional cycle results created before and after cancelling other handles
-    /// within the same revision. Reset when the revision advances.
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    cancellation_count: AtomicU8,
 
     /// Stores the "last change" revision for values of each duration.
     /// This vector is always of length at least 1 (for Durability 0)
@@ -204,7 +199,6 @@ impl Default for Runtime {
         Runtime {
             revisions: [Revision::start(); Durability::LEN],
             revision_cancelled: Default::default(),
-            cancellation_count: Default::default(),
             dependency_graph: Default::default(),
             table: Default::default(),
         }
@@ -263,10 +257,6 @@ impl Runtime {
         self.revision_cancelled.load(Ordering::Acquire)
     }
 
-    pub(crate) fn cancellation_count(&self) -> u8 {
-        self.cancellation_count.load(Ordering::Acquire)
-    }
-
     pub(crate) fn set_cancellation_flag(&self) {
         crate::tracing::trace!("set_cancellation_flag");
         self.revision_cancelled.store(true, Ordering::Release);
@@ -274,15 +264,6 @@ impl Runtime {
 
     pub(crate) fn reset_cancellation_flag(&self) {
         self.revision_cancelled.store(false, Ordering::Release);
-    }
-
-    pub(crate) fn bump_cancellation_count(&mut self) -> bool {
-        let count = self.cancellation_count.get_mut();
-        let Some(next) = count.checked_add(1) else {
-            return true;
-        };
-        *count = next;
-        false
     }
 
     /// Returns the [`Table`] used to store the value of salsa structs
@@ -303,7 +284,6 @@ impl Runtime {
         let r_old = self.current_revision();
         let r_new = r_old.next();
         self.revisions[0] = r_new;
-        *self.cancellation_count.get_mut() = 0;
         crate::tracing::info!("new_revision: {r_old:?} -> {r_new:?}");
         r_new
     }
@@ -460,25 +440,4 @@ impl Runtime {
 #[inline(never)]
 fn never_changed_revision() -> Revision {
     Revision::start()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Runtime;
-    use crate::Revision;
-
-    #[test]
-    fn cancellation_count_overflow_requires_revision_bump() {
-        let mut runtime = Runtime::default();
-
-        for _ in 0..u8::MAX {
-            assert!(!runtime.bump_cancellation_count());
-        }
-
-        assert!(runtime.bump_cancellation_count());
-        runtime.new_revision();
-
-        assert_eq!(runtime.current_revision(), Revision::start().next());
-        assert_eq!(runtime.cancellation_count(), 0);
-    }
 }
