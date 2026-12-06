@@ -30,6 +30,10 @@ impl<C> FieldIngredientImpl<C>
 where
     C: Configuration,
 {
+    fn changed_at(&self, zalsa: &Zalsa, input: Id) -> Revision {
+        IngredientImpl::<C>::data(zalsa, input).revisions[self.field_index]
+    }
+
     pub(super) fn new(struct_index: IngredientIndex, field_index: usize) -> Self {
         Self {
             index: struct_index.successor(field_index),
@@ -51,6 +55,10 @@ where
         self.index
     }
 
+    fn input_field_changed_at(&self, zalsa: &Zalsa, input: Id) -> Option<Revision> {
+        Some(self.changed_at(zalsa, input))
+    }
+
     unsafe fn maybe_changed_after(
         &self,
         zalsa: &Zalsa,
@@ -58,8 +66,7 @@ where
         input: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let value = <IngredientImpl<C>>::data(zalsa, input);
-        VerifyResult::changed_if(value.revisions[self.field_index] > revision)
+        VerifyResult::changed_if(self.changed_at(zalsa, input) > revision)
     }
 
     unsafe fn collect_minimum_serialized_edges(

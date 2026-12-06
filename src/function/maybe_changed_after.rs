@@ -512,9 +512,16 @@ impl MemoHeader {
                     let mut seen = crate::hash::FxHashSet::default();
                     let check = |edge: crate::zalsa_local::QueryEdge| {
                         debug_assert!(matches!(edge.kind(), QueryEdgeKind::Input));
+                        let key = edge.key();
+                        let ingredient = zalsa.lookup_ingredient(key.ingredient_index());
+                        if let Some(changed_at) =
+                            ingredient.input_field_changed_at(zalsa, key.key_index())
+                        {
+                            return changed_at <= verified_at;
+                        }
+                        // Other ingredients can execute queries or emit validation events.
                         !seen.insert(edge)
-                            || edge
-                                .key()
+                            || key
                                 .maybe_changed_after(db, zalsa, verified_at)
                                 .is_unchanged()
                     };
