@@ -8,12 +8,13 @@ use super::memo::MemoHeader;
 use super::{Configuration, IngredientImpl, Memo};
 use crate::DatabaseKeyIndex;
 use crate::hash::{FxHashMap, FxHashSet};
+use crate::revision::AtomicRevision;
 use crate::sync::{
     Mutex,
     atomic::{AtomicBool, Ordering},
 };
 use crate::zalsa::Zalsa;
-use crate::zalsa_local::{QueryEdge, QueryOriginRef, QueryRevisions};
+use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryOriginRef, QueryRevisions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct VersionId(pub(crate) u32);
@@ -89,9 +90,7 @@ impl Publication {
 
 pub(super) trait Execution: Any + Send + Sync {
     fn header(&self) -> &MemoHeader;
-    fn evict(&mut self);
-    #[cfg(test)]
-    fn has_payload(&self) -> bool;
+    fn header_mut(&mut self) -> &mut MemoHeader;
     fn prepare(
         &self,
         zalsa: &Zalsa,
@@ -127,12 +126,8 @@ impl<C: Configuration> Execution for Memo<C> {
         &self.header
     }
 
-    fn evict(&mut self) {
-        self.value = None;
-    }
-    #[cfg(test)]
-    fn has_payload(&self) -> bool {
-        self.value.is_some()
+    fn header_mut(&mut self) -> &mut MemoHeader {
+        &mut self.header
     }
 
     fn prepare(
@@ -161,19 +156,21 @@ impl<C: Configuration> Execution for Memo<C> {
 
 #[derive(Default)]
 pub(crate) struct VersionStore {
+    // Only collection mutates this table; subsequent proofs need no solve lock.
+    retained: FxHashMap<VersionId, Retained>,
     state: Mutex<State>,
     active: AtomicBool,
 }
 
 #[derive(Default)]
 struct State {
-    next: u32,
+    base: u32,
     commits: Vec<Weak<Commit>>,
     // Outputs transferred from a committed memo or created in a private
     // execution. On success ownership passes to the new committed memo.
     // On unwind they stay here until the read lock expires.
     outputs: FxHashMap<u32, (DatabaseKeyIndex, DatabaseKeyIndex)>,
-    entries: FxHashMap<VersionId, Entry>,
+    entries: Vec<Entry>,
     private: FxHashMap<DatabaseKeyIndex, Arc<ActiveVersion>>,
     seeds: FxHashMap<DatabaseKeyIndex, VersionId>,
     owners: FxHashMap<DatabaseKeyIndex, DatabaseKeyIndex>,
@@ -183,10 +180,89 @@ struct State {
 struct Entry {
     key: DatabaseKeyIndex,
     memo: Arc<dyn Execution>,
+}
+
+/// A retired execution only needs the revision of its last successful
+/// verification and the origin, including ordered reads and output IDs.
+struct Proof {
+    verified_at: AtomicRevision,
+    origin: OriginAndExtra,
+}
+
+enum Version<E, P> {
+    Full(E),
+    Proof(P),
+}
+
+type VersionRef<'a> = Version<&'a dyn Execution, &'a Proof>;
+
+impl<'a> VersionRef<'a> {
+    fn parts(&self) -> (&'a AtomicRevision, &'a OriginAndExtra) {
+        match *self {
+            Version::Full(memo) => {
+                let header = memo.header();
+                (&header.verified_at, &header.revisions.origin_and_extra)
+            }
+            Version::Proof(proof) => (&proof.verified_at, &proof.origin),
+        }
+    }
+
+    fn origin(&self) -> QueryOriginRef<'a> {
+        self.parts().1.origin()
+    }
+}
+
+struct Retained {
+    key: DatabaseKeyIndex,
+    memo: Version<Arc<dyn Execution>, Proof>,
     live: bool,
 }
 
+impl Retained {
+    fn version(&self) -> VersionRef<'_> {
+        match &self.memo {
+            Version::Full(memo) => Version::Full(memo.as_ref()),
+            Version::Proof(proof) => Version::Proof(proof),
+        }
+    }
+
+    fn retain_live(&mut self) -> bool {
+        if let Version::Full(memo) = &mut self.memo {
+            let Some(memo) = Arc::get_mut(memo) else {
+                // Assigned leaves can be reached only via logical outputs.
+                // Their ordinary slots own their payload and cannot evict it.
+                debug_assert!(
+                    self.live || matches!(memo.header().origin(), QueryOriginRef::Assigned(_))
+                );
+                return true;
+            };
+            if self.live {
+                let header = memo.header_mut();
+                self.memo = Version::Proof(Proof {
+                    verified_at: AtomicRevision::from(header.verified_at.load()),
+                    origin: std::mem::replace(
+                        &mut header.revisions.origin_and_extra,
+                        QueryRevisions::empty().origin_and_extra,
+                    ),
+                });
+            }
+        }
+        self.live
+    }
+}
+
 impl State {
+    fn next(&self) -> u32 {
+        u32::try_from(self.entries.len())
+            .ok()
+            .and_then(|n| self.base.checked_add(n))
+            .expect("exhausted cycle version IDs")
+    }
+
+    fn entry(&self, id: VersionId) -> &Entry {
+        &self.entries[(id.0 - self.base) as usize]
+    }
+
     fn detach(&mut self, key: DatabaseKeyIndex) {
         if let Some(owner) = self.owners.remove(&key)
             && let Some(children) = self.children.get_mut(&owner)
@@ -249,8 +325,9 @@ impl VersionStore {
             return Vec::new();
         }
         let mut live = FxHashSet::default();
-        for e in state.entries.values() {
-            for (_, id) in e.memo.header().revisions.tracked_struct_ids() {
+        debug_assert!(state.entries.is_empty());
+        for e in self.retained.values() {
+            for (_, id) in e.version().parts().1.tracked_struct_ids() {
                 live.insert(*id);
             }
         }
@@ -281,20 +358,10 @@ impl VersionStore {
         working: Working,
         owner: Option<DatabaseKeyIndex>,
     ) -> Arc<ActiveVersion> {
-        state.next = state
-            .next
-            .checked_add(1)
-            .expect("exhausted cycle version IDs");
-        let id = VersionId(state.next);
+        let id = VersionId(state.next());
+        assert!(id.0 < u32::MAX, "exhausted cycle version IDs");
         let active = Arc::new(ActiveVersion { id, working });
-        state.entries.insert(
-            id,
-            Entry {
-                key,
-                memo,
-                live: false,
-            },
-        );
+        state.entries.push(Entry { key, memo });
         state.seeds.remove(&key);
         state.private.insert(key, active.clone());
         if let Some(owner) = owner {
@@ -306,8 +373,12 @@ impl VersionStore {
         active
     }
 
-    pub(super) fn get(&self, id: VersionId) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
+    fn get(&self, id: VersionId) -> Option<(DatabaseKeyIndex, VersionRef<'_>)> {
+        if let Some(entry) = self.retained.get(&id) {
+            return Some((entry.key, entry.version()));
+        }
         self.get_locked(&self.state.lock(), id)
+            .map(|(key, memo)| (key, Version::Full(memo)))
     }
 
     fn get_locked(
@@ -315,7 +386,7 @@ impl VersionStore {
         state: &State,
         id: VersionId,
     ) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
-        let entry = state.entries.get(&id)?;
+        let entry = state.entries.get(id.0.checked_sub(state.base)? as usize)?;
         // SAFETY: The store owns a strong reference to the allocation until
         // collect(&mut self) or drop. IDs are never reused.
         Some((entry.key, unsafe { &*Arc::as_ptr(&entry.memo) }))
@@ -450,7 +521,7 @@ impl VersionStore {
             // Follow exact reads to the latest execution of each member.
             // Crossing to an older round would publish dropped participants.
             while let Some(id) = todo.pop() {
-                let entry = &state.entries[&id];
+                let entry = state.entry(id);
                 if members.get(&entry.key) != Some(&id) {
                     continue;
                 }
@@ -462,7 +533,7 @@ impl VersionStore {
                     } else if edge.kind() == crate::zalsa_local::QueryEdgeKind::Output
                         && let Some(&child) = members.get(&edge.key())
                         && matches!(
-                            state.entries[&child].memo.header().origin(),
+                            state.entry(child).memo.header().origin(),
                             QueryOriginRef::Assigned(_)
                         )
                     {
@@ -528,6 +599,21 @@ impl VersionStore {
         self.discard_private();
         let state = self.state.get_mut();
         state.seeds.clear();
+        let base = state.base;
+        state.base = state.next();
+        for (i, entry) in std::mem::take(&mut state.entries).into_iter().enumerate() {
+            self.retained.insert(
+                VersionId(base + i as u32),
+                Retained {
+                    key: entry.key,
+                    memo: Version::Full(entry.memo),
+                    live: false,
+                },
+            );
+        }
+        for entry in self.retained.values_mut() {
+            entry.live = false;
+        }
         let mut todo = Vec::new();
         state.commits.retain(|weak| {
             if let Some(commit) = weak.upgrade() {
@@ -538,12 +624,11 @@ impl VersionStore {
             }
         });
         while let Some(id) = todo.pop() {
-            let entry = state.entries.get_mut(&id).unwrap();
+            let entry = self.retained.get_mut(&id).unwrap();
             if !std::mem::replace(&mut entry.live, true) {
                 todo.extend(
                     entry
-                        .memo
-                        .header()
+                        .version()
                         .origin()
                         .edges()
                         .iter()
@@ -551,22 +636,7 @@ impl VersionStore {
                 );
             }
         }
-        state.entries.retain(|_, entry| {
-            let live = std::mem::take(&mut entry.live);
-            if let Some(memo) = Arc::get_mut(&mut entry.memo) {
-                if live {
-                    memo.evict();
-                }
-                live
-            } else {
-                // Ordinary slots own their payload. Assigned leaves can be
-                // reached only via a logical output and are never LRU-evicted.
-                debug_assert!(
-                    live || matches!(entry.memo.header().origin(), QueryOriginRef::Assigned(_))
-                );
-                true
-            }
-        });
+        self.retained.retain(|_, entry| entry.retain_live());
     }
 
     /// Count each retained execution once, even if several publications
@@ -574,8 +644,20 @@ impl VersionStore {
     /// result and its heap-size callback.
     #[cfg(feature = "salsa_unstable")]
     pub(crate) fn visit_metadata_sizes(&self, mut visit: impl FnMut(DatabaseKeyIndex, usize)) {
-        for entry in self.state.lock().entries.values() {
-            let bytes = size_of::<(VersionId, Entry)>()
+        for entry in self.retained.values() {
+            let payload = match &entry.memo {
+                Version::Full(memo) => size_of_val(memo.as_ref()),
+                Version::Proof(_) => 0,
+            };
+            visit(
+                entry.key,
+                size_of::<(VersionId, Retained)>()
+                    + payload
+                    + entry.version().parts().1.allocation_size(),
+            );
+        }
+        for entry in &self.state.lock().entries {
+            let bytes = size_of::<Entry>()
                 + size_of_val(entry.memo.as_ref())
                 + entry.memo.header().revisions.allocation_size();
             visit(entry.key, bytes);
@@ -599,18 +681,18 @@ impl VersionStore {
                 let Some((key, memo)) = self.get(id) else {
                     return false;
                 };
-                let header = memo.header();
-                let since = header.verified_at.load();
+                let (verified_at, origin) = memo.parts();
+                let since = verified_at.load();
                 if since != now {
-                    match header.origin() {
+                    match origin.origin() {
                         QueryOriginRef::Derived(edges) => {
-                            stack.push((key, header, since, edges.iter()))
+                            stack.push((key, verified_at, since, edges.iter()))
                         }
                         _ => return false,
                     }
                 }
             }
-            let Some((key, header, since, edges)) = stack.last_mut() else {
+            let Some((key, verified_at, since, edges)) = stack.last_mut() else {
                 return true;
             };
             if let Some(edge) = edges.next() {
@@ -626,7 +708,7 @@ impl VersionStore {
                     return false;
                 }
             } else {
-                header.verified_at.store(now);
+                verified_at.store(now);
                 stack.pop();
             }
         }
@@ -655,8 +737,7 @@ impl MemoHeader {
                 if visited.insert(id) {
                     let (_, memo) = zalsa.versions.get(id).unwrap();
                     todo.extend(
-                        memo.header()
-                            .origin()
+                        memo.origin()
                             .edges()
                             .iter()
                             .rev()
@@ -714,7 +795,7 @@ mod tests {
                 let (&key, second) = state.private.iter().next().unwrap();
                 (key, second.id)
             };
-            let reads = |id| store.get(id).unwrap().1.header().origin().edges().iter();
+            let reads = |id| store.get(id).unwrap().1.origin().edges().iter();
             let first = reads(second).find_map(QueryEdge::version).unwrap();
             let field = |id| reads(id).find(|e| e.version().is_none()).unwrap();
             assert_ne!(field(first), field(second));
@@ -758,7 +839,7 @@ mod tests {
         );
         let borrowed = zalsa.versions.get(first).unwrap().1;
         assert_eq!(a(&db, input), 2);
-        assert!(borrowed.has_payload());
+        assert!(matches!(borrowed, Version::Full(_)));
         db.trigger_lru_eviction();
         assert!(db.zalsa().versions.get(first).is_none());
         assert!(db.zalsa().versions.get(second).is_none());
@@ -770,13 +851,13 @@ mod tests {
         let input = Input::new(&db, 1, 1);
         assert_eq!(head(&db, input), 1);
         let revision = db.zalsa().current_revision();
-        let next = db.zalsa().versions.state.lock().next;
+        let next = db.zalsa().versions.state.lock().next();
         for _ in 0..=u8::MAX {
             db.trigger_cancellation();
         }
         assert_eq!(db.zalsa().current_revision(), revision);
         assert_eq!(participant(&db, input), 1);
-        assert_eq!(db.zalsa().versions.state.lock().next, next);
+        assert_eq!(db.zalsa().versions.state.lock().next(), next);
     }
 
     #[test]
@@ -798,10 +879,16 @@ mod tests {
         let decision = publication.decision();
         assert_eq!(selected, decision);
         assert_ne!(selected, second);
-        assert!(zalsa.versions.get(first).unwrap().1.has_payload());
+        assert!(matches!(
+            zalsa.versions.get(first).unwrap().1,
+            Version::Full(_)
+        ));
         input.set_late(&mut db).to(3);
         let zalsa = db.zalsa();
-        assert!(!zalsa.versions.get(first).unwrap().1.has_payload());
+        assert!(matches!(
+            zalsa.versions.get(first).unwrap().1,
+            Version::Proof(_)
+        ));
         let raw = (&db as &dyn Database).into();
         assert!(zalsa.versions.verify(raw, zalsa, first));
         assert!(!zalsa.versions.verify(raw, zalsa, second));
@@ -835,7 +922,8 @@ mod tests {
             let mut runs = state
                 .entries
                 .iter()
-                .map(|(id, e)| (*id, e.key))
+                .enumerate()
+                .map(|(i, e)| (VersionId(state.base + i as u32), e.key))
                 .collect::<Vec<_>>();
             runs.sort_by_key(|(id, _)| id.0);
             runs
@@ -848,7 +936,6 @@ mod tests {
                 .get(id)
                 .unwrap()
                 .1
-                .header()
                 .origin()
                 .edges()
                 .iter()

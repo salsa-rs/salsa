@@ -753,10 +753,7 @@ impl QueryRevisions {
 
     /// Returns the ids of the tracked structs created when running this query.
     pub fn tracked_struct_ids(&self) -> &[(Identity, Id)] {
-        self.extra()
-            .filter(|extra| !extra.transferred.load(Ordering::Acquire))
-            .map(|extra| &*extra.tracked_struct_ids)
-            .unwrap_or_default()
+        self.origin_and_extra.tracked_struct_ids()
     }
 
     /// Returns a mutable reference to the `IdentityMap` for this query, or `None` if the map is empty.
@@ -945,6 +942,13 @@ where
 }
 
 impl OriginAndExtra {
+    pub(crate) fn tracked_struct_ids(&self) -> &[(Identity, Id)] {
+        self.extra()
+            .filter(|extra| !extra.transferred.load(Ordering::Acquire))
+            .map(|extra| &*extra.tracked_struct_ids)
+            .unwrap_or_default()
+    }
+
     #[inline]
     pub(crate) fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
@@ -1133,7 +1137,7 @@ impl OriginAndExtra {
         matches!(self.tag.origin().kind(), QueryOriginKind::DerivedUntracked)
     }
 
-    const fn origin(&self) -> QueryOriginRef<'_> {
+    pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
         let tag = self.tag.origin();
         match tag.kind() {
             QueryOriginKind::Assigned => {
@@ -1203,7 +1207,7 @@ impl OriginAndExtra {
     }
 
     #[cfg(any(test, feature = "salsa_unstable"))]
-    fn allocation_size(&self) -> usize {
+    pub(crate) fn allocation_size(&self) -> usize {
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
             (OriginAndExtraLayout::WithoutExtra, QueryOriginKind::Assigned, _) => 0,
