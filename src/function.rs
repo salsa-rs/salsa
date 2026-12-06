@@ -36,6 +36,7 @@ mod maybe_changed_after;
 mod memo;
 mod specify;
 mod sync;
+pub(crate) mod versions;
 
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;

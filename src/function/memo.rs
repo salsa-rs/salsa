@@ -92,6 +92,7 @@ impl<C: Configuration> IngredientImpl<C> {
             if memo.header.can_evict_value() {
                 // Set the memo value to `None`.
                 memo.value = None;
+                memo.header.revisions.evict_publication();
             }
         };
 
@@ -342,28 +343,31 @@ impl<C: Configuration> Memo<C> {
     }
 
     pub(super) fn value(&self) -> Option<&C::Output<'_>> {
-        self.value.as_ref().map(|value| {
-            // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
-            // bounded by the borrow of this memo.
-            unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) }
-        })
+        self.value
+            .as_ref()
+            .map(|value| {
+                // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
+                // bounded by the borrow of this memo.
+                unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) }
+            })
+            .or_else(|| self.header.revisions.publication()?.value::<C>())
     }
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        self.value().is_some() && !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
-        self.header.tracing_debug(self.value.is_some())
+        self.header.tracing_debug(self.value().is_some())
     }
 }
 
 impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
     fn has_value(&self) -> bool {
-        self.value.is_some()
+        self.value().is_some()
     }
 
     fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {

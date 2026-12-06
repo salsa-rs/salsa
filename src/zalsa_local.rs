@@ -454,6 +454,56 @@ pub(crate) struct QueryRevisions {
     pub(super) verified_final: AtomicBool,
 }
 
+use crate::function::versions::{Publication, Selection, VersionId};
+
+impl QueryRevisions {
+    pub(crate) fn version(&self) -> Option<VersionId> {
+        match self.extra()?.selection.as_deref()? {
+            Selection::Private(id) => Some(*id),
+            Selection::Published(_) => None,
+        }
+    }
+
+    pub(crate) fn publication(&self) -> Option<&Publication> {
+        match self.extra()?.selection.as_deref()? {
+            Selection::Published(p) => Some(p),
+            Selection::Private(_) => None,
+        }
+    }
+
+    pub(crate) fn evict_publication(&mut self) {
+        if let Some(Selection::Published(p)) = self
+            .origin_and_extra
+            .extra_mut()
+            .and_then(|e| e.selection.as_deref_mut())
+        {
+            p.evict();
+        }
+    }
+
+    pub(crate) fn set_selection(&mut self, selection: Selection) {
+        self.origin_and_extra.get_or_insert_extra().selection = Some(Box::new(selection));
+    }
+
+    pub(crate) fn for_publication(&self, decision: &Self, publication: Publication) -> Self {
+        let mut extra = QueryRevisionsExtraInner::empty();
+        extra
+            .tracked_struct_ids
+            .extend_from_slice(self.tracked_struct_ids());
+        extra.selection = Some(Box::new(Selection::Published(publication)));
+        let outputs: Vec<_> = self.origin().edges().iter_outputs().collect();
+        let origin_and_extra = match self.origin() {
+            QueryOriginRef::Assigned(owner) => OriginAndExtra::assigned_with_extra(owner, extra),
+            _ => OriginAndExtra::derived(outputs.into_iter(), QueryRevisionsExtra(Some(extra))),
+        };
+        Self {
+            origin_and_extra,
+            durability: self.durability.min(decision.durability),
+            ..Self::empty()
+        }
+    }
+}
+
 impl QueryRevisions {
     /// Returns the semantic origin of this query.
     #[inline]
@@ -552,6 +602,7 @@ impl QueryRevisionsExtra {
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
+                selection: None,
             })
         };
 
@@ -561,6 +612,8 @@ impl QueryRevisionsExtra {
 
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    selection: Option<Box<Selection>>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -616,6 +669,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads: empty_cycle_heads().clone(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
+            selection: None,
         }
     }
 
@@ -628,6 +682,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads,
             iteration: _,
             cycle_converged: _,
+            selection: _,
         } = self;
 
         #[cfg(feature = "accumulator")]
@@ -683,7 +738,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 8 } else { 4 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -1592,6 +1647,20 @@ pub struct QueryEdge {
 const _: [(); std::mem::size_of::<QueryEdge>()] = [(); 12];
 
 impl QueryEdge {
+    // Id encodes index+1 in a NonZeroU32. Its impossible index
+    // distinguishes a database-local version address, even in packed edges.
+    pub(crate) fn exact(id: VersionId) -> Self {
+        Self {
+            index: u32::MAX,
+            generation: id.0,
+            ingredient: IngredientIndex::new(0),
+        }
+    }
+
+    pub(crate) fn version(self) -> Option<VersionId> {
+        (self.index == u32::MAX).then_some(VersionId(self.generation))
+    }
+
     /// Create an input query edge with the given index.
     pub const fn input(key: DatabaseKeyIndex) -> QueryEdge {
         let id = key.key_index();
@@ -1630,6 +1699,7 @@ impl QueryEdge {
     }
 
     const fn id(self) -> Id {
+        assert!(self.index != u32::MAX);
         // SAFETY: `index` came from a valid `Id` in `QueryEdge::input`.
         unsafe { Id::from_index(self.index) }.with_generation(self.generation)
     }
@@ -1646,13 +1716,20 @@ impl std::hash::Hash for QueryEdge {
         // advancing the generation replaces the previous identity. If this assumption is ever
         // violated, `Eq` still compares the generation, so omitting it here only causes a hash
         // collision. The ingredient's tag bit includes the edge kind in the hash.
-        state.write_u32(index);
+        state.write_u32(if index == u32::MAX {
+            self.generation
+        } else {
+            index
+        });
         state.write_u32(ingredient.as_u32());
     }
 }
 
 impl std::fmt::Debug for QueryEdge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(version) = self.version() {
+            return fmt::Debug::fmt(&version, f);
+        }
         let mut tuple = match self.kind() {
             QueryEdgeKind::Input => f.debug_tuple("Input"),
             QueryEdgeKind::Output => f.debug_tuple("Output"),
