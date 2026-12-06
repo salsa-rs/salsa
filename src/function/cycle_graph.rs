@@ -20,7 +20,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use thin_vec::ThinVec;
 
 use crate::database::RawDatabase;
-use crate::hash::{FxIndexMap, FxIndexSet};
+use crate::hash::FxIndexSet;
 use crate::revision::AtomicRevision;
 use crate::sync::Mutex;
 use crate::zalsa::Zalsa;
@@ -263,7 +263,36 @@ impl Default for Member {
     }
 }
 
-type Visited = FxIndexMap<*const Record, (Arc<Record>, usize)>;
+/// Keep one owning pointer and cursor per record, in discovery order.
+/// The index only stores positions into this vector.
+#[derive(Default)]
+struct Visited {
+    records: Vec<(Arc<Record>, usize)>,
+    positions: hashbrown::HashTable<usize>,
+}
+
+impl Visited {
+    fn find(&self, record: &Arc<Record>) -> Option<usize> {
+        self.positions
+            .find(crate::hash::hash(&Arc::as_ptr(record)), |&i| {
+                Arc::ptr_eq(&self.records[i].0, record)
+            })
+            .copied()
+    }
+
+    fn insert(&mut self, record: Arc<Record>) -> usize {
+        if let Some(index) = self.find(&record) {
+            return index;
+        }
+        let index = self.records.len();
+        self.positions
+            .insert_unique(crate::hash::hash(&Arc::as_ptr(&record)), index, |&i| {
+                crate::hash::hash(&Arc::as_ptr(&self.records[i].0))
+            });
+        self.records.push((record, 0));
+        index
+    }
+}
 
 impl Member {
     pub(crate) fn mark_panic_member(&self) {
@@ -358,7 +387,7 @@ impl Member {
             // ordinary key. If this traversal already includes its exact
             // published history, it will check that history's suffix too.
             // Claiming the key again here can create a validation cycle.
-            if visited.len() > 1
+            if visited.records.len() > 1
                 && let Some(memo) = zalsa
                     .lookup_ingredient(key.ingredient_index())
                     .as_function()
@@ -366,7 +395,7 @@ impl Member {
                 && let Some(member) = memo.header().revisions.cycle_member()
                 && member.published()
                 && memo.header().revisions.changed_at <= previous
-                && visited.contains_key(&Arc::as_ptr(&member.0))
+                && visited.find(&member.0).is_some()
             {
                 return true;
             }
@@ -407,14 +436,14 @@ impl Member {
 
         // Each worker keeps its tentative results private until the complete
         // graph succeeds. No locks are held while following an edge.
-        let mut visited = FxIndexMap::default();
-        visited.insert(Arc::as_ptr(&self.0), (self.0.clone(), 0usize));
+        let mut visited = Visited::default();
+        visited.insert(self.0.clone());
         let result = Self::visit_graph(&mut visited, now, visit);
         // A prefix can have been explored in full before a late input
         // changes. Other members could otherwise repeat the same prefix
         // under each of their claims. On failure, conservatively
         // invalidate the histories whose reads we already examined.
-        for (record, cursor) in visited.into_values() {
+        for (record, cursor) in visited.records {
             if result {
                 record.verified_at.store(now);
             } else if cursor > 0 {
@@ -436,11 +465,11 @@ impl Member {
         // here might visit an interned key before its creator is validated.
         // Once the observed prefixes have passed, check the remaining reads
         // of all visited members, including the ones after the back edge.
-        while next < visited.len() {
-            stack.push((next, visited[next].0.reads().len()));
+        while next < visited.records.len() {
+            stack.push((next, visited.records[next].0.reads().len()));
             next += 1;
             while let Some(&(index, limit)) = stack.last() {
-                let (record, cursor) = &mut visited[index];
+                let (record, cursor) = &mut visited.records[index];
                 if *cursor >= limit {
                     stack.pop();
                     continue;
@@ -461,10 +490,8 @@ impl Member {
                         if child.failed_at.load() == now {
                             return false;
                         }
-                        let entry = visited.entry(Arc::as_ptr(&child));
-                        let index = entry.index();
-                        let (_, cursor) = entry.or_insert_with(|| (child, 0));
-                        if *cursor < limit {
+                        let index = visited.insert(child);
+                        if visited.records[index].1 < limit {
                             stack.push((index, limit));
                         }
                     }
