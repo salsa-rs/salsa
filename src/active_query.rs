@@ -253,6 +253,7 @@ impl ActiveQuery {
         }
     }
 
+    #[inline]
     fn prepare_completion(
         &mut self,
         iteration: IterationStamp,
@@ -274,7 +275,11 @@ impl ActiveQuery {
             accumulated_inputs,
         } = self;
 
-        iteration_reads.clear();
+        // Cycle completion detaches these reads before preparing the frame.
+        // Keep releasing any leftover headers off the ordinary completion path.
+        if !iteration_reads.is_empty() {
+            clear_iteration_reads(iteration_reads);
+        }
         disambiguator_map.clear();
 
         #[cfg(feature = "accumulator")]
@@ -558,6 +563,11 @@ impl QueryCompletion {
             stale_tracked_structs: self.stale_tracked_structs,
         }
     }
+}
+
+#[cold]
+fn clear_iteration_reads(reads: &mut thin_vec::ThinVec<IterationRead>) {
+    reads.clear();
 }
 
 /// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
