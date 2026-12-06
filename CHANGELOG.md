@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.8](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.7...salsa-v0.28.8) - 2026-12-06
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Fixed
+
+- key LRU entries by slot so reused slots don't evict live memos ([#1467](https://github.com/salsa-rs/salsa/pull/1467))
+- reject memo insertion at an unregistered query index ([#1456](https://github.com/salsa-rs/salsa/pull/1456))
+
+### Other
+
+- simplify cycle head validation within a fixpoint iteration ([#1479](https://github.com/salsa-rs/salsa/pull/1479))
+- skip the duplicate cycle check for transferred queries ([#1478](https://github.com/salsa-rs/salsa/pull/1478))
+- skip collecting an empty set in `diff_outputs` ([#1477](https://github.com/salsa-rs/salsa/pull/1477))
+- reuse the memo slot in `maybe_changed_after` ([#1476](https://github.com/salsa-rs/salsa/pull/1476))
+- share accumulator propagation between execution and validation ([#1475](https://github.com/salsa-rs/salsa/pull/1475))
+- pass `&QueryRevisions` through to `add_read` ([#1473](https://github.com/salsa-rs/salsa/pull/1473))
+- fix typos in the database plumbing chapter ([#1466](https://github.com/salsa-rs/salsa/pull/1466))
+- Make `salsa-macro*` requirements exact ([#1463](https://github.com/salsa-rs/salsa/pull/1463))
+- store the first memo pointer inline in the memo table ([#1430](https://github.com/salsa-rs/salsa/pull/1430))
+- skip ingredient lookups for identity fields on tracked structs ([#1459](https://github.com/salsa-rs/salsa/pull/1459))
+- skip ingredient lookups when reading interned fields ([#1457](https://github.com/salsa-rs/salsa/pull/1457))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.6...salsa-v0.28.7) - 2026-11-28
 
 ### Added
