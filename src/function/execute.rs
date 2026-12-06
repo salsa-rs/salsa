@@ -5,12 +5,12 @@ use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, Provisiona
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
-use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
+use crate::hash::FxIndexMap;
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
 use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
+use crate::zalsa_local::{ActiveQueryGuard, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
@@ -79,6 +79,23 @@ where
             }
         };
 
+        if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Panic
+            && let Some(member) = completed_query.revisions.cycle_member()
+        {
+            member.mark_panic_member();
+        }
+        if let Some(old) = opt_old_memo
+            && (completed_query.revisions.cycle_member().is_some()
+                || old.header.revisions.cycle_member().is_some())
+        {
+            // A different entry point can skip a previous read. Keep the stamp
+            // monotonic without forcing a change at the current revision.
+            completed_query.revisions.changed_at = completed_query
+                .revisions
+                .changed_at
+                .max(old.header.revisions.changed_at);
+        }
+
         if let Some(old_memo) = opt_old_memo {
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
@@ -112,6 +129,11 @@ where
             memo_ingredient_index,
         );
 
+        if !memo.header.may_be_provisional()
+            && let Some(m) = memo.header.revisions.cycle_member()
+        {
+            m.publish();
+        }
         if claim_guard.complete() {
             None
         } else {
@@ -161,6 +183,36 @@ where
                     }
 
                     iteration = previous_iteration.iteration;
+
+                    // Validation can leave a nested head behind when the
+                    // enclosing solve completes without using it again.
+                    // Its participants observed the old seed. Advance their
+                    // stamp before using its result in a new solve.
+                    if previous_iteration.reuse_as_provisional
+                        && old_memo
+                            .header
+                            .cycle_heads()
+                            .iter_not_eq(database_key_index)
+                            .any(|head| {
+                                let key = head.database_key_index;
+                                let function = zalsa
+                                    .lookup_ingredient(key.ingredient_index())
+                                    .as_function()
+                                    .unwrap();
+                                matches!(
+                                    function.provisional_status(zalsa, key.key_index()),
+                                    Some(ProvisionalStatus::Final { .. })
+                                )
+                            })
+                    {
+                        iteration = iteration
+                            .increment_iteration()
+                            .expect("too many cycle iterations");
+                        old_memo
+                            .header
+                            .revisions
+                            .set_iteration_count(database_key_index, iteration);
+                    }
                 }
                 None => opt_old_memo = None,
             }
@@ -243,6 +295,7 @@ where
                 memo
             });
 
+            active_query.continue_member(&last_provisional_memo.header.revisions);
             let last_provisional_value = last_provisional_memo.value();
 
             let last_provisional_value = last_provisional_value.expect(
@@ -651,7 +704,6 @@ fn collect_all_cycle_heads(
             return (IterationStamp::default(), true);
         }
 
-        let mut max_iteration = IterationStamp::default();
         let mut depends_on_self = false;
 
         let function = zalsa
@@ -677,7 +729,15 @@ fn collect_all_cycle_heads(
         // A query should only ever depend on other heads that are provisional.
         // If this invariant is violated, it means that this query participates in a cycle,
         // but it wasn't executed in the last iteration of said cycle.
-        assert!(provisional_status.is_provisional());
+        // An earlier round may have recorded a lower stamp, so advance
+        // the entire run from at least this head's live iteration number.
+        let ProvisionalStatus::Provisional {
+            iteration: mut max_iteration,
+            ..
+        } = provisional_status
+        else {
+            panic!("expected a provisional cycle head");
+        };
 
         for (head, known_head) in provisional_status.cycle_heads().left_join(query_heads) {
             let iteration = head.iteration.load();
@@ -689,12 +749,12 @@ fn collect_all_cycle_heads(
 
             let key = head.database_key_index;
             match missing_heads.entry(key) {
-                Entry::Occupied(entry) => {
-                    assert_eq!(
-                        *entry.get(),
-                        iteration,
-                        "different iterations for cycle head {key:?}"
-                    );
+                Entry::Occupied(mut entry) => {
+                    // Different nested heads may have carried this
+                    // transitive head across different rounds. Keep
+                    // the earliest stamp: if it is stale, the run
+                    // still requires a new round before publication.
+                    *entry.get_mut() = (*entry.get()).min(iteration);
                     continue;
                 }
                 Entry::Vacant(entry) => {
@@ -747,7 +807,6 @@ fn complete_cycle_participant(
     // from claiming this query (all cycle heads are potential entry points to the same cycle),
     // which would result in them competing for the same locks (we want the locks to converge to a single cycle head).
     claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
-    let zalsa = claim_guard.zalsa();
 
     let database_key_index = active_query.database_key_index;
     let iteration = iteration.increment_iteration().unwrap_or_else(|| {
@@ -755,7 +814,7 @@ fn complete_cycle_participant(
         panic!("{database_key_index:?}: execute: too many cycle iterations")
     });
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query = complete_cycle_query(active_query, iteration);
 
     *completed_query.revisions.verified_final.get_mut() = false;
     completed_query
@@ -783,7 +842,29 @@ fn try_complete_cycle_head(
     let me = active_query.database_key_index;
     let zalsa = claim_guard.zalsa();
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    // A cross-thread cycle can observe a nested head's seed without
+    // observing its execution. Deciding convergence reads the latest
+    // execution of that head, which can have further inputs. Link to
+    // those reads, but don't promote the nested execution unless the
+    // body actually used its result in the final round.
+    let mut nested_converged = true;
+    if outer_cycle.is_none() {
+        for head in cycle_heads.iter_not_eq(me) {
+            let key = head.database_key_index;
+            let function = zalsa
+                .lookup_ingredient(key.ingredient_index())
+                .as_function()
+                .unwrap();
+            if let Some(memo) = function.memo(zalsa, key.key_index()) {
+                let revisions = &memo.header().revisions;
+                nested_converged &= memo.header().cycle_converged()
+                    && revisions.iteration() == head.iteration.load();
+                active_query.report_nested_head_read(revisions);
+            }
+        }
+    }
+
+    let mut completed_query = complete_cycle_query(active_query, iteration);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
     // to ensure the reduced durability and changed propagates to all queries depending on this head.
@@ -793,7 +874,21 @@ fn try_complete_cycle_head(
         && last_provisional_revisions.is_derived_untracked()
             == completed_query.revisions.is_derived_untracked();
 
-    let this_converged = value_converged && metadata_converged;
+    // When validation starts a nested cycle, the first execution of the
+    // outer head can omit that cycle. Its next execution can encounter
+    // the same inner stamp again, and reuse a participant that read the
+    // earlier provisional value. Keep the inner head unconverged until
+    // a full iteration has advanced its participants to a fresh stamp.
+    let this_converged = value_converged
+        && metadata_converged
+        && !last_provisional_revisions.reenters_unconverged_iteration()
+        && cycle_heads
+            .iter()
+            .find(|h| h.database_key_index == me)
+            .unwrap()
+            .iteration
+            .load()
+            == last_provisional_revisions.iteration();
 
     if let Some(outer_cycle) = outer_cycle {
         tracing::info!(
@@ -818,42 +913,13 @@ fn try_complete_cycle_head(
 
     // This is the outermost cycle, drive the cycle forward:
     // ..test if all inner cycles have converged as well.
-    let converged = this_converged
-        && cycle_heads.iter_not_eq(me).all(|head| {
-            let database_key_index = head.database_key_index;
-            let function = zalsa
-                .lookup_ingredient(database_key_index.ingredient_index())
-                .as_function()
-                .expect("cycle heads must be function ingredients");
-
-            let converged = function
-                .memo(zalsa, database_key_index.key_index())
-                .is_none_or(|memo| memo.header().cycle_converged());
-
-            if !converged {
-                tracing::debug!("inner cycle {database_key_index:?} has not converged",);
-            }
-
-            converged
-        });
+    let converged = this_converged && nested_converged;
 
     if converged {
         tracing::debug!(
             "{me:?}: execute: fixpoint iteration has a final value after {max_iteration:?} iterations",
             max_iteration = max_iteration.iteration()
         );
-
-        // Set the nested cycles as verified. This is necessary because
-        // `validate_provisional` doesn't follow cycle heads recursively (and the memos now depend on all cycle heads).
-        for head in cycle_heads.iter_not_eq(me) {
-            let function = zalsa
-                .lookup_ingredient(head.database_key_index.ingredient_index())
-                .as_function()
-                .expect("cycle heads must be function ingredients");
-            if let Some(memo) = function.memo(zalsa, head.database_key_index.key_index()) {
-                memo.header().finalize_cycle_head();
-            }
-        }
 
         *completed_query.revisions.verified_final.get_mut() = true;
 
@@ -921,35 +987,12 @@ fn assert_no_new_cycle_heads(
     }
 }
 
-thread_local! {
-    /// Pool the `seen` and `flattened` sets for reuse on the same thread.
-    ///
-    /// Benchmarks showed that repeatedly allocating and regrowing those sets is expensive.
-    static FLATTEN_MAPS: std::cell::Cell<Option<(FxIndexSet<QueryEdge>, FxHashSet<DatabaseKeyIndex>)>> = const { std::cell::Cell::new(None) };
-}
-
 pub(super) fn complete_cycle_query(
-    zalsa: &Zalsa,
     active_query: ActiveQueryGuard<'_>,
     iteration: IterationStamp,
 ) -> CompletedQuery {
-    let (mut flattened, mut seen) = FLATTEN_MAPS.take().unwrap_or_default();
-
-    debug_assert!(flattened.is_empty());
-    debug_assert!(seen.is_empty());
-
-    let detached_query = active_query.detach();
-    flattened.reserve(detached_query.input_outputs().len());
-    flatten_cycle_dependencies(
-        zalsa,
-        detached_query.input_outputs(),
-        &mut flattened,
-        &mut seen,
-    );
-
-    seen.clear();
-    let completion = detached_query.pop_completion(iteration, true);
-    let completed_query = completion.finish(&mut flattened);
+    active_query.ensure_cycle_member();
+    let completed_query = active_query.pop(iteration);
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query
@@ -959,39 +1002,5 @@ pub(super) fn complete_cycle_query(
             .is_empty(),
         "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
     );
-    FLATTEN_MAPS.set(Some((flattened, seen)));
     completed_query
-}
-
-/// Flattens the dependencies of `head` so that `head`'s origin only depends on finalized queries,
-/// or salsa structs (input, tracked, interned).
-fn flatten_cycle_dependencies(
-    zalsa: &Zalsa,
-    direct_input_outputs: &FxIndexSet<QueryEdge>,
-    flattened: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    // Don't insert the key of `head` here. This is important to ensure that we copy over the
-    // dependencies from this memo in the previous iteration.
-    // e.g. if we have `a2 -> b2 -> a1`, we need to copy over `a`'s dependencies from iteration 1.
-    for edge in direct_input_outputs.iter().copied() {
-        match edge.kind() {
-            QueryEdgeKind::Input => {
-                let input = edge.key();
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened,
-                    seen,
-                );
-            }
-
-            QueryEdgeKind::Output => {
-                // Unlike `ingredient.collect_flattened_cycle_inputs`, carry over outputs
-                // created by the query head because those are owned by this query.
-                flattened.insert(edge);
-            }
-        }
-    }
 }

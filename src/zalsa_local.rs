@@ -1,5 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -17,11 +17,10 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
-};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
+use crate::function::cycle_graph::Member;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
@@ -48,6 +47,7 @@ pub struct ZalsaLocal {
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
+    verifying_run: Cell<bool>,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -93,7 +93,23 @@ impl ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
+            verifying_run: Cell::new(false),
         }
+    }
+
+    pub(crate) fn verifying_run(&self) -> bool {
+        self.verifying_run.get()
+    }
+
+    pub(crate) fn verify_run(&self, verify: impl FnOnce() -> bool) -> bool {
+        struct Reset<'a>(&'a Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _reset = Reset(&self.verifying_run, self.verifying_run.replace(true));
+        verify()
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
@@ -515,6 +531,10 @@ impl QueryRevisions {
 pub(crate) struct QueryRevisionsExtra(Option<QueryRevisionsExtraInner>);
 
 impl QueryRevisionsExtra {
+    pub(crate) fn set_cycle_member(&mut self, member: Member) {
+        self.0.as_mut().unwrap().member = Some(member);
+    }
+
     /// Builds the extra data for a completing query.
     ///
     /// `accumulated` and `cycle_heads` are taken by reference because most queries neither
@@ -552,6 +572,8 @@ impl QueryRevisionsExtra {
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
+                unconverged_iteration: None,
+                member: None,
             })
         };
 
@@ -561,6 +583,8 @@ impl QueryRevisionsExtra {
 
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    member: Option<Member>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -596,6 +620,9 @@ struct QueryRevisionsExtraInner {
     /// which must provide the initial provisional value and decide,
     /// after each iteration, whether the cycle has converged or must
     /// iterate again.
+    // Only finalized memos are persisted. Their former heads belong to the
+    // source database's execution and have finished before deserialization.
+    #[cfg_attr(feature = "persistence", serde(skip_deserializing))]
     cycle_heads: CycleHeads,
 
     #[cfg_attr(feature = "persistence", serde(skip))]
@@ -605,6 +632,8 @@ struct QueryRevisionsExtraInner {
     /// This value is always `false` for other queries.
     #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_converged: bool,
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    unconverged_iteration: Option<u8>,
 }
 
 impl QueryRevisionsExtraInner {
@@ -616,6 +645,8 @@ impl QueryRevisionsExtraInner {
             cycle_heads: empty_cycle_heads().clone(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
+            unconverged_iteration: None,
+            member: None,
         }
     }
 
@@ -628,13 +659,17 @@ impl QueryRevisionsExtraInner {
             cycle_heads,
             iteration: _,
             cycle_converged: _,
+            unconverged_iteration: _,
+            member,
         } = self;
 
         #[cfg(feature = "accumulator")]
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + cycle_heads.allocation_size() + std::mem::size_of_val(tracked_struct_ids.as_slice())
+        b + member.as_ref().map_or(0, Member::allocation_size)
+            + cycle_heads.allocation_size()
+            + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
 
@@ -683,7 +718,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 9 } else { 5 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -734,6 +769,10 @@ impl QueryRevisions {
         }
     }
 
+    pub(crate) fn cycle_member(&self) -> Option<&Member> {
+        self.extra().and_then(|extra| extra.member.as_ref())
+    }
+
     /// Returns a reference to the `CycleHeads` for this query.
     pub(crate) fn cycle_heads(&self) -> &CycleHeads {
         match self.origin_and_extra.extra() {
@@ -756,10 +795,18 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) const fn set_cycle_converged(&mut self, cycle_converged: bool) {
+    pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
         if let Some(extra) = self.origin_and_extra.extra_mut() {
-            extra.cycle_converged = cycle_converged
+            extra.cycle_converged = cycle_converged;
+            extra.unconverged_iteration =
+                (!cycle_converged).then_some(extra.iteration.load().iteration());
         }
+    }
+
+    pub(crate) fn reenters_unconverged_iteration(&self) -> bool {
+        self.extra().is_some_and(|extra| {
+            extra.unconverged_iteration == Some(extra.iteration.load().iteration())
+        })
     }
 
     pub(crate) fn iteration(&self) -> IterationStamp {
@@ -1582,7 +1629,7 @@ impl<H, T: Copy> Drop for SliceWithHeaderBuilder<H, T> {
 pub struct QueryEdge {
     // Store a normalized zero-based index rather than nesting an `Id`, whose index uses a
     // `NonZeroU32(index + 1)` representation. Packed origins unpack many transient
-    // `QueryEdge`s while flattening cycles; keeping the fields split lets that conversion,
+    // `QueryEdge`s during verification. Keeping the fields split lets that conversion,
     // `kind`, `Hash`, and `Eq` operate on the decoded words directly.
     index: u32,
     generation: u32,
@@ -1910,25 +1957,30 @@ impl<'me> ActiveQueryGuard<'me> {
         let tracked_ids = previous.tracked_struct_ids();
 
         self.with_frame_mut(|frame| {
+            frame.continue_member(previous);
             frame.seed_iteration(durability, changed_at, edges, untracked_read, tracked_ids);
         })
     }
 
+    pub(crate) fn ensure_cycle_member(&self) {
+        self.with_frame_mut(ActiveQuery::ensure_cycle_member);
+    }
+
+    pub(crate) fn continue_member(&self, previous: &QueryRevisions) {
+        self.with_frame_mut(|frame| frame.continue_member(previous));
+    }
+
     /// Record a read of the previous result before passing it to a cycle callback.
+    pub(crate) fn report_nested_head_read(&self, previous: &QueryRevisions) {
+        self.with_frame_mut(|frame| frame.add_nested_head_read(previous))
+    }
+
     pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
         self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
 
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
-    }
-
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
     }
 
     /// Invoked when the query has successfully completed execution.
@@ -1951,49 +2003,6 @@ impl<'me> ActiveQueryGuard<'me> {
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
         self.complete(iteration)
-    }
-
-    fn pop_detached_completion(
-        self,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let completion = self.local_state.with_query_stack_mut(move |stack| {
-            stack.pop_detached_completion(
-                self.database_key_index,
-                iteration,
-                detached_input_outputs,
-                force_extra,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-        });
-        std::mem::forget(self);
-        completion
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
-    }
-
-    pub(crate) fn pop_completion(
-        self,
-        iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
-        guard.pop_detached_completion(iteration, input_outputs, force_extra)
     }
 }
 

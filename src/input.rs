@@ -322,17 +322,7 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
         _edge: QueryEdge,
         _serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
-        panic!("nothing should ever depend on an input struct directly")
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
+    ) -> bool {
         panic!("nothing should ever depend on an input struct directly")
     }
 

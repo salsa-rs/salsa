@@ -38,6 +38,14 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
 
+    /// Whether the slot can be accessed while validating the direct reads of
+    /// a cycle. Dependencies that require their producer to run first can be
+    /// deferred until the producer has been validated.
+    #[doc(hidden)]
+    fn ready_for_validation(&self, _zalsa: &Zalsa, _id: Id) -> bool {
+        true
+    }
+
     /// Has the value for `input` in this ingredient changed after `revision`?
     ///
     /// # Safety
@@ -69,7 +77,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         visited_edges: &mut FxHashSet<QueryEdge>,
-    );
+    ) -> bool;
 
     /// Returns the function-specific interface for this ingredient, if any.
     #[doc(hidden)]
@@ -134,24 +142,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn fmt_index(&self, index: Id, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt_index(self.debug_name(), index, fmt)
     }
-    /// Flattens the dependencies of a query with cycle handling that participates in a cycle.
-    ///
-    /// This query recursively walks the dependency graph of `id` and flattens input dependencies
-    /// on provisional queries into `flattened_input_outputs`. Outputs aren't flattened because
-    /// outputs are owned by the creating query and not the cycle head.
-    ///
-    /// Flattening the dependencies is necessary because the memo's dependency graph only captures
-    /// the dependencies from the last iteration. It also ensures that the dependency graph doesn't
-    /// contain any cycles.
-    ///
-    /// See `cycle_dependency_order_different_entry_queries` and `cycle_left_recursive_query`.
-    fn flatten_cycle_head_dependencies(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        seen: &mut FxHashSet<DatabaseKeyIndex>,
-    );
 
     /// What values were accumulated during the creation of the value at `key_index`
     /// (if any).

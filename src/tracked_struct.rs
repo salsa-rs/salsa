@@ -960,7 +960,7 @@ where
         _edge: QueryEdge,
         _serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         // Note that tracked structs are referenced by the identity map, but that
         // only matters if we are serializing the creating query, in which case
         // the dependency edge will be serialized directly.
@@ -968,16 +968,6 @@ where
         // TODO: We could flatten the identity map here if the tracked struct is being
         // persisted, in order to more aggressively preserve the tracked struct IDs if
         // the transitive query is re-executed.
-        panic!("nothing should ever depend on a tracked struct directly")
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        _id: Id,
-        _flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
         panic!("nothing should ever depend on a tracked struct directly")
     }
 

@@ -156,7 +156,13 @@ where
                 true,
             )
         {
-            return Some(old_memo);
+            if slot
+                .get::<Memo<C>>()
+                .is_some_and(|m| std::ptr::eq(m, old_memo))
+            {
+                return Some(old_memo);
+            }
+            return self.execute(db, claim_guard, slot.get());
         }
 
         self.execute(db, claim_guard, opt_old_memo)
@@ -230,7 +236,7 @@ where
                     .map(|memo| memo.header.revisions.iteration())
                     .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
                 // Record reads on the initial memo so every query using the provisional value
-                // inherits them when flattening its dependencies.
+                // can follow the initial member during verification.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
@@ -244,7 +250,7 @@ where
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
+                let revisions = complete_cycle_query(active_query, iteration)
                     .revisions
                     .into_fixpoint_initial(database_key_index, iteration);
                 // The initial memo is replaced without transferring ownership of tracked structs.
