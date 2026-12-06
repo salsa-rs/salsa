@@ -2,7 +2,7 @@
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
 use crate::database::RawDatabase;
-use crate::function::memo::{ErasedMemo, MemoHeader, TryClaimCycleHeadsIter, TryClaimHeadsResult};
+use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
-use crate::{Id, Revision};
+use crate::{Cancelled, Id, Revision};
 
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
@@ -731,30 +731,55 @@ fn validate_same_iteration(
         return on_stack;
     }
 
-    let cycle_heads_iter = TryClaimCycleHeadsIter::new(zalsa, cycle_heads);
+    cycle_heads.iter().all(|head| {
+        let head_database_key = head.database_key_index;
+        let head_key_index = head_database_key.key_index();
+        let function = zalsa
+            .lookup_ingredient(head_database_key.ingredient_index())
+            .as_function()
+            .expect("cycle heads must be function ingredients");
 
-    for cycle_head in cycle_heads_iter {
-        match cycle_head {
-            TryClaimHeadsResult::Cycle {
-                head_iteration,
-                memo_iteration,
-                verified_at: head_verified_at,
-            } => {
-                if head_verified_at != memo_verified_at {
-                    return false;
-                }
-
-                if head_iteration != memo_iteration {
-                    return false;
-                }
-            }
-            _ => {
+        match function
+            .sync_table()
+            .peek_claim(zalsa, head_key_index, Reentrancy::Deny)
+        {
+            ClaimResult::Claimed(()) => return false,
+            ClaimResult::Running(running) => {
+                crate::tracing::trace!("Ingredient {head_database_key:?} is running: {running:?}");
                 return false;
             }
+            ClaimResult::Cycle { .. } => {
+                // Waiting for this head would form a cycle, so this query participates in it.
+                crate::tracing::trace!("Waiting for {head_database_key:?} results in a cycle");
+            }
         }
-    }
 
-    true
+        match function
+            .provisional_status(zalsa, head_key_index)
+            .expect("cycle head memo to exist")
+        {
+            ProvisionalStatus::Provisional {
+                iteration,
+                verified_at,
+                ..
+            }
+            | ProvisionalStatus::Final {
+                iteration,
+                verified_at,
+            } => verified_at == memo_verified_at && iteration == head.iteration.load(),
+            ProvisionalStatus::Poisoned {
+                iteration,
+                verified_at,
+            } => {
+                if verified_at == zalsa.current_revision()
+                    && iteration.cancellation_count() == zalsa.runtime().cancellation_count()
+                {
+                    Cancelled::PropagatedPanic.throw();
+                }
+                false
+            }
+        }
+    })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
