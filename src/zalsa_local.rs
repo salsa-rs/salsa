@@ -543,6 +543,10 @@ impl QueryRevisions {
         self.extra()?.source.as_deref()
     }
 
+    pub(crate) fn take_execution_inputs(&mut self) -> Option<Box<[ExecutionInput]>> {
+        Some(self.origin_and_extra.extra_mut()?.source.take()?.inputs)
+    }
+
     pub(crate) fn set_execution_origin(&mut self, inputs: Vec<ExecutionInput>) {
         self.origin_and_extra.get_or_insert_extra().source = Some(Box::new(ExecutionOrigin {
             inputs: inputs.into_boxed_slice(),
