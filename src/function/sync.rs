@@ -370,6 +370,14 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
+    pub(super) fn owner(&self) -> Option<DatabaseKeyIndex> {
+        if let ReleaseMode::TransferTo(owner) = self.mode {
+            Some(owner)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn set_release_mode(&mut self, mode: ReleaseMode) {
         self.mode = mode;
     }
@@ -389,6 +397,7 @@ impl<'me> ClaimGuard<'me> {
             .expect("key claimed twice?")
             .remove()
             .0;
+        self.zalsa.versions.abort(self.database_key_index());
         let result = if self.zalsa_local.should_trigger_local_cancellation() {
             WaitResult::Cancelled
         } else {

@@ -391,16 +391,10 @@ where
         zalsa: &'db Zalsa,
         input: Id,
     ) -> Option<ProvisionalStatus<'db>> {
-        let memo =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
-
-        if memo.value.is_none() && memo.header.may_be_provisional() {
-            return Some(ProvisionalStatus::Poisoned {
-                iteration: memo.header.revisions.iteration(),
-                verified_at: memo.header.verified_at.load(),
-            });
-        }
-
+        let memo = zalsa
+            .versions
+            .private(self.database_key_index(input))?
+            .typed::<C>();
         Some(memo.header.provisional_status())
     }
 }

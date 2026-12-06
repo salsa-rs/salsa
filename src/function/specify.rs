@@ -76,11 +76,15 @@ where
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
-        let old_memo = self.get_memo_from_table_for(zalsa, key, memo_ingredient_index);
+        let old_memo = zalsa
+            .versions
+            .private(database_key_index)
+            .map(|m| m.typed::<C>())
+            .or_else(|| self.get_memo_from_table_for(zalsa, key, memo_ingredient_index));
 
         if let Some(old_memo) = old_memo
             && old_memo.header.verified_at.load() == revision
-            && old_memo.value.is_some()
+            && old_memo.value().is_some()
         {
             // A value produced by another query wins this revision.
             let QueryOriginRef::Assigned(owner) = old_memo.header.origin() else {
@@ -140,7 +144,13 @@ where
             memo.tracing_debug(),
             key
         );
-        self.insert_memo(zalsa, key, memo, memo_ingredient_index);
+        if is_provisional {
+            zalsa
+                .versions
+                .stage(database_key_index, memo, Some(active_query_key));
+        } else {
+            self.insert_memo(zalsa, key, memo, memo_ingredient_index);
+        }
 
         // Record that the current query *specified* a value for this cell.
         zalsa_local.add_output(database_key_index);

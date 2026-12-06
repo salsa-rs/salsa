@@ -31,7 +31,7 @@ where
         let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
 
         // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
-        let memo_value = unsafe { memo.value().unwrap_unchecked() };
+        let memo_value = memo.value().unwrap();
 
         self.eviction.record_use(id);
 
@@ -91,7 +91,7 @@ where
     ) -> Option<&'db Memo<C>> {
         let memo = slot.get::<Memo<C>>()?;
 
-        memo.value.as_ref()?;
+        memo.value()?;
 
         let database_key_index = self.database_key_index(id);
 
@@ -132,22 +132,19 @@ where
                 return None;
             }
             ClaimResult::Cycle { .. } => {
-                return Some(self.fetch_cold_cycle(
-                    zalsa,
-                    zalsa_local,
-                    db,
-                    id,
-                    database_key_index,
-                    slot.index(),
-                ));
+                return Some(self.fetch_cold_cycle(zalsa, zalsa_local, db, id, database_key_index));
             }
         };
 
         // Now that we've claimed the item, check again to see if there's a "hot" value.
-        let opt_old_memo = slot.get::<Memo<C>>();
+        let opt_old_memo = zalsa
+            .versions
+            .private(database_key_index)
+            .map(|m| m.typed::<C>())
+            .or_else(|| slot.get::<Memo<C>>());
 
         if let Some(old_memo) = opt_old_memo
-            && old_memo.value.is_some()
+            && old_memo.value().is_some()
             && old_memo.header.verify_memo(
                 db.into(),
                 &claim_guard,
@@ -171,7 +168,6 @@ where
         db: &'db C::DbView,
         id: Id,
         database_key_index: DatabaseKeyIndex,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db Memo<C> {
         // no provisional value; create/insert/return initial provisional value
         match C::CYCLE_STRATEGY {
@@ -188,8 +184,10 @@ where
                 // check if there's a provisional value for this query
                 // Note we don't `validate_may_be_provisional` the memo here as we want to reuse an
                 // existing provisional memo if it exists
-                let last_provisional_memo = self
-                    .get_memo_from_table_for(zalsa, id, memo_ingredient_index)
+                let last_provisional_memo = zalsa
+                    .versions
+                    .private(database_key_index)
+                    .map(|m| m.typed::<C>())
                     .filter(|memo| {
                         memo.header.verified_at.load() == zalsa.current_revision()
                             && memo.header.may_be_provisional()
@@ -252,11 +250,10 @@ where
                     revisions.tracked_struct_ids().is_empty(),
                     "cycle initializers cannot directly create tracked structs; call another tracked query instead"
                 );
-                self.insert_memo(
-                    zalsa,
-                    id,
-                    Memo::new(Some(initial_value), zalsa.current_revision(), revisions),
-                    memo_ingredient_index,
+                zalsa.versions.stage(
+                    database_key_index,
+                    Memo::<C>::new(Some(initial_value), zalsa.current_revision(), revisions),
+                    None,
                 )
             }
         }

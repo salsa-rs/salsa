@@ -126,7 +126,11 @@ impl ActiveQuery {
         let record_input = record_input || accumulated_inputs.is_any();
 
         if record_input {
-            self.input_outputs.insert(QueryEdge::input(input));
+            self.input_outputs.insert(
+                revisions
+                    .version()
+                    .map_or_else(|| QueryEdge::input(input), QueryEdge::exact),
+            );
         }
 
         self.cycle_heads.extend(cycle_heads);
@@ -161,10 +165,8 @@ impl ActiveQuery {
     }
 
     pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
-        // The memo table still holds the previous result. Cycle completion flattens
-        // this self-dependency before the new memo replaces it.
         self.input_outputs
-            .insert(QueryEdge::input(self.database_key_index));
+            .insert(QueryEdge::exact(previous.version().unwrap()));
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();

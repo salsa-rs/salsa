@@ -239,7 +239,7 @@ where
             } => {
                 let old_memo = old_memo.downcast::<C>();
 
-                if old_memo.value.is_none() {
+                if old_memo.value().is_none() {
                     return Some(VerifyResult::changed());
                 }
 
@@ -350,6 +350,9 @@ impl MemoHeader {
             "{database_key_index:?}: shallow_verify_memo(memo = {memo:#?})",
             memo = self.tracing_debug(has_value)
         );
+        if self.revisions.publication().is_some_and(|p| !p.visible()) {
+            return ShallowUpdate::No;
+        }
         let verified_at = self.verified_at.load();
         let revision_now = zalsa.current_revision();
 
@@ -433,13 +436,7 @@ impl MemoHeader {
         );
 
         let verified_at = self.verified_at.load();
-        validate_provisional(
-            zalsa,
-            database_key_index,
-            &self.revisions,
-            verified_at,
-            cycle_heads,
-        ) || validate_same_iteration(
+        validate_same_iteration(
             zalsa,
             zalsa_local,
             database_key_index,
@@ -481,26 +478,16 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // If the old memo participate in a cycle, but the query doesn't have cycle handling,
-                // always return changed. The reasoning here is:
-                //
-                // * cycle heads flatten their dependecies. Therefore, no query with cycle handling
-                //   participating in the same cycle should ever call `maybe_changed_after` on any other query.
-                //   (we don't get here).
-                // * the query can't be reached from any other query without cycle handling because,
-                //   executing it would immediately panic because of the cycle.
-                // * The only other place where we can reach this code is from `fetch`, this is when
-                //   the outer cycle is being re-executed. Given that the cycle re-executes, this
-                //   query must always be considered changed.
-                //
-                // For queries with cycle handling, verify the flattened
-                // dependencies of the cycle head instead.
-                if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
-                    && self.was_cycle_participant()
-                {
-                    return VerifyResult::changed();
+                if let Some(publication) = self.revisions.publication() {
+                    if !publication.visible()
+                        || !publication
+                            .roots()
+                            .into_iter()
+                            .all(|id| zalsa.versions.verify(db, zalsa, id))
+                    {
+                        return VerifyResult::changed();
+                    }
                 }
-
                 let verified_at = self.verified_at.load();
 
                 let result = deep_verify_edges(
@@ -638,62 +625,6 @@ fn deep_verify_edges(
     old_revisions.accumulated_inputs.store(inputs);
 
     result
-}
-
-/// Check if this memo's cycle heads have all been finalized. If so, mark it verified final and
-/// return true, if not return false.
-fn validate_provisional(
-    zalsa: &Zalsa,
-    database_key_index: DatabaseKeyIndex,
-    memo_revisions: &QueryRevisions,
-    memo_verified_at: Revision,
-    cycle_heads: &CycleHeads,
-) -> bool {
-    crate::tracing::trace!("{database_key_index:?}: validate_provisional({database_key_index:?})",);
-
-    // Test if our cycle heads (with the same revision) are now finalized.
-    for cycle_head in cycle_heads {
-        let Some(provisional_status) = zalsa
-            .lookup_ingredient(cycle_head.database_key_index.ingredient_index())
-            .as_function()
-            .and_then(|function| {
-                function.provisional_status(zalsa, cycle_head.database_key_index.key_index())
-            })
-        else {
-            return false;
-        };
-
-        match provisional_status {
-            ProvisionalStatus::Provisional { .. } | ProvisionalStatus::Poisoned { .. } => {
-                return false;
-            }
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at,
-                ..
-            } => {
-                // Only consider the cycle head if it is from the same revision as the memo
-                if verified_at != memo_verified_at {
-                    return false;
-                }
-
-                // It's important to also account for the iteration for the case where:
-                // thread 1: `b` -> `a` (but only in the first iteration)
-                //               -> `c` -> `b`
-                // thread 2: `a` -> `b`
-                //
-                // If we don't account for the iteration, then `a` (from iteration 0) will be finalized
-                // because its cycle head `b` is now finalized, but `b` never pulled `a` in the last iteration.
-                if iteration != cycle_head.iteration.load() {
-                    return false;
-                }
-            }
-        }
-    }
-    // Relaxed is sufficient here because there are no other writes we need to ensure have
-    // happened before marking this memo as verified-final.
-    memo_revisions.verified_final.store(true, Ordering::Relaxed);
-    true
 }
 
 /// If this is a provisional memo, validate that it was cached in the same iteration of the
