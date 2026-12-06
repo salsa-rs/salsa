@@ -585,7 +585,7 @@ impl QueryRevisionsExtra {
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
-                needs_iteration: None,
+                retry: CycleRetry::None,
             })
         };
 
@@ -640,11 +640,19 @@ struct QueryRevisionsExtraInner {
     /// This value is always `false` for other queries.
     #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_converged: bool,
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    retry: CycleRetry,
+}
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CycleRetry {
+    #[default]
+    None,
     /// Iteration of a nested head that returned without converging.
     /// An enclosing head normally advances it before re-entry.
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    needs_iteration: Option<u8>,
+    UnconvergedHead(u8),
+    /// The outer head repeated its value after a round with a nested head.
+    RepeatedOuterValue,
 }
 
 impl QueryRevisionsExtraInner {
@@ -656,7 +664,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads: CycleHeads::default(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
-            needs_iteration: None,
+            retry: CycleRetry::None,
         }
     }
 
@@ -669,7 +677,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads,
             iteration: _,
             cycle_converged: _,
-            needs_iteration: _,
+            retry: _,
         } = self;
 
         #[cfg(feature = "accumulator")]
@@ -798,17 +806,29 @@ impl QueryRevisions {
         }
     }
 
+    pub(crate) fn set_repeated_outer_value(&mut self) {
+        self.origin_and_extra.extra_mut().unwrap().retry = CycleRetry::RepeatedOuterValue;
+    }
+
+    pub(crate) fn repeated_outer_value(&self) -> bool {
+        self.extra()
+            .is_some_and(|e| e.retry == CycleRetry::RepeatedOuterValue)
+    }
+
     pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
         if let Some(extra) = self.origin_and_extra.extra_mut() {
             extra.cycle_converged = cycle_converged;
-            extra.needs_iteration =
-                (!cycle_converged).then_some(extra.iteration.load().iteration());
+            extra.retry = if cycle_converged {
+                CycleRetry::None
+            } else {
+                CycleRetry::UnconvergedHead(extra.iteration.load().iteration())
+            };
         }
     }
 
     pub(crate) fn needs_iteration(&self) -> bool {
         self.extra()
-            .is_some_and(|e| e.needs_iteration == Some(e.iteration.load().iteration()))
+            .is_some_and(|e| e.retry == CycleRetry::UnconvergedHead(e.iteration.load().iteration()))
     }
 
     pub(crate) fn iteration(&self) -> IterationStamp {
