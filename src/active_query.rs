@@ -118,8 +118,7 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = revisions.durability != Durability::NEVER_CHANGE;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
@@ -165,10 +164,6 @@ impl ActiveQuery {
         self.cycle_member
             .get_or_insert_default()
             .link(self.input_outputs.len(), member, current);
-    }
-
-    pub(crate) fn ensure_cycle_member(&mut self) {
-        self.cycle_member.get_or_insert_default().activate();
     }
 
     pub(crate) fn continue_member(&mut self, previous: &QueryRevisions) {
@@ -239,21 +234,22 @@ impl ActiveQuery {
         }
     }
 
-    fn prepare_completion(
+    /// Build the completed query, leaving the frame and its edge set ready for reuse.
+    pub(super) fn complete(
         &mut self,
         iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
+        cycle_query: bool,
+    ) -> CompletedQuery {
         let &mut Self {
             database_key_index: _,
             durability,
             changed_at,
-            input_outputs: _,
+            ref mut input_outputs,
+            ref mut cycle_member,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
             ref mut cycle_heads,
-            ref mut cycle_member,
             #[cfg(feature = "accumulator")]
             ref mut accumulated,
             #[cfg(feature = "accumulator")]
@@ -267,25 +263,40 @@ impl ActiveQuery {
         let verified_final = cycle_heads.is_empty();
         let (active_tracked_structs, stale_tracked_structs) = tracked_struct_ids.drain();
 
-        let mut extra = QueryRevisionsExtra::new(
+        let member = if cycle_query {
+            Some(cycle_member.get_or_insert_default().as_mut())
+        } else {
+            cycle_member.as_deref_mut().filter(|p| !p.is_empty())
+        }
+        .map(|pending| pending.finish(input_outputs, untracked_read));
+        let extra = QueryRevisionsExtra::new(
             #[cfg(feature = "accumulator")]
             accumulated,
             active_tracked_structs,
             cycle_heads,
             iteration,
-            force_extra || cycle_member.as_ref().is_some_and(|p| p.active()),
+            member,
         );
-        if let Some(pending) = cycle_member.as_mut().filter(|p| p.active()) {
-            extra.set_cycle_member(pending.finish(&mut self.input_outputs, untracked_read));
-        }
-        QueryCompletion {
-            changed_at,
-            durability,
-            untracked_read,
-            extra,
-            #[cfg(feature = "accumulator")]
-            accumulated_inputs,
-            verified_final,
+        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
+        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
+        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
+        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
+        let edges = input_outputs.iter().copied();
+        let origin_and_extra = if untracked_read {
+            OriginAndExtra::derived_untracked(edges, extra)
+        } else {
+            OriginAndExtra::derived(edges, extra)
+        };
+        clear_input_outputs(input_outputs);
+        CompletedQuery {
+            revisions: QueryRevisions {
+                changed_at,
+                durability,
+                origin_and_extra,
+                #[cfg(feature = "accumulator")]
+                accumulated_inputs,
+                verified_final: AtomicBool::new(verified_final),
+            },
             stale_tracked_structs,
         }
     }
@@ -331,7 +342,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
         } = self;
-        debug_assert!(cycle_member.as_ref().is_none_or(|p| !p.active()));
+        debug_assert!(cycle_member.as_ref().is_none_or(|p| p.is_empty()));
         *database_key_index = new_database_key_index;
         *durability = Durability::MAX;
         *changed_at = Revision::start();
@@ -427,21 +438,6 @@ impl QueryStack {
         self.len
     }
 
-    pub(crate) fn pop_into_revisions(
-        &mut self,
-        key: DatabaseKeyIndex,
-        iteration: IterationStamp,
-        #[cfg(debug_assertions)] push_len: usize,
-    ) -> CompletedQuery {
-        let active_query = self.pop_active_query(
-            key,
-            #[cfg(debug_assertions)]
-            push_len,
-        );
-        let completion = active_query.prepare_completion(iteration, false);
-        completion.finish(&mut active_query.input_outputs)
-    }
-
     pub(crate) fn pop_active_query(
         &mut self,
         key: DatabaseKeyIndex,
@@ -454,46 +450,6 @@ impl QueryStack {
         let active_query = &mut self.stack[self.len];
         debug_assert_eq!(active_query.database_key_index, key, "unbalanced push/pop");
         active_query
-    }
-}
-
-pub(crate) struct QueryCompletion {
-    changed_at: Revision,
-    durability: Durability,
-    untracked_read: bool,
-    extra: QueryRevisionsExtra,
-    #[cfg(feature = "accumulator")]
-    accumulated_inputs: AtomicInputAccumulatedValues,
-    verified_final: bool,
-    stale_tracked_structs: Vec<(Identity, Id)>,
-}
-
-impl QueryCompletion {
-    /// Builds the [`CompletedQuery`] from the given edges, leaving `input_outputs` empty
-    /// for reuse.
-    pub(crate) fn finish(self, input_outputs: &mut FxIndexSet<QueryEdge>) -> CompletedQuery {
-        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
-        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
-        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
-        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
-        let edges = input_outputs.iter().copied();
-        let origin_and_extra = if self.untracked_read {
-            OriginAndExtra::derived_untracked(edges, self.extra)
-        } else {
-            OriginAndExtra::derived(edges, self.extra)
-        };
-        clear_input_outputs(input_outputs);
-        CompletedQuery {
-            revisions: QueryRevisions {
-                changed_at: self.changed_at,
-                durability: self.durability,
-                origin_and_extra,
-                #[cfg(feature = "accumulator")]
-                accumulated_inputs: self.accumulated_inputs,
-                verified_final: AtomicBool::new(self.verified_final),
-            },
-            stale_tracked_structs: self.stale_tracked_structs,
-        }
     }
 }
 

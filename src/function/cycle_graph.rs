@@ -31,21 +31,15 @@ use crate::{DatabaseKeyIndex, Revision};
 pub(crate) struct Pending {
     member: Option<Member>,
     links: Vec<(usize, Read, u32)>,
-    active: bool,
     panic_member: bool,
 }
 
 impl Pending {
-    pub(crate) fn activate(&mut self) {
-        self.active = true;
-    }
-
-    pub(crate) fn active(&self) -> bool {
-        self.active
+    pub(crate) fn is_empty(&self) -> bool {
+        self.member.is_none() && self.links.is_empty()
     }
 
     pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
-        self.activate();
         self.panic_member |= member.is_some_and(Member::has_panic_member);
         let seq = if current {
             member.map_or(0, |m| m.2)
@@ -69,7 +63,6 @@ impl Pending {
     }
 
     pub(crate) fn reuse(&mut self, member: &Member) {
-        self.activate();
         if self
             .member
             .as_ref()
@@ -80,7 +73,6 @@ impl Pending {
     }
 
     pub(crate) fn finish(&mut self, edges: &mut FxIndexSet<QueryEdge>, untracked: bool) -> Member {
-        self.active = false;
         let mut member = self.member.take().unwrap_or_default();
         if std::mem::take(&mut self.panic_member) {
             member.mark_panic_member();

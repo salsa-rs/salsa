@@ -295,7 +295,6 @@ where
                 memo
             });
 
-            active_query.continue_member(&last_provisional_memo.header.revisions);
             let last_provisional_value = last_provisional_memo.value();
 
             let last_provisional_value = last_provisional_value.expect(
@@ -310,6 +309,7 @@ where
             // fallback directly). We still iterate if metadata hasn't converged.
             // For Fixpoint, ask the recovery function what value to use and check convergence.
             let value_converged = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
+                active_query.continue_member(&last_provisional_memo.header.revisions);
                 // Use the fallback value instead of the computed value.
                 new_value = C::cycle_initial(db, id, None, C::id_to_input(zalsa, id));
                 true
@@ -814,7 +814,7 @@ fn complete_cycle_participant(
         panic!("{database_key_index:?}: execute: too many cycle iterations")
     });
 
-    let mut completed_query = complete_cycle_query(active_query, iteration);
+    let mut completed_query = active_query.pop_cycle(iteration);
 
     *completed_query.revisions.verified_final.get_mut() = false;
     completed_query
@@ -864,7 +864,7 @@ fn try_complete_cycle_head(
         }
     }
 
-    let mut completed_query = complete_cycle_query(active_query, iteration);
+    let mut completed_query = active_query.pop_cycle(iteration);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
     // to ensure the reduced durability and changed propagates to all queries depending on this head.
@@ -985,22 +985,4 @@ fn assert_no_new_cycle_heads(
             head.database_key_index
         );
     }
-}
-
-pub(super) fn complete_cycle_query(
-    active_query: ActiveQueryGuard<'_>,
-    iteration: IterationStamp,
-) -> CompletedQuery {
-    active_query.ensure_cycle_member();
-    let completed_query = active_query.pop(iteration);
-    #[cfg(feature = "accumulator")]
-    assert!(
-        completed_query
-            .revisions
-            .accumulated_inputs
-            .load()
-            .is_empty(),
-        "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
-    );
-    completed_query
 }

@@ -531,15 +531,6 @@ impl QueryRevisions {
 pub(crate) struct QueryRevisionsExtra(Option<QueryRevisionsExtraInner>);
 
 impl QueryRevisionsExtra {
-    pub(crate) fn set_cycle_member(&mut self, member: Member) {
-        self.0
-            .as_mut()
-            .unwrap()
-            .cycle
-            .get_or_insert_default()
-            .member = Some(member);
-    }
-
     /// Builds the extra data for a completing query.
     ///
     /// `accumulated` and `cycle_heads` are taken by reference because most queries neither
@@ -551,7 +542,7 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        force_extra: bool,
+        member: Option<Member>,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
@@ -560,7 +551,7 @@ impl QueryRevisionsExtra {
         // `cycle_heads` may be empty because cycle completion moved its entries out before
         // constructing the revisions. Preserve extra storage so those heads can be restored
         // without rebuilding the origin allocation.
-        let inner = if !force_extra
+        let inner = if member.is_none()
             && accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
@@ -573,10 +564,10 @@ impl QueryRevisionsExtra {
             Some(QueryRevisionsExtraInner {
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
-                cycle: (!cycle_heads.is_empty()).then(|| {
+                cycle: (member.is_some() || !cycle_heads.is_empty()).then(|| {
                     Box::new(CycleData {
                         heads: std::mem::take(cycle_heads),
-                        member: None,
+                        member,
                     })
                 }),
                 tracked_struct_ids,
@@ -1991,19 +1982,15 @@ impl<'me> ActiveQueryGuard<'me> {
         })
     }
 
-    pub(crate) fn ensure_cycle_member(&self) {
-        self.with_frame_mut(ActiveQuery::ensure_cycle_member);
-    }
-
     pub(crate) fn continue_member(&self, previous: &QueryRevisions) {
         self.with_frame_mut(|frame| frame.continue_member(previous));
     }
 
-    /// Record a read of the previous result before passing it to a cycle callback.
     pub(crate) fn report_nested_head_read(&self, previous: &QueryRevisions) {
         self.with_frame_mut(|frame| frame.add_nested_head_read(previous))
     }
 
+    /// Record a read of the previous result before passing it to a cycle callback.
     pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
         self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
@@ -2013,14 +2000,15 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Invoked when the query has successfully completed execution.
-    fn complete(self, iteration: IterationStamp) -> CompletedQuery {
+    fn complete(self, iteration: IterationStamp, cycle_query: bool) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
-            stack.pop_into_revisions(
-                self.database_key_index,
-                iteration,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
+            stack
+                .pop_active_query(
+                    self.database_key_index,
+                    #[cfg(debug_assertions)]
+                    self.push_len,
+                )
+                .complete(iteration, cycle_query)
         });
         std::mem::forget(self);
         query
@@ -2031,7 +2019,21 @@ impl<'me> ActiveQueryGuard<'me> {
     /// query's execution.
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
-        self.complete(iteration)
+        self.complete(iteration, false)
+    }
+
+    pub(crate) fn pop_cycle(self, iteration: IterationStamp) -> CompletedQuery {
+        let completed_query = self.complete(iteration, true);
+        #[cfg(feature = "accumulator")]
+        assert!(
+            completed_query
+                .revisions
+                .accumulated_inputs
+                .load()
+                .is_empty(),
+            "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
+        );
+        completed_query
     }
 }
 
