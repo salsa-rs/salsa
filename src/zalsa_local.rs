@@ -1,5 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -46,6 +46,7 @@ pub struct ZalsaLocal {
     /// This is thread-local to avoid contention.
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
 
+    reexecution: Cell<Reexecution>,
     cancelled: CancellationToken,
 }
 
@@ -86,13 +87,40 @@ impl CancellationToken {
     }
 }
 
+/// Which queries may be re-executed while checking old reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reexecution {
+    Allow,
+    RecoverableOnly,
+    Independent,
+    Defer,
+}
+
 impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
+            reexecution: Cell::new(Reexecution::Allow),
             cancelled: CancellationToken::default(),
         }
+    }
+
+    pub(crate) fn reexecution(&self) -> Reexecution {
+        self.reexecution.get()
+    }
+
+    pub(crate) fn with_reexecution<T>(&self, mode: Reexecution, verify: impl FnOnce() -> T) -> T {
+        struct Reset<'a>(&'a Cell<Reexecution>, Reexecution);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let previous = self.reexecution();
+        let _reset = Reset(&self.reexecution, previous);
+        self.reexecution.set(mode);
+        verify()
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {

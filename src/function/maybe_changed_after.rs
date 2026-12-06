@@ -1,5 +1,6 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
+use crate::cycle::CycleRecoveryStrategy;
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
@@ -8,8 +9,16 @@ use crate::table::memo::MemoSlot;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
-use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
+use crate::zalsa_local::{
+    QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, Reexecution, ZalsaLocal,
+};
 use crate::{Id, Revision};
+
+#[derive(Clone, Copy)]
+pub(super) enum VerifyFor {
+    Fetch,
+    ChangeCheck,
+}
 
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
@@ -191,6 +200,7 @@ where
 
             if old_header.verify_memo(
                 db,
+                VerifyFor::ChangeCheck,
                 &claim_guard,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
@@ -202,21 +212,36 @@ where
                 });
             }
 
+            if zalsa_local.reexecution() == Reexecution::Defer {
+                return ColdResult::Verified(VerifyResult::changed());
+            }
             ColdResult::Reexecute {
                 claim_guard,
                 old_memo,
             }
         }
 
-        match inner(
-            &self.sync_table,
-            zalsa,
-            zalsa_local,
-            db.into(),
-            memo_slot,
-            database_key_index,
-            revision,
-        ) {
+        let validate = || {
+            inner(
+                &self.sync_table,
+                zalsa,
+                zalsa_local,
+                db.into(),
+                memo_slot,
+                database_key_index,
+                revision,
+            )
+        };
+        // Hold this restriction throughout validation of an ordinary query:
+        // a dependency can otherwise re-enter its claim as a cycle head.
+        let result = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Panic
+            && zalsa_local.reexecution() == Reexecution::RecoverableOnly
+        {
+            zalsa_local.with_reexecution(Reexecution::Defer, validate)
+        } else {
+            validate()
+        };
+        match result {
             ColdResult::Retry => None,
             ColdResult::Verified(result) => Some(result),
             ColdResult::Reexecute {
@@ -284,6 +309,7 @@ impl MemoHeader {
     pub(super) fn verify_memo(
         &self,
         db: crate::database::RawDatabase<'_>,
+        purpose: VerifyFor,
         claim_guard: &ClaimGuard<'_>,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -299,6 +325,7 @@ impl MemoHeader {
             ShallowUpdate::Invalid => false,
             ShallowUpdate::No => self.deep_verify_memo(
                 db,
+                purpose,
                 claim_guard,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -383,6 +410,7 @@ impl MemoHeader {
     fn deep_verify_memo(
         &self,
         db: crate::database::RawDatabase<'_>,
+        purpose: VerifyFor,
         claim_guard: &ClaimGuard<'_>,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -398,7 +426,7 @@ impl MemoHeader {
                 );
 
                 let result = if let Some(publication) = self.revisions.publication() {
-                    publication.verify(db, zalsa)
+                    publication.verify(db, zalsa, claim_guard.zalsa_local(), purpose)
                 } else {
                     deep_verify_edges(
                         db,

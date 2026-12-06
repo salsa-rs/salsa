@@ -1,3 +1,4 @@
+use super::maybe_changed_after::VerifyFor;
 use super::versions::Fetched;
 use crate::cycle::CycleRecoveryStrategy;
 use crate::function::eviction::EvictionPolicy;
@@ -156,6 +157,7 @@ where
             && old_memo.value().is_some()
             && old_memo.header.verify_memo(
                 db.into(),
+                VerifyFor::Fetch,
                 &claim_guard,
                 #[cfg(feature = "detailed-trace")]
                 true,

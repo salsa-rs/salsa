@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::sync::{Arc, Weak};
 
+use super::maybe_changed_after::VerifyFor;
 use super::memo::MemoHeader;
 use super::{Configuration, IngredientImpl, Memo};
 use crate::DatabaseKeyIndex;
@@ -15,7 +16,9 @@ use crate::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use crate::zalsa::Zalsa;
-use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryOriginRef, QueryRevisions};
+use crate::zalsa_local::{
+    OriginAndExtra, QueryEdge, QueryOriginRef, QueryRevisions, Reexecution, ZalsaLocal,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct VersionId(pub(crate) u32);
@@ -83,10 +86,36 @@ struct Commit {
 }
 
 impl Publication {
-    pub(super) fn verify(&self, db: crate::database::RawDatabase<'_>, zalsa: &Zalsa) -> bool {
-        zalsa
-            .versions
-            .verify_selection(db, zalsa, self.selected, self.commit.decision)
+    pub(super) fn verify(
+        &self,
+        db: crate::database::RawDatabase<'_>,
+        zalsa: &Zalsa,
+        local: &ZalsaLocal,
+        purpose: VerifyFor,
+    ) -> bool {
+        // A dirty read can re-enter a skipped frame as a head. When
+        // fetching a different member or already executing a body, it
+        // can also join incompatible rounds. Restart from the caller.
+        let mode = if local.active_query().is_some()
+            || (matches!(purpose, VerifyFor::Fetch) && self.selected != self.commit.decision)
+        {
+            Reexecution::Defer
+        } else {
+            match local.reexecution() {
+                // The first proof may replay through recoverable claims.
+                Reexecution::Allow => Reexecution::RecoverableOnly,
+                // A logical read of another publication starts an independent
+                // validation with its own recoverable claim. Preserve its
+                // dependency-driven solve order (cycle_displaced_memo).
+                Reexecution::RecoverableOnly => Reexecution::Independent,
+                mode => mode,
+            }
+        };
+        local.with_reexecution(mode, || {
+            zalsa
+                .versions
+                .verify_selection(db, zalsa, self.selected, self.commit.decision)
+        })
     }
 
     fn decision(&self) -> VersionId {
