@@ -317,6 +317,7 @@ impl ZalsaLocal {
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
+        execution: Option<&crate::function::IterationMemo>,
     ) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
@@ -324,8 +325,10 @@ impl ZalsaLocal {
             revisions.durability,
             revisions.changed_at
         );
-
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| {
+            query.record_iteration(input, execution);
+            query.add_read(input, revisions, cycle_heads);
+        });
     }
 
     /// Register that the active query reads the given input.
@@ -1915,8 +1918,15 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Record a read of the previous result before passing it to a cycle callback.
-    pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
-        self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
+    pub(crate) fn report_previous_result_read(
+        &self,
+        previous: &QueryRevisions,
+        source: Option<&crate::function::IterationMemo>,
+    ) {
+        self.with_frame_mut(|frame| {
+            frame.record_iteration(frame.database_key_index, source);
+            frame.add_previous_result_read(previous);
+        })
     }
 
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -1980,6 +1990,10 @@ pub(crate) struct DetachedQuery<'me> {
 }
 
 impl DetachedQuery<'_> {
+    pub(crate) fn iteration_reads(&self) -> &[crate::active_query::IterationRead] {
+        &self.input_outputs.reads
+    }
+
     pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
         self.input_outputs.input_outputs()
     }

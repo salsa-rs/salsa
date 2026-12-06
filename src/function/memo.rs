@@ -206,6 +206,15 @@ pub(super) enum HeaderStorage {
     Iteration(IterationMemo),
 }
 
+impl HeaderStorage {
+    pub(super) fn execution(&self) -> Option<&IterationMemo> {
+        match self {
+            Self::Iteration(header) => Some(header),
+            Self::Inline(_) => None,
+        }
+    }
+}
+
 impl std::ops::Deref for HeaderStorage {
     type Target = MemoHeader;
 

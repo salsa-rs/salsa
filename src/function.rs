@@ -34,7 +34,6 @@ mod execute;
 mod fetch;
 mod maybe_changed_after;
 mod memo;
-#[cfg(feature = "salsa_unstable")]
 pub(crate) use memo::IterationMemo;
 mod specify;
 mod sync;
@@ -658,15 +657,7 @@ fn flatten_cycle_head_dependencies(
         // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
         // expected index.
         CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            let mut expected_index = 0;
-            for input in inputs.map(QueryEdge::input) {
-                if flattened_input_outputs.get_index(expected_index) == Some(&input) {
-                    expected_index += 1;
-                } else {
-                    let (index, _) = flattened_input_outputs.insert_full(input);
-                    expected_index = index + 1;
-                }
-            }
+            extend_flattened_inputs(flattened_input_outputs, inputs);
         }
         // For regular queries, recurse
         CycleRecoveryStrategy::Panic => {
@@ -679,6 +670,21 @@ fn flatten_cycle_head_dependencies(
                     seen,
                 );
             }
+        }
+    }
+}
+
+fn extend_flattened_inputs(
+    flattened: &mut FxIndexSet<QueryEdge>,
+    inputs: impl Iterator<Item = DatabaseKeyIndex>,
+) {
+    let mut expected_index = 0;
+    for input in inputs.map(QueryEdge::input) {
+        if flattened.get_index(expected_index) == Some(&input) {
+            expected_index += 1;
+        } else {
+            let (index, _) = flattened.insert_full(input);
+            expected_index = index + 1;
         }
     }
 }

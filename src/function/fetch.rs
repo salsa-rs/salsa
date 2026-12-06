@@ -35,11 +35,14 @@ where
 
         self.eviction.record_use(id);
 
-        zalsa_local.report_tracked_read(
-            database_key_index,
-            &memo.header.revisions,
-            memo.header.cycle_heads(),
-        );
+        let revisions = &memo.header.revisions;
+        let heads = memo.header.cycle_heads();
+        let execution = if heads.is_empty() {
+            None
+        } else {
+            memo.header.execution()
+        };
+        zalsa_local.report_tracked_read(database_key_index, revisions, heads, execution);
 
         memo_value
     }
@@ -235,7 +238,10 @@ where
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
                 {
-                    active_query.report_previous_result_read(&previous.header.revisions);
+                    active_query.report_previous_result_read(
+                        &previous.header.revisions,
+                        previous.header.execution(),
+                    );
                 }
                 let initial_value = C::cycle_initial(
                     db,

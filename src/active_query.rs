@@ -37,6 +37,9 @@ pub(crate) struct ActiveQuery {
     /// * accumulators pushed to
     input_outputs: FxIndexSet<QueryEdge>,
 
+    /// Fetches whose logical dependency can denote a different execution by completion.
+    iteration_reads: thin_vec::ThinVec<IterationRead>,
+
     /// True if there was an untracked read.
     untracked_read: bool,
 
@@ -102,7 +105,36 @@ impl ActiveQuery {
     }
 
     pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
-        DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
+        DetachedInputOutputs {
+            edges: std::mem::take(&mut self.input_outputs),
+            reads: std::mem::take(&mut self.iteration_reads),
+        }
+    }
+
+    pub(super) fn record_iteration(
+        &mut self,
+        key: DatabaseKeyIndex,
+        source: Option<&crate::function::IterationMemo>,
+    ) {
+        if source.is_none() && !self.iteration_reads.iter().any(|read| read.key == key) {
+            return;
+        }
+        let position = self.input_outputs.len();
+        let new_edge = !self.input_outputs.contains(&QueryEdge::input(key));
+        // A second read of the same immutable execution adds no dependency.
+        if let Some(last) = self.iteration_reads.last()
+            && last.key == key
+            && let (Some(previous), Some(source)) = (&last.source, source)
+            && std::sync::Arc::ptr_eq(previous, source)
+        {
+            return;
+        }
+        self.iteration_reads.push(IterationRead {
+            key,
+            position,
+            new_edge,
+            source: source.cloned(),
+        });
     }
 
     pub(super) fn add_read(
@@ -208,6 +240,7 @@ impl ActiveQuery {
             durability: Durability::MAX,
             changed_at: Revision::start(),
             input_outputs: FxIndexSet::default(),
+            iteration_reads: Default::default(),
             untracked_read: false,
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
@@ -229,6 +262,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             input_outputs: _,
+            ref mut iteration_reads,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
@@ -239,6 +273,7 @@ impl ActiveQuery {
             accumulated_inputs,
         } = self;
 
+        iteration_reads.clear();
         disambiguator_map.clear();
 
         #[cfg(feature = "accumulator")]
@@ -272,6 +307,7 @@ impl ActiveQuery {
             durability: _,
             changed_at: _,
             input_outputs,
+            iteration_reads,
             untracked_read: _,
             disambiguator_map,
             tracked_struct_ids,
@@ -281,6 +317,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
         } = self;
+        iteration_reads.clear();
         clear_input_outputs(input_outputs);
         disambiguator_map.clear();
         tracked_struct_ids.clear();
@@ -295,6 +332,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             input_outputs,
+            iteration_reads: _,
             untracked_read,
             disambiguator_map,
             tracked_struct_ids,
@@ -335,11 +373,24 @@ impl ActiveQuery {
     }
 }
 
-pub(crate) struct DetachedInputOutputs(FxIndexSet<QueryEdge>);
+#[derive(Debug)]
+pub(crate) struct IterationRead {
+    // A repeated read of a logical key may return a different iteration. Position
+    // the observation between the surrounding ordinary edges even in that case.
+    pub(crate) key: DatabaseKeyIndex,
+    pub(crate) position: usize,
+    pub(crate) new_edge: bool,
+    pub(crate) source: Option<crate::function::IterationMemo>,
+}
+
+pub(crate) struct DetachedInputOutputs {
+    edges: FxIndexSet<QueryEdge>,
+    pub(crate) reads: thin_vec::ThinVec<IterationRead>,
+}
 
 impl DetachedInputOutputs {
     pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
-        &self.0
+        &self.edges
     }
 }
 
@@ -436,7 +487,13 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, force_extra);
-        let DetachedInputOutputs(mut reusable_frame_input_outputs) = detached_input_outputs;
+        let DetachedInputOutputs {
+            edges: mut reusable_frame_input_outputs,
+            mut reads,
+            ..
+        } = detached_input_outputs;
+        reads.clear();
+        active_query.iteration_reads = reads;
         clear_input_outputs(&mut reusable_frame_input_outputs);
         active_query.input_outputs = reusable_frame_input_outputs;
         completion

@@ -269,7 +269,10 @@ where
 
                 // Passing the previous result to recovery is an implicit read. Record it
                 // here to preserve dependency order relative to body and recovery reads.
-                active_query.report_previous_result_read(&last_provisional_memo.header.revisions);
+                active_query.report_previous_result_read(
+                    &last_provisional_memo.header.revisions,
+                    last_provisional_memo.header.execution(),
+                );
 
                 // We are in a cycle that hasn't converged; ask the user's
                 // cycle-recovery function what to do (it may return the same value or a different one):
@@ -943,6 +946,7 @@ pub(super) fn complete_cycle_query(
     flatten_cycle_dependencies(
         zalsa,
         detached_query.input_outputs(),
+        detached_query.iteration_reads(),
         &mut flattened,
         &mut seen,
     );
@@ -968,30 +972,47 @@ pub(super) fn complete_cycle_query(
 fn flatten_cycle_dependencies(
     zalsa: &Zalsa,
     direct_input_outputs: &FxIndexSet<QueryEdge>,
+    reads: &[crate::active_query::IterationRead],
     flattened: &mut FxIndexSet<QueryEdge>,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
 ) {
     // Don't insert the key of `head` here. This is important to ensure that we copy over the
     // dependencies from this memo in the previous iteration.
     // e.g. if we have `a2 -> b2 -> a1`, we need to copy over `a`'s dependencies from iteration 1.
-    for edge in direct_input_outputs.iter().copied() {
-        match edge.kind() {
-            QueryEdgeKind::Input => {
-                let input = edge.key();
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened,
-                    seen,
-                );
+    let mut reads = reads.iter().peekable();
+    for position in 0..=direct_input_outputs.len() {
+        let mut replaced = false;
+        while let Some(read) = reads.next_if(|r| r.position == position) {
+            replaced |= read.new_edge;
+            if let Some(source) = &read.source {
+                super::extend_flattened_inputs(flattened, source.origin().inputs());
+            } else {
+                flatten_edge(zalsa, QueryEdge::input(read.key), flattened, seen);
             }
+        }
+        if !replaced && let Some(&edge) = direct_input_outputs.get_index(position) {
+            flatten_edge(zalsa, edge, flattened, seen);
+        }
+    }
+}
 
-            QueryEdgeKind::Output => {
-                // Unlike `ingredient.collect_flattened_cycle_inputs`, carry over outputs
-                // created by the query head because those are owned by this query.
-                flattened.insert(edge);
-            }
+fn flatten_edge(
+    zalsa: &Zalsa,
+    edge: QueryEdge,
+    flattened: &mut FxIndexSet<QueryEdge>,
+    seen: &mut FxHashSet<DatabaseKeyIndex>,
+) {
+    match edge.kind() {
+        QueryEdgeKind::Input => {
+            let input = edge.key();
+            let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
+            ingredient.flatten_cycle_head_dependencies(zalsa, input.key_index(), flattened, seen);
+        }
+
+        QueryEdgeKind::Output => {
+            // Unlike `ingredient.collect_flattened_cycle_inputs`, carry over outputs
+            // created by the query head because those are owned by this query.
+            flattened.insert(edge);
         }
     }
 }
