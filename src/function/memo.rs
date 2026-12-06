@@ -208,6 +208,7 @@ pub(super) struct MemoHeader {
 }
 
 impl MemoHeader {
+    #[inline]
     pub(super) fn promote_if_published(&self) {
         // Promotion requires an exact match with an execution in the
         // converged round. A coincidentally matching iteration number is
