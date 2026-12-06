@@ -219,3 +219,48 @@ fn converge_diverge_nested(bencher: divan::Bencher) {
             assert_eq!(infer_definition(db, *def_x0), Type::Values(Box::from([0])));
         });
 }
+
+/// A use reached by an initial assignment `x = 0` and 512 loop assignments
+/// `x = x + 0`, all reading the same use. The type stabilizes at `{0}`
+/// regardless of the number of assignments.
+fn loop_assignments() -> (salsa::DatabaseImpl, Use) {
+    let mut db = salsa::DatabaseImpl::new();
+    let x = Use::new(&db, Vec::new());
+    let mut defs = vec![Definition::new(&db, None, 0)];
+    defs.extend((0..512).map(|_| Definition::new(&db, Some(x), 0)));
+    x.set_reaching_definitions(&mut db).to(defs);
+    (db, x)
+}
+
+/// Infer the type from scratch. Flattening the cycle's dependencies into
+/// each participating memo makes this quadratic in the number of assignments.
+#[divan::bench(name = "benches::dataflow::infer_cycle")]
+fn infer_cycle(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(loop_assignments)
+        .bench_local_refs(|(db, x)| {
+            assert_eq!(infer_use(db, *x), Type::Values(Box::from([0])));
+        });
+}
+
+/// Revisit each assignment after an unrelated write. No type has changed,
+/// but verifying each memo's flattened dependencies is also quadratic.
+#[divan::bench(name = "benches::dataflow::verify_cycle")]
+fn verify_cycle(bencher: divan::Bencher) {
+    bencher
+        .with_inputs(|| {
+            let (mut db, x) = loop_assignments();
+            let defs = x.reaching_definitions(&db);
+            assert_eq!(infer_use(&db, x), Type::Values(Box::from([0])));
+            for &def in &defs {
+                assert_eq!(infer_definition(&db, def), Type::Values(Box::from([0])));
+            }
+            db.synthetic_write(salsa::Durability::LOW);
+            (db, defs)
+        })
+        .bench_local_refs(|(db, defs)| {
+            for &def in defs.iter() {
+                divan::black_box(infer_definition(db, def));
+            }
+        });
+}
