@@ -213,3 +213,45 @@ fn verifies_a_member_read_both_provisionally_and_after_publication() {
     input.set_early(&mut db).to(0);
     assert!(!head(&db, input));
 }
+
+/// Inner initially reads outer's seed, then converges without calling outer.
+/// Outer subsequently calls consumer, which reads the finished inner. Replaying
+/// that later call during inner's proof would try to claim consumer again.
+#[test]
+fn provisional_read_excludes_a_later_call_to_its_consumer() {
+    thread_local! {
+        static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn outer(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        if outer(db, input) {
+            consumer(db, input)
+        } else {
+            inner(db, input)
+        }
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn inner(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        inner(db, input) || outer(db, input) || input.early(db) != 0
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn consumer(db: &dyn Database, input: Input) -> bool {
+        CALLS.set(CALLS.get() + 1);
+        inner(db, input)
+    }
+
+    let mut db = salsa::DatabaseImpl::default();
+    let input = Input::new(&db, 1, 0);
+    assert!(outer(&db, input));
+    db.synthetic_write(salsa::Durability::LOW);
+    CALLS.set(0);
+    assert!(consumer(&db, input));
+    assert_eq!(CALLS.get(), 0);
+    input.set_early(&mut db).to(0);
+    assert!(!consumer(&db, input));
+}

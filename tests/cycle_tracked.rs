@@ -183,7 +183,6 @@ fn main() {
             "WillExecute { database_key: cost_to_start(Id(82)) }",
             "WillCheckCancellation",
             "WillCheckCancellation",
-            "WillCheckCancellation",
             "WillExecute { database_key: cost_to_start(Id(81)) }",
             "WillCheckCancellation",
             "WillCheckCancellation",

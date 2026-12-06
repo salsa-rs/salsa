@@ -47,6 +47,7 @@ impl Drop for Scope {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct History {
+    root: Option<u32>,
     id: u32,
     panic_member: bool,
     reads: Vec<SavedRead>,
@@ -81,6 +82,7 @@ impl History {
                 });
             }
             Some(Self {
+                root: Some(registry.id(member.0.root_ptr())),
                 id: registry.id(Arc::as_ptr(&member.0)),
                 panic_member: member.has_panic_member(),
                 reads,
@@ -95,6 +97,12 @@ impl History {
             let registry = registry.as_mut().unwrap_or(&mut local);
             let mut member = registry.loaded.entry(self.id).or_default().clone();
             member.1 = u32::try_from(self.reads.len()).map_err(E::custom)?;
+            if let Some(root) = self.root
+                && root != self.id
+            {
+                let root = registry.loaded.entry(root).or_default();
+                member.0.pending.lock().root = Some(Arc::downgrade(&root.0));
+            }
             let reads = self
                 .reads
                 .into_iter()
@@ -105,6 +113,9 @@ impl History {
                     }
                     SavedRead::External(edge) => Read::External(edge),
                 })
+                // Older snapshots cannot distinguish the publishing head
+                // from a provisional read. Recompute after a relevant write.
+                .chain(self.root.is_none().then_some(Read::Untracked))
                 .collect();
             member
                 .0

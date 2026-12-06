@@ -215,6 +215,8 @@ enum Publish {
 
 #[derive(Debug, Default)]
 struct State {
+    root: Option<Weak<Record>>,
+    verified_prefix: Option<(Revision, u32)>,
     seq: u32,
     children: ThinVec<Publish>,
     reads: Vec<Read>,
@@ -234,6 +236,23 @@ struct Record {
 }
 
 impl Record {
+    fn root_ptr(&self) -> *const Record {
+        self.pending.lock().root.as_ref().map_or(self, Weak::as_ptr)
+    }
+
+    fn verified_prefix(&self, now: Revision) -> usize {
+        match self.pending.lock().verified_prefix {
+            Some((revision, len)) if revision == now => len as usize,
+            _ => 0,
+        }
+    }
+
+    fn mark_verified_prefix(&self, now: Revision, len: usize) {
+        let mut state = self.pending.lock();
+        let prefix = (now, u32::try_from(len).unwrap());
+        state.verified_prefix = Some(state.verified_prefix.map_or(prefix, |old| old.max(prefix)));
+    }
+
     fn reads(&self) -> &[Read] {
         self.frozen.get_or_init(|| {
             let mut pending = self.pending.lock();
@@ -280,7 +299,7 @@ impl Visited {
             .copied()
     }
 
-    fn insert(&mut self, record: Arc<Record>) -> usize {
+    fn insert(&mut self, record: Arc<Record>, now: Revision) -> usize {
         if let Some(index) = self.find(&record) {
             return index;
         }
@@ -289,7 +308,8 @@ impl Visited {
             .insert_unique(crate::hash::hash(&Arc::as_ptr(&record)), index, |&i| {
                 crate::hash::hash(&Arc::as_ptr(&self.records[i].0))
             });
-        self.records.push((record, 0));
+        let cursor = record.verified_prefix(now);
+        self.records.push((record, cursor));
         index
     }
 }
@@ -317,6 +337,7 @@ impl Member {
                 return;
             }
             state.index = None;
+            state.root = None;
             self.0.published.store(self.2, Ordering::Release);
             std::mem::take(&mut state.children)
         };
@@ -344,13 +365,7 @@ impl Member {
             state.index = None;
             // The reader can finish before the head observes a new input.
             // Include that input when verifying from the reader's memo.
-            if !state
-                .reads
-                .iter()
-                .any(|r| matches!(r, Read::Member(link, _) if link.ptr_eq(&root)))
-            {
-                state.reads.push(Read::Member(root.clone(), 0));
-            }
+            state.root = Some(root.clone());
             queue.extend(std::mem::take(&mut state.children));
             if self.has_panic_member() {
                 record.panic_member.store(true, Ordering::Relaxed);
@@ -391,7 +406,7 @@ impl Member {
             }
             // A participant can be read provisionally and later by its
             // ordinary key. If this traversal already includes its exact
-            // published history, it will check that history's suffix too.
+            // history in the same run, the root will reach its final prefix.
             // Claiming the key again here can create a validation cycle.
             if visited.records.len() > 1
                 && let Some(memo) = ingredient
@@ -401,6 +416,7 @@ impl Member {
                 && member.published()
                 && memo.header().revisions.changed_at <= previous
                 && visited.find(&member.0).is_some()
+                && self.0.root_ptr() == member.0.root_ptr()
             {
                 return true;
             }
@@ -421,7 +437,7 @@ impl Member {
     /// Its ordinary origin can retain external reads and outputs. A missing
     /// link requires executing the query after the next relevant write.
     pub(crate) fn visit_for_serialization(&self, mut visit: impl FnMut(QueryEdge)) -> bool {
-        let mut complete = true;
+        let mut complete = self.0.pending.lock().root.is_none();
         for read in self.snapshot().iter() {
             match read {
                 Read::External(edge) => visit(*edge),
@@ -442,15 +458,31 @@ impl Member {
         // Each worker keeps its tentative results private until the complete
         // graph succeeds. No locks are held while following an edge.
         let mut visited = Visited::default();
-        visited.insert(self.0.clone());
+        visited.insert(self.0.clone(), now);
+        let root = self.0.pending.lock().root.as_ref().map(Weak::upgrade);
+        if let Some(root) = root {
+            let Some(root) = root else {
+                return false;
+            };
+            if root.verified_at.load() != now {
+                visited.insert(root, now);
+            }
+        }
         let result = Self::visit_graph(&mut visited, now, visit);
         // A prefix can have been explored in full before a late input
         // changes. Other members could otherwise repeat the same prefix
         // under each of their claims. On failure, conservatively
         // invalidate the histories whose reads we already examined.
+        let root = self.0.root_ptr();
         for (record, cursor) in visited.records {
             if result {
-                record.verified_at.store(now);
+                if cursor == record.reads().len() && record.root_ptr() == root {
+                    record.verified_at.store(now);
+                } else {
+                    // A historical read can be shared by many participants.
+                    // Reuse its checked prefix without certifying later reads.
+                    record.mark_verified_prefix(now, cursor);
+                }
             } else if cursor > 0 {
                 record.failed_at.store(now);
             }
@@ -464,15 +496,15 @@ impl Member {
         mut visit: impl FnMut(QueryEdge, &Visited) -> bool,
     ) -> bool {
         let mut stack = Vec::new();
-        let mut next = 0;
         // Replay only the direct reads that had happened at a member when
         // its provisional result was observed. Traversing its whole suffix
         // here might visit an interned key before its creator is validated.
-        // Once the observed prefixes have passed, check the remaining reads
-        // of all visited members, including the ones after the back edge.
-        while next < visited.records.len() {
+        // Only the requested member and its publishing head need full
+        // histories. A suffix appended after a provisional read may
+        // depend on the very query we are currently validating.
+        let entries = visited.records.len();
+        for next in 0..entries {
             stack.push((next, visited.records[next].0.reads().len()));
-            next += 1;
             while let Some(&(index, limit)) = stack.last() {
                 let (record, cursor) = &mut visited.records[index];
                 if *cursor >= limit {
@@ -495,7 +527,7 @@ impl Member {
                         if child.failed_at.load() == now {
                             return false;
                         }
-                        let index = visited.insert(child);
+                        let index = visited.insert(child, now);
                         if visited.records[index].1 < limit {
                             stack.push((index, limit));
                         }
@@ -576,5 +608,35 @@ mod tests {
             }));
         }
         assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn shared_prefixes_are_checked_once_as_the_requested_length_grows() {
+        let now = Revision::start().next();
+        let seed = Member::default();
+        let edge = QueryEdge::input(DatabaseKeyIndex::new(
+            IngredientIndex::new(0),
+            Id::from_bits(1),
+        ));
+        let reads = std::iter::repeat_n(Read::External(edge), 128)
+            .chain([Read::Untracked])
+            .collect();
+        seed.0.frozen.set(reads).unwrap();
+        let mut checked = 0;
+        for len in 1..=128 {
+            let participant = Member::default();
+            participant
+                .0
+                .frozen
+                .set(Box::new([Read::Member(Arc::downgrade(&seed.0), len)]))
+                .unwrap();
+            assert!(participant.visit(now, |_, _| {
+                checked += 1;
+                true
+            }));
+            assert_eq!(checked, len);
+        }
+        // The untracked suffix is still dirty even after all those reads.
+        assert!(!seed.visit(now, |_, _| true));
     }
 }
