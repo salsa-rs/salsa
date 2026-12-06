@@ -3,17 +3,15 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::cycle::{
-    CycleHeads, CycleHeadsIterator, IterationStamp, ProvisionalStatus, empty_cycle_heads,
-};
-use crate::function::{ClaimResult, Configuration, IngredientImpl, Reentrancy};
+use crate::cycle::CycleHeads;
+use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
 use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
-use crate::{Cancelled, Event, EventKind, Id, Revision};
+use crate::{Event, EventKind, Id, Revision};
 
 impl<C: Configuration> IngredientImpl<C> {
     /// Inserts the memo for the given key; (atomically) overwrites and returns any previously existing memo
@@ -212,10 +210,6 @@ pub(super) struct MemoHeader {
 
 impl MemoHeader {
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
-        debug_assert!(
-            !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
-            "Memo must be finalized if it has no cycle heads"
-        );
         Self {
             verified_at: AtomicRevision::from(revision_now),
             revisions,
@@ -235,24 +229,19 @@ impl MemoHeader {
         matches!(self.origin(), QueryOriginRef::Derived(_))
     }
 
-    /// True if this may be a provisional cycle-iteration result.
-    #[inline]
-    pub(super) fn may_be_provisional(&self) -> bool {
-        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
-        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
-        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
-        // we might go validate it again unnecessarily.
-        !self.revisions.verified_final.load(Ordering::Relaxed)
+    pub(super) fn is_private(&self) -> bool {
+        self.revisions.version().is_some()
     }
 
-    /// Cycle heads that should be propagated to dependent queries.
-    #[inline(always)]
+    #[inline]
     pub(super) fn cycle_heads(&self) -> &CycleHeads {
-        if self.may_be_provisional() {
-            self.revisions.cycle_heads()
-        } else {
-            empty_cycle_heads()
-        }
+        self.revisions.cycle_heads()
+    }
+
+    #[inline]
+    pub(super) fn invalid(&self) -> bool {
+        self.revisions.invalidated.load(Ordering::Acquire)
+            || self.revisions.publication().is_some_and(|p| !p.visible())
     }
 
     /// Returns `true` if this memo was part of a cycle in it's last iteration.
@@ -357,7 +346,7 @@ impl<C: Configuration> Memo<C> {
     pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
-        self.value().is_some() && !self.header.may_be_provisional()
+        self.value().is_some() && !self.header.invalid()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
@@ -510,106 +499,6 @@ mod persistence {
                 memo.verified_at.load(),
                 memo.revisions,
             ))
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) enum TryClaimHeadsResult {
-    /// Claiming the cycle head results in a cycle.
-    Cycle {
-        head_iteration: IterationStamp,
-        memo_iteration: IterationStamp,
-        verified_at: Revision,
-    },
-
-    /// The cycle head is not finalized, but it can be claimed.
-    Available,
-
-    /// The cycle head is currently executed on another thread.
-    Running,
-}
-
-/// Iterator to try claiming the transitive cycle heads of a memo.
-pub(super) struct TryClaimCycleHeadsIter<'a> {
-    zalsa: &'a Zalsa,
-
-    cycle_heads: CycleHeadsIterator<'a>,
-}
-
-impl<'a> TryClaimCycleHeadsIter<'a> {
-    pub(super) fn new(zalsa: &'a Zalsa, cycle_heads: &'a CycleHeads) -> Self {
-        Self {
-            zalsa,
-
-            cycle_heads: cycle_heads.iter(),
-        }
-    }
-}
-
-impl Iterator for TryClaimCycleHeadsIter<'_> {
-    type Item = TryClaimHeadsResult;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let head = self.cycle_heads.next()?;
-        let head_database_key = head.database_key_index;
-        let head_key_index = head_database_key.key_index();
-        let ingredient = self
-            .zalsa
-            .lookup_ingredient(head_database_key.ingredient_index());
-        let function = ingredient
-            .as_function()
-            .expect("cycle heads must be function ingredients");
-
-        match function
-            .sync_table()
-            .peek_claim(self.zalsa, head_key_index, Reentrancy::Deny)
-        {
-            ClaimResult::Cycle { .. } => {
-                // We hit a cycle blocking on the cycle head; this means this query actively
-                // participates in the cycle and some other query is blocked on this thread.
-                crate::tracing::trace!("Waiting for {head_database_key:?} results in a cycle");
-
-                let provisional_status = function
-                    .provisional_status(self.zalsa, head_key_index)
-                    .expect("cycle head memo to exist");
-                let (current_iteration, verified_at) = match provisional_status {
-                    ProvisionalStatus::Provisional {
-                        iteration,
-                        verified_at,
-                        cycle_heads: _,
-                    } => (iteration, verified_at),
-                    ProvisionalStatus::Final {
-                        iteration,
-                        verified_at,
-                    } => (iteration, verified_at),
-                    ProvisionalStatus::Poisoned {
-                        iteration,
-                        verified_at,
-                    } => {
-                        if verified_at == self.zalsa.current_revision()
-                            && iteration.cancellation_count()
-                                == self.zalsa.runtime().cancellation_count()
-                        {
-                            Cancelled::PropagatedPanic.throw();
-                        }
-
-                        return Some(TryClaimHeadsResult::Available);
-                    }
-                };
-
-                Some(TryClaimHeadsResult::Cycle {
-                    memo_iteration: current_iteration,
-                    head_iteration: head.iteration.load(),
-                    verified_at,
-                })
-            }
-            ClaimResult::Running(running) => {
-                crate::tracing::trace!("Ingredient {head_database_key:?} is running: {running:?}");
-
-                Some(TryClaimHeadsResult::Running)
-            }
-            ClaimResult::Claimed(()) => Some(TryClaimHeadsResult::Available),
         }
     }
 }

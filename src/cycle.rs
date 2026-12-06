@@ -47,10 +47,10 @@
 use std::iter::FusedIterator;
 use thin_vec::{ThinVec, thin_vec};
 
+use crate::Id;
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
 use crate::sync::atomic::{AtomicBool, AtomicU16, Ordering};
-use crate::{Id, Revision};
 
 /// The maximum number of times we'll fixpoint-iterate before panicking.
 ///
@@ -545,38 +545,5 @@ impl Cycle<'_> {
     /// The counter of the current fixed point iteration.
     pub fn iteration(&self) -> u32 {
         self.iteration
-    }
-}
-
-#[derive(Debug)]
-pub enum ProvisionalStatus<'db> {
-    Provisional {
-        iteration: IterationStamp,
-        verified_at: Revision,
-        cycle_heads: &'db CycleHeads,
-    },
-    /// A provisional memo whose value was cleared while unwinding from a panic.
-    Poisoned {
-        iteration: IterationStamp,
-        verified_at: Revision,
-    },
-    Final {
-        iteration: IterationStamp,
-        verified_at: Revision,
-    },
-}
-
-impl<'db> ProvisionalStatus<'db> {
-    pub(crate) fn cycle_heads(&self) -> &'db CycleHeads {
-        match self {
-            ProvisionalStatus::Provisional { cycle_heads, .. } => cycle_heads,
-            ProvisionalStatus::Poisoned { .. } | ProvisionalStatus::Final { .. } => {
-                empty_cycle_heads()
-            }
-        }
-    }
-
-    pub(crate) const fn is_provisional(&self) -> bool {
-        matches!(self, ProvisionalStatus::Provisional { .. })
     }
 }

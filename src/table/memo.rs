@@ -217,10 +217,6 @@ impl<'a> MemoSlot<'a> {
         }
     }
 
-    pub(crate) fn index(&self) -> MemoIngredientIndex {
-        self.memo_ingredient_index
-    }
-
     /// Loads the current memo and checks its registered type.
     #[inline]
     pub(crate) fn get<M: Memo>(&self) -> Option<&'a M> {

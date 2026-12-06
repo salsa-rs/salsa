@@ -62,10 +62,10 @@ where
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
 
         zalsa.unwind_if_revision_cancelled(zalsa_local);
-        let _claim_guard =
+        let mut claim_guard =
             match self
                 .sync_table
-                .try_claim(zalsa, zalsa_local, key, Reentrancy::Deny)
+                .try_claim(zalsa, zalsa_local, key, Reentrancy::Allow)
             {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
@@ -111,7 +111,7 @@ where
                 origin_and_extra: OriginAndExtra::assigned(active_query_key),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(),
-                verified_final: AtomicBool::new(!is_provisional),
+                invalidated: AtomicBool::new(false),
             },
             stale_tracked_structs: Vec::new(),
         };
@@ -145,6 +145,7 @@ where
             key
         );
         if is_provisional {
+            claim_guard.set_release_mode(super::sync::ReleaseMode::TransferTo(active_query_key));
             zalsa
                 .versions
                 .stage(database_key_index, memo, Some(active_query_key));

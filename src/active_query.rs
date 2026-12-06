@@ -101,10 +101,6 @@ impl ActiveQuery {
         &self.cycle_heads
     }
 
-    pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
-        DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
-    }
-
     pub(super) fn add_read(
         &mut self,
         input: DatabaseKeyIndex,
@@ -134,6 +130,9 @@ impl ActiveQuery {
         }
 
         self.cycle_heads.extend(cycle_heads);
+        if !cycle_heads.is_empty() {
+            self.untracked_read |= revisions.is_derived_untracked();
+        }
         #[cfg(feature = "accumulator")]
         {
             self.accumulated_inputs |= accumulated_inputs;
@@ -245,7 +244,6 @@ impl ActiveQuery {
 
         #[cfg(feature = "accumulator")]
         let accumulated_inputs = AtomicInputAccumulatedValues::new(accumulated_inputs);
-        let verified_final = cycle_heads.is_empty();
         let (active_tracked_structs, stale_tracked_structs) = tracked_struct_ids.drain();
 
         let extra = QueryRevisionsExtra::new(
@@ -263,7 +261,6 @@ impl ActiveQuery {
             extra,
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
-            verified_final,
             stale_tracked_structs,
         }
     }
@@ -334,14 +331,6 @@ impl ActiveQuery {
                 "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
             );
         }
-    }
-}
-
-pub(crate) struct DetachedInputOutputs(FxIndexSet<QueryEdge>);
-
-impl DetachedInputOutputs {
-    pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
-        &self.0
     }
 }
 
@@ -424,26 +413,6 @@ impl QueryStack {
         completion.finish(&mut active_query.input_outputs)
     }
 
-    pub(crate) fn pop_detached_completion(
-        &mut self,
-        key: DatabaseKeyIndex,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-        #[cfg(debug_assertions)] push_len: usize,
-    ) -> QueryCompletion {
-        let active_query = self.pop_active_query(
-            key,
-            #[cfg(debug_assertions)]
-            push_len,
-        );
-        let completion = active_query.prepare_completion(iteration, force_extra);
-        let DetachedInputOutputs(mut reusable_frame_input_outputs) = detached_input_outputs;
-        clear_input_outputs(&mut reusable_frame_input_outputs);
-        active_query.input_outputs = reusable_frame_input_outputs;
-        completion
-    }
-
     pub(crate) fn pop_active_query(
         &mut self,
         key: DatabaseKeyIndex,
@@ -466,7 +435,6 @@ pub(crate) struct QueryCompletion {
     extra: QueryRevisionsExtra,
     #[cfg(feature = "accumulator")]
     accumulated_inputs: AtomicInputAccumulatedValues,
-    verified_final: bool,
     stale_tracked_structs: Vec<(Identity, Id)>,
 }
 
@@ -492,7 +460,7 @@ impl QueryCompletion {
                 origin_and_extra,
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: self.accumulated_inputs,
-                verified_final: AtomicBool::new(self.verified_final),
+                invalidated: AtomicBool::new(false),
             },
             stale_tracked_structs: self.stale_tracked_structs,
         }

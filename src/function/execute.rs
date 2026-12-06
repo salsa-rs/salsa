@@ -1,16 +1,15 @@
 use indexmap::map::Entry;
 
 use crate::active_query::CompletedQuery;
-use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
+use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp};
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
-use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
+use crate::hash::FxIndexMap;
 use crate::plumbing::ZalsaLocal;
-use crate::sync::thread;
 use crate::tracked_struct::Identity;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
+use crate::zalsa::Zalsa;
+use crate::zalsa_local::{ActiveQueryGuard, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
@@ -53,6 +52,12 @@ where
             })
         });
 
+        if let Some(old) = opt_old_memo.filter(|m| m.header.revisions.version().is_none()) {
+            old.header
+                .revisions
+                .invalidated
+                .store(true, crate::sync::atomic::Ordering::Release);
+        }
         let (new_value, mut completed_query) = match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
                 let (new_value, active_query) = Self::execute_query(
@@ -226,7 +231,7 @@ where
             // to test if the cycle converged.
             let last_provisional_memo = last_provisional_memo_opt.unwrap_or_else(|| {
                 // This is our first time around the loop; a provisional value must have been
-                // inserted into the memo table when the cycle was hit, so let's pull our
+                // staged in the solve when the cycle was hit, so let's pull our
                 // initial provisional value from there.
                 let memo = zalsa
                     .versions
@@ -239,14 +244,14 @@ where
                         )
                     });
 
-                debug_assert!(memo.header.may_be_provisional());
+                debug_assert!(memo.header.is_private());
                 memo
             });
 
             let last_provisional_value = last_provisional_memo.value();
 
             let last_provisional_value = last_provisional_value.expect(
-                "`fetch_cold_cycle` should have inserted a provisional memo with Cycle::initial",
+                "`fetch_cold_cycle` should have staged a provisional memo with Cycle::initial",
             );
             tracing::debug!(
                 "{database_key_index:?}: execute: \
@@ -373,7 +378,7 @@ impl MemoHeader {
         // Carry over outputs and revision metadata from a previous iteration so that
         // tracked structs owned by the query remain alive even if this iteration no
         // longer creates them. Inputs are recorded when the previous result is read.
-        if self.may_be_provisional() && self.verified_at.load() == zalsa.current_revision() {
+        if self.is_private() && self.verified_at.load() == zalsa.current_revision() {
             active_query.seed_iteration(&self.revisions);
         }
     }
@@ -561,32 +566,11 @@ fn collect_all_cycle_heads(
         let mut max_iteration = IterationStamp::default();
         let mut depends_on_self = false;
 
-        let function = zalsa
-            .lookup_ingredient(current_head.ingredient_index())
-            .as_function()
-            .expect("cycle heads must be function ingredients");
-
-        let provisional_status = function
-            .provisional_status(zalsa, current_head.key_index())
-            .expect("cycle head memo must have been created during the execution");
-
-        if let ProvisionalStatus::Poisoned {
-            iteration,
-            verified_at,
-        } = provisional_status
-        {
-            tracing::warn!(
-                "Propagating panic for poisoned cycle head {current_head:?} from {verified_at:?} at {iteration:?}"
-            );
+        let Some(head) = zalsa.versions.private(current_head) else {
+            // Another owner unwound after a read. This frame cannot publish.
             Cancelled::PropagatedPanic.throw();
-        }
-
-        // A query should only ever depend on other heads that are provisional.
-        // If this invariant is violated, it means that this query participates in a cycle,
-        // but it wasn't executed in the last iteration of said cycle.
-        assert!(provisional_status.is_provisional());
-
-        for (head, known_head) in provisional_status.cycle_heads().left_join(query_heads) {
+        };
+        for (head, known_head) in head.header().cycle_heads().left_join(query_heads) {
             let iteration = head.iteration.load();
             max_iteration = max_iteration.max(iteration);
 
@@ -664,7 +648,6 @@ fn complete_cycle_participant(
 
     let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
 
-    *completed_query.revisions.verified_final.get_mut() = false;
     completed_query
         .revisions
         .set_cycle_heads(cycle_heads, iteration);
@@ -714,7 +697,6 @@ fn try_complete_cycle_head(
         completed_query
             .revisions
             .set_cycle_converged(this_converged);
-        *completed_query.revisions.verified_final.get_mut() = false;
 
         // Transfer ownership of this query to the outer cycle, so that it can claim it
         // and other threads don't compete for the same lock.
@@ -790,7 +772,6 @@ fn try_complete_cycle_head(
     completed_query
         .revisions
         .set_cycle_heads(cycle_heads, iteration);
-    *completed_query.revisions.verified_final.get_mut() = false;
 
     Err((completed_query, iteration))
 }

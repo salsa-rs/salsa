@@ -37,7 +37,7 @@ impl MemoHeader {
         // TODO: Write a test that demonstrates that backdating queries participating in a cycle isn't safe
         // OR write many tests showing that it is (and fixing the case where it didn't correctly account for today).
         revisions.cycle_heads().is_empty()
-            && !self.may_be_provisional()
+            && !self.is_private()
             // Careful: if the value became less durable than it
             // used to be, that is a "breaking change" that our
             // consumers must be aware of. Becoming *more* durable

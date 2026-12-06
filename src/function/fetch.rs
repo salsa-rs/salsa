@@ -5,9 +5,9 @@ use crate::function::memo::Memo;
 use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
+use crate::zalsa::Zalsa;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Cancelled, DatabaseKeyIndex, Id};
+use crate::{DatabaseKeyIndex, Id};
 
 impl<C> IngredientImpl<C>
 where
@@ -101,7 +101,7 @@ where
             true,
         );
 
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
+        if can_shallow_update.yes() {
             memo.header
                 .update_shallow(zalsa, database_key_index, can_shallow_update);
 
@@ -180,7 +180,7 @@ where
             CycleRecoveryStrategy::Fixpoint | CycleRecoveryStrategy::FallbackImmediate => {
                 let cancellation_count = zalsa.runtime().cancellation_count();
                 // check if there's a provisional value for this query
-                // Note we don't `validate_may_be_provisional` the memo here as we want to reuse an
+                // Note we don't `validate_is_private` the memo here as we want to reuse an
                 // existing provisional memo if it exists
                 let last_provisional_memo = zalsa
                     .versions
@@ -188,7 +188,7 @@ where
                     .map(|m| m.typed::<C>())
                     .filter(|memo| {
                         memo.header.verified_at.load() == zalsa.current_revision()
-                            && memo.header.may_be_provisional()
+                            && memo.header.is_private()
                             && memo.header.revisions.iteration().cancellation_count()
                                 == cancellation_count
                     });

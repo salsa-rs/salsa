@@ -17,9 +17,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
-};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
@@ -446,12 +444,9 @@ pub(crate) struct QueryRevisions {
     #[cfg(feature = "accumulator")]
     pub(super) accumulated_inputs: AtomicInputAccumulatedValues,
 
-    /// Are the `cycle_heads` verified to not be provisional anymore?
-    ///
-    /// Note that this field could be in `QueryRevisionsExtra` as it is only
-    /// relevant for queries that participate in a cycle, but we get it for
-    /// free anyways due to padding.
-    pub(super) verified_final: AtomicBool,
+    /// A failed verification started a replacement. Retain the old value
+    /// for equality and output reconciliation, including across an unwind.
+    pub(super) invalidated: AtomicBool,
 }
 
 use crate::function::versions::{Publication, Selection, VersionId};
@@ -494,6 +489,12 @@ impl QueryRevisions {
         let outputs: Vec<_> = self.origin().edges().iter_outputs().collect();
         let origin_and_extra = match self.origin() {
             QueryOriginRef::Assigned(owner) => OriginAndExtra::assigned_with_extra(owner, extra),
+            _ if self.is_derived_untracked() || decision.is_derived_untracked() => {
+                OriginAndExtra::derived_untracked(
+                    outputs.into_iter(),
+                    QueryRevisionsExtra(Some(extra)),
+                )
+            }
             _ => OriginAndExtra::derived(outputs.into_iter(), QueryRevisionsExtra(Some(extra))),
         };
         Self {
@@ -544,7 +545,7 @@ impl QueryRevisions {
         let QueryRevisions {
             changed_at: _,
             durability: _,
-            verified_final: _,
+            invalidated: _,
             origin_and_extra,
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
@@ -752,7 +753,7 @@ impl QueryRevisions {
             ),
             #[cfg(feature = "accumulator")]
             accumulated_inputs: Default::default(),
-            verified_final: AtomicBool::new(true),
+            invalidated: AtomicBool::new(false),
         }
     }
 
@@ -766,7 +767,6 @@ impl QueryRevisions {
         extra.cycle_heads.insert(query, iteration);
         extra.iteration = iteration.into();
         extra.cycle_converged = false;
-        *self.verified_final.get_mut() = false;
         self
     }
 
@@ -1998,14 +1998,6 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
 
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
-    }
-
     /// Invoked when the query has successfully completed execution.
     fn complete(self, iteration: IterationStamp) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
@@ -2026,49 +2018,6 @@ impl<'me> ActiveQueryGuard<'me> {
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
         self.complete(iteration)
-    }
-
-    fn pop_detached_completion(
-        self,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let completion = self.local_state.with_query_stack_mut(move |stack| {
-            stack.pop_detached_completion(
-                self.database_key_index,
-                iteration,
-                detached_input_outputs,
-                force_extra,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-        });
-        std::mem::forget(self);
-        completion
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
-    }
-
-    pub(crate) fn pop_completion(
-        self,
-        iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
-        guard.pop_detached_completion(iteration, input_outputs, force_extra)
     }
 }
 
@@ -2220,7 +2169,7 @@ pub(crate) mod persistence {
             let QueryRevisions {
                 changed_at,
                 durability,
-                ref verified_final,
+                ref invalidated,
                 #[cfg(feature = "accumulator")]
                     accumulated_inputs: _, // TODO: Support serializing accumulators
                 ref origin_and_extra,
@@ -2231,7 +2180,7 @@ pub(crate) mod persistence {
                 durability,
                 extra: origin_and_extra.extra(),
                 origin: serialized_origin,
-                verified_final: AtomicBool::new(verified_final.load(Ordering::Relaxed)),
+                verified_final: AtomicBool::new(!invalidated.load(Ordering::Relaxed)),
             }
         }
     }
@@ -2260,7 +2209,7 @@ pub(crate) mod persistence {
                 origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
-                verified_final: revisions.verified_final,
+                invalidated: AtomicBool::new(!revisions.verified_final.load(Ordering::Relaxed)),
             })
         }
     }
