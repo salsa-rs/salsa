@@ -43,7 +43,6 @@
 use thin_vec::{ThinVec, thin_vec};
 
 use crate::Id;
-use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
 
 /// The maximum number of times we'll fixpoint-iterate before panicking.
@@ -205,15 +204,6 @@ impl CycleHeads {
         }
 
         self.extend_sorted(other.iter().map(|h| (h.database_key_index, h.iteration)));
-    }
-
-    pub(crate) fn extend_missing(&mut self, missing: FxIndexMap<DatabaseKeyIndex, IterationStamp>) {
-        if missing.is_empty() {
-            return;
-        }
-        self.extend_sorted(
-            missing.sorted_unstable_by(|a, _, b, _| Self::sort_key(*a).cmp(&Self::sort_key(*b))),
-        );
     }
 
     /// Extends the set with heads in strictly increasing key order.

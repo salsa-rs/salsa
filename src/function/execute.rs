@@ -1,17 +1,15 @@
 use super::versions::Fetched;
-use indexmap::map::Entry;
 
 use crate::active_query::CompletedQuery;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp};
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
-use crate::hash::FxIndexMap;
 use crate::plumbing::ZalsaLocal;
 use crate::tracked_struct::Identity;
 use crate::zalsa::Zalsa;
 use crate::zalsa_local::{ActiveQueryGuard, QueryRevisions};
-use crate::{Cancelled, Cycle, tracing};
+use crate::{Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
 impl<C> IngredientImpl<C>
@@ -82,7 +80,7 @@ where
         };
 
         let provisional = !completed_query.working.cycle_heads.is_empty();
-        if provisional && claim_guard.owner().is_none() {
+        if provisional && matches!(C::CYCLE_STRATEGY, CycleRecoveryStrategy::Panic) {
             let owner = outer_cycle(
                 zalsa,
                 claim_guard.zalsa_local(),
@@ -136,12 +134,9 @@ where
             completed_query.revisions,
         );
         let memo = if versioned {
-            let memo = zalsa.versions.stage(
-                database_key_index,
-                memo,
-                completed_query.working,
-                claim_guard.owner(),
-            );
+            let memo = zalsa
+                .versions
+                .stage(database_key_index, memo, completed_query.working);
             if provisional {
                 memo
             } else {
@@ -325,7 +320,6 @@ where
                 database_key_index,
                 Memo::<C>::new(Some(new_value), current_revision, completed_query.revisions),
                 completed_query.working,
-                None,
             );
 
             last_provisional_memo_opt = Some(new_memo.version());
@@ -414,7 +408,9 @@ fn try_complete_query<'db>(
     }
 
     let (max_iteration, depends_on_self) =
-        collect_all_cycle_heads(zalsa, &mut cycle_heads, database_key_index, iteration);
+        zalsa
+            .versions
+            .collect_heads(&mut cycle_heads, database_key_index, iteration);
 
     let outer_cycle = outer_cycle(
         zalsa,
@@ -528,105 +524,6 @@ fn outer_cycle(
         .map(|head| head.database_key_index)
 }
 
-/// Ensure that we resolve the latest cycle heads from any provisional value this query depended on during execution.
-///
-/// ```txt
-/// E -> C -> D -> B -> A -> B (cycle)
-///                     -- A completes, heads = [B]
-/// E -> C -> D -> B -> C (cycle)
-///                  -> D (cycle)
-///                -- B completes, heads = [B, C, D]
-/// E -> C -> D -> E (cycle)
-///           -- D completes, heads = [E, B, C, D]
-/// E -> C
-///      -- C completes, heads = [E, B, C, D]
-/// E -> X -> A
-///      -- X completes, heads = [B]
-/// ```
-///
-/// Note how `X` only depends on `A`. It doesn't know that it's part of the outer cycle `X`.
-/// An old implementation resolved the cycle heads 1-level deep but that's not enough, because
-/// `X` then completes with `[B, C, D]` as it's heads. But `B`, `C`, and `D` are no longer on the stack
-/// when `X` completes (which is the real outermost cycle). That's why we need to resolve all cycle heads
-/// recursively, so that `X` completes with `[B, C, D, E]
-fn collect_all_cycle_heads(
-    zalsa: &Zalsa,
-    cycle_heads: &mut CycleHeads,
-    database_key_index: DatabaseKeyIndex,
-    iteration: IterationStamp,
-) -> (IterationStamp, bool) {
-    fn collect_recursive(
-        zalsa: &Zalsa,
-        current_head: DatabaseKeyIndex,
-        me: DatabaseKeyIndex,
-        query_heads: &CycleHeads,
-        missing_heads: &mut FxIndexMap<DatabaseKeyIndex, IterationStamp>,
-    ) -> (IterationStamp, bool) {
-        if current_head == me {
-            return (IterationStamp::default(), true);
-        }
-
-        let mut max_iteration = IterationStamp::default();
-        let mut depends_on_self = false;
-
-        let Some(head) = zalsa.versions.working(current_head) else {
-            // Another owner unwound after a read. This frame cannot publish.
-            Cancelled::PropagatedPanic.throw();
-        };
-        for (head, known_head) in head.working.cycle_heads.left_join(query_heads) {
-            let iteration = head.iteration;
-            max_iteration = max_iteration.max(iteration);
-
-            if known_head.is_some() {
-                continue;
-            }
-
-            let key = head.database_key_index;
-            match missing_heads.entry(key) {
-                Entry::Occupied(entry) => {
-                    assert_eq!(
-                        *entry.get(),
-                        iteration,
-                        "different iterations for cycle head {key:?}"
-                    );
-                    continue;
-                }
-                Entry::Vacant(entry) => {
-                    entry.insert(iteration);
-                }
-            }
-
-            let (nested_max_iteration, nested_depends_on_self) =
-                collect_recursive(zalsa, key, me, query_heads, missing_heads);
-
-            max_iteration = max_iteration.max(nested_max_iteration);
-            depends_on_self |= nested_depends_on_self;
-        }
-
-        (max_iteration, depends_on_self)
-    }
-
-    let mut missing_heads = FxIndexMap::default();
-    let mut max_iteration = iteration;
-    let mut depends_on_self = false;
-    for head in &*cycle_heads {
-        let (recursive_max_iteration, recursive_depends_on_self) = collect_recursive(
-            zalsa,
-            head.database_key_index,
-            database_key_index,
-            cycle_heads,
-            &mut missing_heads,
-        );
-
-        max_iteration = max_iteration.max(recursive_max_iteration);
-        depends_on_self |= recursive_depends_on_self;
-    }
-
-    cycle_heads.extend_missing(missing_heads);
-
-    (max_iteration, depends_on_self)
-}
-
 // Called when completing the query of a cycle head participating
 // in an outer cycle head (which doesn't depend on itself).
 fn complete_cycle_participant(
@@ -704,20 +601,7 @@ fn try_complete_cycle_head(
 
     // This is the outermost cycle, drive the cycle forward:
     // ..test if all inner cycles have converged as well.
-    let converged = this_converged
-        && cycle_heads.iter_not_eq(me).all(|head| {
-            let database_key_index = head.database_key_index;
-            let converged = zalsa
-                .versions
-                .working(database_key_index)
-                .is_none_or(|v| v.working.cycle_converged);
-
-            if !converged {
-                tracing::debug!("inner cycle {database_key_index:?} has not converged",);
-            }
-
-            converged
-        });
+    let converged = this_converged && zalsa.versions.nested_converged(&cycle_heads, me);
 
     if converged {
         tracing::debug!(

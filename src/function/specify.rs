@@ -142,12 +142,9 @@ where
         );
         if is_provisional {
             claim_guard.set_release_mode(super::sync::ReleaseMode::TransferTo(active_query_key));
-            zalsa.versions.stage(
-                database_key_index,
-                memo,
-                completed_query.working,
-                Some(active_query_key),
-            );
+            zalsa
+                .versions
+                .stage(database_key_index, memo, completed_query.working);
         } else {
             self.insert_memo(zalsa, key, memo, memo_ingredient_index);
         }

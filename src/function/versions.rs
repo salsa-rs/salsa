@@ -7,6 +7,7 @@ use std::sync::{Arc, Weak};
 use super::memo::MemoHeader;
 use super::{Configuration, IngredientImpl, Memo};
 use crate::DatabaseKeyIndex;
+use crate::cycle::{CycleHeads, IterationStamp};
 use crate::hash::{FxHashMap, FxHashSet};
 use crate::revision::AtomicRevision;
 use crate::sync::{
@@ -23,8 +24,8 @@ pub(crate) struct VersionId(pub(crate) u32);
 /// snapshot through a transfer, independently of the execution's lifetime.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct Working {
-    pub(crate) cycle_heads: crate::cycle::CycleHeads,
-    pub(crate) iteration: crate::cycle::IterationStamp,
+    pub(crate) cycle_heads: CycleHeads,
+    pub(crate) iteration: IterationStamp,
     pub(crate) cycle_converged: bool,
 }
 
@@ -35,11 +36,7 @@ pub(crate) struct ActiveVersion {
 }
 
 impl ActiveVersion {
-    fn advance(
-        active: &mut Arc<Self>,
-        key: DatabaseKeyIndex,
-        iteration: crate::cycle::IterationStamp,
-    ) {
+    fn advance(active: &mut Arc<Self>, key: DatabaseKeyIndex, iteration: IterationStamp) {
         let working = &mut Arc::make_mut(active).working;
         debug_assert!(working.iteration <= iteration);
         working.iteration = iteration;
@@ -53,7 +50,7 @@ pub(super) enum Recursive<'db, C: Configuration> {
     Head(Fetched<'db, C>),
     Initialize {
         previous: Option<(VersionId, &'db Memo<C>)>,
-        iteration: crate::cycle::IterationStamp,
+        iteration: IterationStamp,
     },
 }
 
@@ -194,8 +191,6 @@ struct State {
     entries: Vec<Entry>,
     private: FxHashMap<DatabaseKeyIndex, Arc<ActiveVersion>>,
     seeds: FxHashMap<DatabaseKeyIndex, VersionId>,
-    owners: FxHashMap<DatabaseKeyIndex, DatabaseKeyIndex>,
-    children: FxHashMap<DatabaseKeyIndex, FxHashSet<DatabaseKeyIndex>>,
 }
 
 struct Entry {
@@ -284,27 +279,14 @@ impl State {
         &self.entries[(id.0 - self.base) as usize]
     }
 
-    fn detach(&mut self, key: DatabaseKeyIndex) {
-        if let Some(owner) = self.owners.remove(&key)
-            && let Some(children) = self.children.get_mut(&owner)
-        {
-            children.remove(&key);
-        }
-    }
-
-    fn take_solve(&mut self, key: DatabaseKeyIndex) -> FxHashMap<DatabaseKeyIndex, VersionId> {
-        let mut todo = vec![key];
-        let mut members = FxHashMap::default();
-        while let Some(key) = todo.pop() {
-            self.detach(key);
-            if let Some(id) = self.private.remove(&key) {
-                members.insert(key, id.id);
-            }
-            if let Some(children) = self.children.remove(&key) {
-                todo.extend(children);
-            }
-        }
-        members
+    fn take_solve(
+        &mut self,
+        claims: &[DatabaseKeyIndex],
+    ) -> FxHashMap<DatabaseKeyIndex, VersionId> {
+        claims
+            .iter()
+            .filter_map(|key| self.private.remove(key).map(|active| (*key, active.id)))
+            .collect()
     }
 }
 
@@ -364,34 +346,19 @@ impl VersionStore {
         key: DatabaseKeyIndex,
         memo: Memo<C>,
         working: Working,
-        owner: Option<DatabaseKeyIndex>,
     ) -> Fetched<'_, C> {
         let mut state = self.state.lock();
-        let active = self.insert(&mut state, key, Arc::new(memo), working, owner);
-        Self::fetched(&state, active)
-    }
-
-    fn insert(
-        &self,
-        state: &mut State,
-        key: DatabaseKeyIndex,
-        memo: Arc<dyn Execution>,
-        working: Working,
-        owner: Option<DatabaseKeyIndex>,
-    ) -> Arc<ActiveVersion> {
         let id = VersionId(state.next());
         assert!(id.0 < u32::MAX, "exhausted cycle version IDs");
         let active = Arc::new(ActiveVersion { id, working });
-        state.entries.push(Entry { key, memo });
+        state.entries.push(Entry {
+            key,
+            memo: Arc::new(memo),
+        });
         state.seeds.remove(&key);
         state.private.insert(key, active.clone());
-        if let Some(owner) = owner {
-            state.detach(key);
-            state.children.entry(owner).or_default().insert(key);
-            state.owners.insert(key, owner);
-        }
         self.active.store(true, Ordering::Release);
-        active
+        Self::fetched(&state, active)
     }
 
     fn get(&self, id: VersionId) -> Option<(DatabaseKeyIndex, VersionRef<'_>)> {
@@ -415,8 +382,51 @@ impl VersionStore {
         self.active.load(Ordering::Acquire) && self.state.lock().private.contains_key(&key)
     }
 
-    pub(super) fn working(&self, key: DatabaseKeyIndex) -> Option<Arc<ActiveVersion>> {
-        self.state.lock().private.get(&key).cloned()
+    /// A member can acquire another outer head after this query read it.
+    /// Follow those changes through the private selections in one snapshot.
+    pub(super) fn collect_heads(
+        &self,
+        heads: &mut CycleHeads,
+        me: DatabaseKeyIndex,
+        mut iteration: IterationStamp,
+    ) -> (IterationStamp, bool) {
+        let mut todo: smallvec::SmallVec<[_; 4]> = heads
+            .iter_not_eq(me)
+            .map(|h| h.database_key_index)
+            .collect();
+        if !todo.is_empty() {
+            let state = self.state.lock();
+            let mut missing = CycleHeads::default();
+            while let Some(key) = todo.pop() {
+                let Some(active) = state.private.get(&key) else {
+                    // Another owner unwound after the read.
+                    crate::Cancelled::PropagatedPanic.throw();
+                };
+                for (head, known) in active.working.cycle_heads.left_join(heads) {
+                    iteration = iteration.max(head.iteration);
+                    let key = head.database_key_index;
+                    if known.is_none() && missing.insert(key, head.iteration) && key != me {
+                        todo.push(key);
+                    }
+                }
+            }
+            heads.extend(&missing);
+        }
+        (iteration, heads.contains(&me))
+    }
+
+    pub(super) fn nested_converged(&self, heads: &CycleHeads, me: DatabaseKeyIndex) -> bool {
+        let mut nested = heads.iter_not_eq(me).peekable();
+        if nested.peek().is_none() {
+            return true;
+        }
+        let state = self.state.lock();
+        nested.all(|h| {
+            state
+                .private
+                .get(&h.database_key_index)
+                .is_none_or(|a| a.working.cycle_converged)
+        })
     }
 
     /// Only a transferred claim can already have a private member. Initializers
@@ -499,9 +509,9 @@ impl VersionStore {
 
     pub(super) fn advance_nested(
         &self,
-        heads: &crate::cycle::CycleHeads,
+        heads: &CycleHeads,
         me: DatabaseKeyIndex,
-        iteration: crate::cycle::IterationStamp,
+        iteration: IterationStamp,
     ) {
         let mut nested = heads.iter_not_eq(me).peekable();
         if nested.peek().is_none() {
@@ -516,20 +526,24 @@ impl VersionStore {
         }
     }
 
-    pub(super) fn abort(&self, key: DatabaseKeyIndex) {
+    pub(super) fn abort(&self, zalsa: &Zalsa, key: DatabaseKeyIndex) {
         if self.active.load(Ordering::Acquire) {
+            let claims = zalsa.runtime().solve_members(key);
             let mut state = self.state.lock();
-            state.take_solve(key);
+            for member in claims {
+                state.private.remove(&member);
+            }
             self.active
                 .store(!state.private.is_empty(), Ordering::Release);
         }
     }
 
     pub(super) fn commit(&self, zalsa: &Zalsa, key: DatabaseKeyIndex) {
+        let claims = zalsa.runtime().solve_members(key);
         let (commit, decision, selected, seeds) = {
             let mut state = self.state.lock();
             let converged = state.private[&key].working.cycle_converged;
-            let mut members = state.take_solve(key);
+            let mut members = state.take_solve(&claims);
             self.active
                 .store(!state.private.is_empty(), Ordering::Release);
 
@@ -612,8 +626,6 @@ impl VersionStore {
         if *self.active.get_mut() {
             let state = self.state.get_mut();
             state.private.clear();
-            state.owners.clear();
-            state.children.clear();
             *self.active.get_mut() = false;
         }
     }

@@ -361,6 +361,14 @@ impl Runtime {
             .unblock_runtimes_blocked_on(database_key, wait_result);
     }
 
+    /// Snapshot the claims that completing this root will release.
+    pub(crate) fn solve_members(
+        &self,
+        root: DatabaseKeyIndex,
+    ) -> smallvec::SmallVec<[DatabaseKeyIndex; 4]> {
+        self.dependency_graph.lock().solve_members(root)
+    }
+
     /// Unblocks all transferred queries that are owned by `database_key` recursively.
     ///
     /// Invoked when a query completes that has been marked as transfer target (it has

@@ -146,6 +146,18 @@ impl DependencyGraph {
         edge.notify();
     }
 
+    pub(super) fn solve_members(&self, root: DatabaseKeyIndex) -> SmallVec<[DatabaseKeyIndex; 4]> {
+        let mut members = smallvec::smallvec![root];
+        let mut next = 0;
+        while next < members.len() {
+            if let Some(children) = self.transferred_dependents.get(&members[next]) {
+                members.extend(children.into_iter().copied());
+            }
+            next += 1;
+        }
+        members
+    }
+
     /// Invoked when the query `database_key` completes and it owns the locks of other queries
     /// (the queries transferred their locks to `database_key`).
     pub(super) fn unblock_runtimes_blocked_on_transferred_queries_owned_by(

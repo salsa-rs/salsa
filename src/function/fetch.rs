@@ -222,7 +222,6 @@ where
                         completed.revisions,
                     ),
                     completed.working,
-                    None,
                 )
             }
         }
