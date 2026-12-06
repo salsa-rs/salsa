@@ -532,7 +532,12 @@ pub(crate) struct QueryRevisionsExtra(Option<QueryRevisionsExtraInner>);
 
 impl QueryRevisionsExtra {
     pub(crate) fn set_cycle_member(&mut self, member: Member) {
-        self.0.as_mut().unwrap().member = Some(member);
+        self.0
+            .as_mut()
+            .unwrap()
+            .cycle
+            .get_or_insert_default()
+            .member = Some(member);
     }
 
     /// Builds the extra data for a completing query.
@@ -568,12 +573,16 @@ impl QueryRevisionsExtra {
             Some(QueryRevisionsExtraInner {
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
-                cycle_heads: std::mem::take(cycle_heads),
+                cycle: (!cycle_heads.is_empty()).then(|| {
+                    Box::new(CycleData {
+                        heads: std::mem::take(cycle_heads),
+                        member: None,
+                    })
+                }),
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
                 unconverged_iteration: None,
-                member: None,
             })
         };
 
@@ -583,8 +592,6 @@ impl QueryRevisionsExtra {
 
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    member: Option<Member>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -623,7 +630,7 @@ struct QueryRevisionsExtraInner {
     // Only finalized memos are persisted. Their former heads belong to the
     // source database's execution and have finished before deserialization.
     #[cfg_attr(feature = "persistence", serde(skip))]
-    cycle_heads: CycleHeads,
+    cycle: Option<Box<CycleData>>,
 
     #[cfg_attr(feature = "persistence", serde(skip))]
     iteration: AtomicIterationStamp,
@@ -636,17 +643,23 @@ struct QueryRevisionsExtraInner {
     unconverged_iteration: Option<u8>,
 }
 
+// Keep the optional history out of the extra storage for non-cycle memos.
+#[derive(Default, Clone)]
+struct CycleData {
+    heads: CycleHeads,
+    member: Option<Member>,
+}
+
 impl QueryRevisionsExtraInner {
     fn empty() -> Self {
         QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
-            cycle_heads: empty_cycle_heads().clone(),
+            cycle: None,
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
             unconverged_iteration: None,
-            member: None,
         }
     }
 
@@ -656,20 +669,21 @@ impl QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
-            cycle_heads,
+            cycle,
             iteration: _,
             cycle_converged: _,
             unconverged_iteration: _,
-            member,
         } = self;
 
         #[cfg(feature = "accumulator")]
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + member.as_ref().map_or(0, Member::allocation_size)
-            + cycle_heads.allocation_size()
-            + std::mem::size_of_val(tracked_struct_ids.as_slice())
+        b + cycle.as_ref().map_or(0, |data| {
+            std::mem::size_of::<CycleData>()
+                + data.member.as_ref().map_or(0, Member::allocation_size)
+                + data.heads.allocation_size()
+        }) + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
 
@@ -693,9 +707,15 @@ impl fmt::Debug for QueryRevisionsExtraInner {
 
         let mut f = f.debug_struct("QueryRevisionsExtraInner");
 
-        f.field("cycle_heads", &self.cycle_heads)
-            .field("iteration", &self.iteration)
-            .field("cycle_converged", &self.cycle_converged);
+        f.field(
+            "cycle_heads",
+            &self
+                .cycle
+                .as_ref()
+                .map_or_else(|| empty_cycle_heads(), |data| &data.heads),
+        )
+        .field("iteration", &self.iteration)
+        .field("cycle_converged", &self.cycle_converged);
 
         #[cfg(feature = "accumulator")]
         {
@@ -718,7 +738,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 9 } else { 5 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -743,7 +763,11 @@ impl QueryRevisions {
         iteration: IterationStamp,
     ) -> Self {
         let extra = self.origin_and_extra.get_or_insert_extra();
-        extra.cycle_heads.insert(query, iteration);
+        extra
+            .cycle
+            .get_or_insert_default()
+            .heads
+            .insert(query, iteration);
         extra.iteration = iteration.into();
         extra.cycle_converged = false;
         *self.verified_final.get_mut() = false;
@@ -770,13 +794,13 @@ impl QueryRevisions {
     }
 
     pub(crate) fn cycle_member(&self) -> Option<&Member> {
-        self.extra().and_then(|extra| extra.member.as_ref())
+        self.extra()?.cycle.as_ref()?.member.as_ref()
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
     pub(crate) fn cycle_heads(&self) -> &CycleHeads {
-        match self.origin_and_extra.extra() {
-            Some(extra) => &extra.cycle_heads,
+        match self.extra().and_then(|extra| extra.cycle.as_ref()) {
+            Some(data) => &data.heads,
             None => empty_cycle_heads(),
         }
     }
@@ -784,7 +808,9 @@ impl QueryRevisions {
     /// Sets the `CycleHeads` for this query.
     pub(crate) fn set_cycle_heads(&mut self, cycle_heads: CycleHeads, iteration: IterationStamp) {
         let extra = self.origin_and_extra.get_or_insert_extra();
-        extra.cycle_heads = cycle_heads;
+        if !cycle_heads.is_empty() || extra.cycle.is_some() {
+            extra.cycle.get_or_insert_default().heads = cycle_heads;
+        }
         extra.iteration = iteration.into();
     }
 
@@ -828,9 +854,11 @@ impl QueryRevisions {
 
         extra.iteration.store_iteration(iteration);
 
-        extra
-            .cycle_heads
-            .update_iteration_count(database_key_index, iteration);
+        if let Some(cycle) = &extra.cycle {
+            cycle
+                .heads
+                .update_iteration_count(database_key_index, iteration);
+        }
     }
 
     const fn extra(&self) -> Option<&QueryRevisionsExtraInner> {
@@ -2047,6 +2075,8 @@ pub(crate) mod persistence {
                     extra
                         .0
                         .get_or_insert_with(super::QueryRevisionsExtraInner::empty)
+                        .cycle
+                        .get_or_insert_default()
                         .member = Some(history.load()?);
                     Self::derived(outputs.iter().copied(), extra)
                 }
