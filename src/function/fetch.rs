@@ -91,16 +91,16 @@ where
 
         let database_key_index = self.database_key_index(id);
 
-        let can_shallow_update = memo.header.shallow_verify_memo(
+        let header = memo.header();
+        let can_shallow_update = header.shallow_verify_memo(
             zalsa,
             database_key_index,
             #[cfg(feature = "detailed-trace")]
             true,
         );
 
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
-            memo.header
-                .update_shallow(zalsa, database_key_index, can_shallow_update);
+        if can_shallow_update.yes() && !header.may_be_provisional() {
+            header.update_shallow(zalsa, database_key_index, can_shallow_update);
 
             Some(memo)
         } else {

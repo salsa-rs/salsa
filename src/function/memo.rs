@@ -431,6 +431,19 @@ impl<C: Configuration> Memo<C> {
         }
     }
 
+    /// Only fixpoint queries can construct an iteration header. Expose that
+    /// invariant to the optimizer on the typed fetch path.
+    #[inline]
+    pub(super) fn header(&self) -> &MemoHeader {
+        match &self.header {
+            HeaderStorage::Inline(header) => header,
+            HeaderStorage::Iteration(header) => {
+                assert!(C::CYCLE_STRATEGY == crate::cycle::CycleRecoveryStrategy::Fixpoint);
+                header
+            }
+        }
+    }
+
     pub(super) fn value(&self) -> Option<&C::Output<'_>> {
         self.value.as_ref().map(|value| {
             // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
