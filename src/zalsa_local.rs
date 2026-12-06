@@ -48,6 +48,9 @@ pub struct ZalsaLocal {
 
     cancelled: CancellationToken,
     verifying_run: Cell<bool>,
+    // Keep the ordinary fetch path to a single flag check.
+    rebuilding_fallback: Cell<bool>,
+    rebuilding_runs: RefCell<crate::hash::FxHashSet<usize>>,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -94,7 +97,45 @@ impl ZalsaLocal {
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
             verifying_run: Cell::new(false),
+            rebuilding_fallback: Cell::new(false),
+            rebuilding_runs: RefCell::default(),
         }
+    }
+
+    /// While reconstructing an evicted fallback, a cached value from the
+    /// same solve would hide the recursive read that selected the fallback.
+    /// Miss only those memos. New provisional values belong to a fresh run,
+    /// and readers on other threads can continue using the published values.
+    pub(crate) fn rebuild_fallback(&self, revisions: &QueryRevisions) -> Option<impl Drop + '_> {
+        struct Reset<'a>(&'a ZalsaLocal, usize);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let mut runs = self.0.rebuilding_runs.borrow_mut();
+                runs.remove(&self.1);
+                self.0.rebuilding_fallback.set(!runs.is_empty());
+            }
+        }
+
+        // The replaced memo stays alive until the end of the revision,
+        // keeping its root allocation alive via a strong or weak reference.
+        let run = revisions.cycle_member()?.run_id();
+        self.rebuilding_fallback.set(true);
+        self.rebuilding_runs
+            .borrow_mut()
+            .insert(run)
+            .then(|| Reset(self, run))
+    }
+
+    #[inline]
+    pub(crate) fn rebuilding_fallback(&self, revisions: &QueryRevisions) -> bool {
+        self.rebuilding_fallback.get() && self.rebuilding_run(revisions)
+    }
+
+    #[cold]
+    fn rebuilding_run(&self, revisions: &QueryRevisions) -> bool {
+        revisions
+            .cycle_member()
+            .is_some_and(|run| self.rebuilding_runs.borrow().contains(&run.run_id()))
     }
 
     pub(crate) fn verifying_run(&self) -> bool {

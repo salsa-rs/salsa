@@ -70,6 +70,16 @@ where
                 let _cancellation_guard =
                     DisableLocalCancellationGuard::new(claim_guard.zalsa_local());
 
+                let _rebuilding = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
+                    opt_old_memo.filter(|m| m.value.is_none()).and_then(|m| {
+                        claim_guard
+                            .zalsa_local()
+                            .rebuild_fallback(&m.header.revisions)
+                    })
+                } else {
+                    None
+                };
+
                 self.execute_maybe_iterate(
                     db,
                     opt_old_memo,

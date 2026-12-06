@@ -360,6 +360,10 @@ impl Member {
         self.record.panic_member.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn run_id(&self) -> usize {
+        self.record.root_ptr().addr()
+    }
+
     pub(crate) fn published(&self) -> bool {
         self.record.published.load(Ordering::Acquire) == self.sequence
     }

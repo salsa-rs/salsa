@@ -42,3 +42,37 @@ fn two_queries() {
     assert_eq!(two_queries1(&db), 1);
     assert_eq!(two_queries2(&db), 1);
 }
+
+#[salsa::input]
+struct Key {
+    #[returns(copy)]
+    cyclic: bool,
+}
+
+#[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1, lru = 1)]
+fn a(db: &dyn salsa::Database, key: Key) -> u32 {
+    if key.cyclic(db) { b(db, key) + 2 } else { 0 }
+}
+
+#[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1)]
+fn b(db: &dyn salsa::Database, key: Key) -> u32 {
+    a(db, key)
+}
+
+#[test]
+fn evicted_head_still_uses_its_fallback() {
+    use salsa::{Database, Setter};
+
+    let mut db = salsa::DatabaseImpl::default();
+    let x = Key::new(&db, true);
+    let y = Key::new(&db, false);
+    assert_eq!(a(&db, x), 1);
+    a(&db, y);
+    db.trigger_lru_eviction();
+
+    // B's cached 1 would let the body of A return 3 without hitting the cycle.
+    assert_eq!(a(&db, x), 1);
+
+    x.set_cyclic(&mut db).to(false);
+    assert_eq!(a(&db, x), 0);
+}
