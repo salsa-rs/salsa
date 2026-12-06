@@ -216,3 +216,46 @@ fn snapshot_keeps_both_reads() {
     i.set_late(&mut db).to(2);
     assert_eq!(b(&db, i), 2);
 }
+
+mod interned_key {
+    use super::*;
+
+    #[salsa::interned]
+    struct Key<'db> {
+        #[returns(copy)]
+        input: Input,
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn key(db: &dyn Database, i: Input) -> Key<'_> {
+        i.early(db);
+        Key::new(db, i)
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn before(db: &dyn Database, k: Key<'_>) -> u32 {
+        k.input(db).early(db)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn head(db: &dyn Database, k: Key<'_>) -> u32 {
+        let n = before(db, k);
+        member(db, k.input(db)).max(n)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn member(db: &dyn Database, i: Input) -> u32 {
+        head(db, key(db, i))
+    }
+
+    #[test]
+    fn member_validates_the_heads_key_before_the_decision_uses_it() {
+        let mut db = salsa::DatabaseImpl::new();
+        let i = Input::new(&db, 1, 1);
+        assert_eq!(head(&db, key(&db, i)), 1);
+        db.synthetic_write(salsa::Durability::LOW);
+        // member's first read revalidates Key. The decision's first read
+        // needs that Key to access the memo table for before.
+        assert_eq!(member(&db, i), 1);
+    }
+}

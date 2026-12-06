@@ -402,9 +402,7 @@ impl MemoHeader {
                 );
 
                 let result = if let Some(publication) = self.revisions.publication() {
-                    // The decision reaches this derived selection by exact
-                    // reads, including its ordered output validations.
-                    if !zalsa.versions.verify(db, zalsa, publication.decision()) {
+                    if !publication.verify(db, zalsa) {
                         return VerifyResult::changed();
                     }
                     VerifyResult::unchanged_for_memo(&self.revisions)

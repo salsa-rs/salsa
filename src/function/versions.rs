@@ -71,7 +71,16 @@ struct Commit {
 }
 
 impl Publication {
-    pub(super) fn decision(&self) -> VersionId {
+    /// Validate the requested member first: its reads can establish the
+    /// validity of an interned key used earlier in the decision's reads.
+    /// The decision then checks inputs consumed after the member returned.
+    pub(super) fn verify(&self, db: crate::database::RawDatabase<'_>, zalsa: &Zalsa) -> bool {
+        zalsa
+            .versions
+            .verify_selection(db, zalsa, self.selected, self.commit.decision)
+    }
+
+    fn decision(&self) -> VersionId {
         self.commit.decision
     }
 
@@ -664,40 +673,56 @@ impl VersionStore {
         }
     }
 
+    #[cfg(all(
+        test,
+        feature = "inventory",
+        feature = "macros",
+        not(feature = "shuttle")
+    ))]
+    fn verify(&self, db: crate::database::RawDatabase<'_>, zalsa: &Zalsa, id: VersionId) -> bool {
+        self.verify_selection(db, zalsa, id, id)
+    }
+
     /// Exact edges form a DAG in execution order. Finish children before
     /// updating their parent, so any participant can reuse a successful walk.
-    pub(super) fn verify(
+    fn verify_selection(
         &self,
         db: crate::database::RawDatabase<'_>,
         zalsa: &Zalsa,
-        root: VersionId,
+        selected: VersionId,
+        decision: VersionId,
     ) -> bool {
-        use crate::zalsa_local::{QueryEdgeKind, QueryOriginRef};
+        use crate::zalsa_local::QueryEdgeKind;
         let now = zalsa.current_revision();
-        let mut stack = Vec::new();
-        let mut next = Some(root);
-        loop {
-            if let Some(id) = next.take() {
-                let Some((key, memo)) = self.get(id) else {
+        let push = |stack: &mut Vec<_>, id| {
+            let Some((key, memo)) = self.get(id) else {
+                return false;
+            };
+            let (verified_at, origin) = memo.parts();
+            let since = verified_at.load();
+            if since != now {
+                let QueryOriginRef::Derived(edges) = origin.origin() else {
                     return false;
                 };
-                let (verified_at, origin) = memo.parts();
-                let since = verified_at.load();
-                if since != now {
-                    match origin.origin() {
-                        QueryOriginRef::Derived(edges) => {
-                            stack.push((key, verified_at, since, edges.iter()))
-                        }
-                        _ => return false,
-                    }
-                }
+                stack.push((key, verified_at, since, edges.iter()));
             }
-            let Some((key, verified_at, since, edges)) = stack.last_mut() else {
-                return true;
-            };
+            true
+        };
+        let mut stack = Vec::new();
+        if !push(&mut stack, decision) {
+            return false;
+        }
+        // An already verified decision certifies every derived selection.
+        // On a miss, walk the requested member before the decision's first edge.
+        if !stack.is_empty() && selected != decision && !push(&mut stack, selected) {
+            return false;
+        }
+        while let Some((key, verified_at, since, edges)) = stack.last_mut() {
             if let Some(edge) = edges.next() {
                 if let Some(id) = edge.version() {
-                    next = Some(id);
+                    if !push(&mut stack, id) {
+                        return false;
+                    }
                 } else if edge.kind() == QueryEdgeKind::Output {
                     edge.key().mark_validated_output(zalsa, *key);
                 } else if !edge
@@ -712,6 +737,7 @@ impl VersionStore {
                 stack.pop();
             }
         }
+        true
     }
 }
 
