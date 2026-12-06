@@ -1,7 +1,8 @@
 #![cfg(feature = "inventory")]
 
-#[cfg(feature = "persistence")]
 mod common;
+
+use common::{LogDatabase, LoggerDatabase};
 
 use salsa::{Database, Setter};
 
@@ -99,7 +100,6 @@ fn member_validates_the_head_argument_before_visiting_the_run() {
 #[cfg(feature = "persistence")]
 #[test]
 fn restored_participant_reuses_the_published_run() {
-    use common::LogDatabase;
     let mut db = salsa::DatabaseImpl::new();
     let input = Input::new(&db, 1, 1);
     assert_eq!(head(&db, input), 1);
@@ -181,35 +181,31 @@ fn late_untracked_read_reaches_participant() {
 /// and an ordinary read of the same member through the bridge.
 #[test]
 fn verifies_a_member_read_both_provisionally_and_after_publication() {
-    thread_local! {
-        static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn head(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn head(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("head".to_owned());
         (bridge(db, input) && inner(db, input)) || input.early(db) != 0
     }
 
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn bridge(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn bridge(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("bridge".to_owned());
         inner(db, input)
     }
 
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn inner(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn inner(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("inner".to_owned());
         inner(db, input) || head(db, input)
     }
 
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = LoggerDatabase::default();
     let input = Input::new(&db, 1, 0);
     assert!(head(&db, input));
     db.synthetic_write(salsa::Durability::LOW);
-    CALLS.set(0);
+    db.clear_logs();
     assert!(head(&db, input));
-    assert_eq!(CALLS.get(), 0);
+    db.assert_logs_len(0);
     input.set_early(&mut db).to(0);
     assert!(!head(&db, input));
 }
@@ -219,13 +215,9 @@ fn verifies_a_member_read_both_provisionally_and_after_publication() {
 /// that later call during inner's proof would try to claim consumer again.
 #[test]
 fn provisional_read_excludes_a_later_call_to_its_consumer() {
-    thread_local! {
-        static CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn outer(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn outer(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("outer".to_owned());
         if outer(db, input) {
             consumer(db, input)
         } else {
@@ -234,24 +226,24 @@ fn provisional_read_excludes_a_later_call_to_its_consumer() {
     }
 
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn inner(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn inner(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("inner".to_owned());
         inner(db, input) || outer(db, input) || input.early(db) != 0
     }
 
     #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
-    fn consumer(db: &dyn Database, input: Input) -> bool {
-        CALLS.set(CALLS.get() + 1);
+    fn consumer(db: &dyn LogDatabase, input: Input) -> bool {
+        db.push_log("consumer".to_owned());
         inner(db, input)
     }
 
-    let mut db = salsa::DatabaseImpl::default();
+    let mut db = LoggerDatabase::default();
     let input = Input::new(&db, 1, 0);
     assert!(outer(&db, input));
     db.synthetic_write(salsa::Durability::LOW);
-    CALLS.set(0);
+    db.clear_logs();
     assert!(consumer(&db, input));
-    assert_eq!(CALLS.get(), 0);
+    db.assert_logs_len(0);
     input.set_early(&mut db).to(0);
     assert!(!consumer(&db, input));
 }
