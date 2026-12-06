@@ -115,11 +115,7 @@ impl ActiveQuery {
         self.changed_at = self.changed_at.max(revisions.changed_at);
 
         #[cfg(feature = "accumulator")]
-        let accumulated_inputs = if revisions.accumulated().is_some() {
-            InputAccumulatedValues::Any
-        } else {
-            revisions.accumulated_inputs.load()
-        };
+        let accumulated_inputs = revisions.accumulated_including_inputs();
 
         #[cfg(feature = "persistence")]
         let record_input = true;

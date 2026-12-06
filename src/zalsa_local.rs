@@ -15,7 +15,7 @@ use thin_vec::ThinVec;
 #[cfg(feature = "accumulator")]
 use crate::accumulator::{
     Accumulator,
-    accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues},
+    accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
 use crate::active_query::{
     ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
@@ -722,6 +722,16 @@ impl QueryRevisions {
             .extra()
             .map(|extra| &extra.accumulated)
             .filter(|map| !map.is_empty())
+    }
+
+    /// Whether this query or any of its inputs has accumulated values.
+    #[cfg(feature = "accumulator")]
+    #[inline]
+    pub(crate) fn accumulated_including_inputs(&self) -> InputAccumulatedValues {
+        match self.accumulated() {
+            Some(_) => InputAccumulatedValues::Any,
+            None => self.accumulated_inputs.load(),
+        }
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
