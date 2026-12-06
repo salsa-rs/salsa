@@ -17,9 +17,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
-};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
@@ -37,6 +35,10 @@ use crate::{Cancelled, Id, Revision};
 /// **Note also that all mutations to the database handle (and hence
 /// to the local-state) must be undone during unwinding.**
 pub struct ZalsaLocal {
+    /// Counts successful logical checks that depended on a still-provisional
+    /// execution on this handle. Their result is local to that iteration.
+    pub(crate) provisional_checks: std::cell::Cell<u64>,
+
     /// Vector of active queries.
     ///
     /// Unwinding note: pushes onto this vector must be popped -- even
@@ -90,6 +92,7 @@ impl CancellationToken {
 impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
+            provisional_checks: std::cell::Cell::new(0),
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
@@ -315,17 +318,17 @@ impl ZalsaLocal {
     pub(crate) fn report_tracked_read(
         &self,
         input: DatabaseKeyIndex,
-        revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
+        header: &crate::function::HeaderStorage,
     ) {
-        crate::tracing::debug!(
-            "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
-            input,
-            revisions.durability,
-            revisions.changed_at
-        );
-
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| {
+            crate::tracing::debug!(
+                "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
+                input,
+                header.revisions.durability,
+                header.revisions.changed_at
+            );
+            query.add_read(input, header);
+        });
     }
 
     /// Register that the active query reads the given input.
@@ -454,11 +457,115 @@ pub(crate) struct QueryRevisions {
     pub(super) verified_final: AtomicBool,
 }
 
+/// Position of an exact execution among this memo's ordinary local edges.
+#[derive(Debug)]
+pub(crate) struct IterationLink {
+    pub(crate) position: usize,
+    pub(crate) header: crate::function::IterationMemo,
+}
+
+pub(crate) enum ExecutionRead<'a> {
+    Edge(QueryEdge),
+    Memo(&'a crate::function::IterationMemo),
+}
+
+/// Merge ordinary inputs with the executions observed between them.
+/// Multiple links at the same position retain their observation order.
+pub(crate) struct ExecutionReads<'a> {
+    edges: QueryEdgeIter<'a>,
+    links: &'a [IterationLink],
+    position: usize,
+}
+
+impl<'a> ExecutionReads<'a> {
+    pub(crate) fn new(revisions: &'a QueryRevisions) -> Self {
+        Self {
+            edges: revisions.local_origin().edges().iter(),
+            links: revisions.iteration_links().unwrap_or_default(),
+            position: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for ExecutionReads<'a> {
+    type Item = ExecutionRead<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((first, rest)) = self.links.split_first()
+            && first.position == self.position
+        {
+            self.links = rest;
+            return Some(ExecutionRead::Memo(&first.header));
+        }
+        let edge = self.edges.next()?;
+        self.position += 1;
+        Some(ExecutionRead::Edge(edge))
+    }
+}
+
 impl QueryRevisions {
-    /// Returns the semantic origin of this query.
-    #[inline]
-    pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
+    // Compatibility for serialization and accumulator enumeration.
+    fn projected(&self) -> Vec<QueryEdge> {
+        let mut result = crate::hash::FxIndexSet::default();
+        let mut visited = crate::hash::FxHashSet::default();
+        let mut stack = vec![ExecutionReads::new(self)];
+        while let Some(cursor) = stack.last_mut() {
+            match cursor.next() {
+                None => {
+                    stack.pop();
+                }
+                Some(ExecutionRead::Edge(edge)) => {
+                    if edge.kind() == QueryEdgeKind::Input || stack.len() == 1 {
+                        result.insert(edge);
+                    }
+                }
+                Some(ExecutionRead::Memo(header)) => {
+                    if visited.insert(std::sync::Arc::as_ptr(header)) {
+                        stack.push(ExecutionReads::new(&header.revisions));
+                    }
+                }
+            }
+        }
+        result.into_iter().collect()
+    }
+
+    pub(crate) fn local_origin(&self) -> QueryOriginRef<'_> {
         self.origin_and_extra.origin()
+    }
+
+    pub(crate) fn projected_origin<'a>(
+        &'a self,
+        temp: &'a mut Vec<QueryEdge>,
+    ) -> QueryOriginRef<'a> {
+        match self.iteration_links() {
+            Some(_) => {
+                *temp = self.projected();
+                if self.is_derived_untracked() {
+                    QueryOriginRef::DerivedUntracked(QueryEdges::wide(temp))
+                } else {
+                    QueryOriginRef::Derived(QueryEdges::wide(temp))
+                }
+            }
+            None => self.local_origin(),
+        }
+    }
+
+    pub(crate) fn iteration_links(&self) -> Option<&[IterationLink]> {
+        self.extra()?.iteration_links.as_deref()
+    }
+
+    #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn iteration_headers(
+        &self,
+    ) -> impl Iterator<Item = &crate::function::IterationMemo> {
+        self.iteration_links()
+            .unwrap_or_default()
+            .iter()
+            .map(|link| &link.header)
+    }
+
+    pub(crate) fn take_iteration_links(&mut self) -> Option<ThinVec<IterationLink>> {
+        self.origin_and_extra.extra_mut()?.iteration_links.take()
     }
 
     #[inline]
@@ -475,7 +582,7 @@ impl QueryRevisions {
     #[cfg(not(feature = "persistence"))]
     pub(crate) fn discard_edges_if_never_change(&mut self) {
         if self.durability != Durability::NEVER_CHANGE
-            || !matches!(self.origin(), QueryOriginRef::Derived(_))
+            || !matches!(self.local_origin(), QueryOriginRef::Derived(_))
             || !self.cycle_heads().is_empty()
         {
             return;
@@ -486,6 +593,9 @@ impl QueryRevisions {
             return;
         }
 
+        if let Some(extra) = self.origin_and_extra.extra_mut() {
+            extra.iteration_links = None;
+        }
         self.origin_and_extra.clear_edges();
     }
 
@@ -526,16 +636,13 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        force_extra: bool,
+        iteration_links: Option<ThinVec<IterationLink>>,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
         #[cfg(not(feature = "accumulator"))]
         let accumulated_is_empty = true;
-        // `cycle_heads` may be empty because cycle completion moved its entries out before
-        // constructing the revisions. Preserve extra storage so those heads can be restored
-        // without rebuilding the origin allocation.
-        let inner = if !force_extra
+        let inner = if iteration_links.is_none()
             && accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
@@ -546,6 +653,7 @@ impl QueryRevisionsExtra {
             tracked_struct_ids.shrink_to_fit();
 
             Some(QueryRevisionsExtraInner {
+                iteration_links,
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
                 cycle_heads: std::mem::take(cycle_heads),
@@ -561,6 +669,8 @@ impl QueryRevisionsExtra {
 
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    iteration_links: Option<ThinVec<IterationLink>>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -610,6 +720,7 @@ struct QueryRevisionsExtraInner {
 impl QueryRevisionsExtraInner {
     fn empty() -> Self {
         QueryRevisionsExtraInner {
+            iteration_links: None,
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
@@ -622,6 +733,7 @@ impl QueryRevisionsExtraInner {
     #[cfg(feature = "salsa_unstable")]
     fn allocation_size(&self) -> usize {
         let QueryRevisionsExtraInner {
+            iteration_links,
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
@@ -634,7 +746,13 @@ impl QueryRevisionsExtraInner {
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + cycle_heads.allocation_size() + std::mem::size_of_val(tracked_struct_ids.as_slice())
+        let history = iteration_links.as_ref().map_or(0, |links| {
+            2 * size_of::<usize>() + links.capacity() * size_of::<IterationLink>()
+        });
+        history
+            + b
+            + cycle_heads.allocation_size()
+            + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
 
@@ -683,7 +801,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 8 } else { 4 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -1582,7 +1700,7 @@ impl<H, T: Copy> Drop for SliceWithHeaderBuilder<H, T> {
 pub struct QueryEdge {
     // Store a normalized zero-based index rather than nesting an `Id`, whose index uses a
     // `NonZeroU32(index + 1)` representation. Packed origins unpack many transient
-    // `QueryEdge`s while flattening cycles; keeping the fields split lets that conversion,
+    // `QueryEdge`s during validation; keeping the fields split lets that conversion,
     // `kind`, `Hash`, and `Eq` operate on the decoded words directly.
     index: u32,
     generation: u32,
@@ -1904,7 +2022,7 @@ impl<'me> ActiveQueryGuard<'me> {
     pub(crate) fn seed_iteration(&self, previous: &QueryRevisions) {
         let durability = previous.durability;
         let changed_at = previous.changed_at;
-        let edges = previous.origin().edges();
+        let edges = previous.local_origin().edges();
         let untracked_read = previous.is_derived_untracked();
 
         let tracked_ids = previous.tracked_struct_ids();
@@ -1915,20 +2033,12 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Record a read of the previous result before passing it to a cycle callback.
-    pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
+    pub(crate) fn report_previous_result_read(&self, previous: &crate::function::HeaderStorage) {
         self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
 
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
-    }
-
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
     }
 
     /// Invoked when the query has successfully completed execution.
@@ -1951,49 +2061,6 @@ impl<'me> ActiveQueryGuard<'me> {
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
         self.complete(iteration)
-    }
-
-    fn pop_detached_completion(
-        self,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let completion = self.local_state.with_query_stack_mut(move |stack| {
-            stack.pop_detached_completion(
-                self.database_key_index,
-                iteration,
-                detached_input_outputs,
-                force_extra,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-        });
-        std::mem::forget(self);
-        completion
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
-    }
-
-    pub(crate) fn pop_completion(
-        self,
-        iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
-        guard.pop_detached_completion(iteration, input_outputs, force_extra)
     }
 }
 

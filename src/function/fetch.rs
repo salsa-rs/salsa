@@ -35,11 +35,7 @@ where
 
         self.eviction.record_use(id);
 
-        zalsa_local.report_tracked_read(
-            database_key_index,
-            &memo.header.revisions,
-            memo.header.cycle_heads(),
-        );
+        zalsa_local.report_tracked_read(database_key_index, &memo.header);
 
         memo_value
     }
@@ -95,16 +91,16 @@ where
 
         let database_key_index = self.database_key_index(id);
 
-        let can_shallow_update = memo.header.shallow_verify_memo(
+        let header = &*memo.header;
+        let can_shallow_update = header.shallow_verify_memo(
             zalsa,
             database_key_index,
             #[cfg(feature = "detailed-trace")]
             true,
         );
 
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
-            memo.header
-                .update_shallow(zalsa, database_key_index, can_shallow_update);
+        if can_shallow_update.yes() && !header.may_be_provisional() {
+            header.update_shallow(zalsa, database_key_index, can_shallow_update);
 
             Some(memo)
         } else {
@@ -230,12 +226,12 @@ where
                     .map(|memo| memo.header.revisions.iteration())
                     .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
                 // Record reads on the initial memo so every query using the provisional value
-                // inherits them when flattening its dependencies.
+                // can validate the initializer through the header it reads.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
                 {
-                    active_query.report_previous_result_read(&previous.header.revisions);
+                    active_query.report_previous_result_read(&previous.header);
                 }
                 let initial_value = C::cycle_initial(
                     db,
@@ -244,7 +240,7 @@ where
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
+                let revisions = complete_cycle_query(active_query, iteration)
                     .revisions
                     .into_fixpoint_initial(database_key_index, iteration);
                 // The initial memo is replaced without transferring ownership of tracked structs.

@@ -103,7 +103,7 @@ impl<C: Configuration> IngredientImpl<C> {
 ///
 /// [`ErasedMemo`] retains a pointer to the base address of the `Memo` allocation, with spatial
 /// provenance covering the entire allocation, so that it can recover the typed memo. Placing
-/// `header` at offset zero also lets it access [`MemoHeader`] with a direct pointer cast. The C
+/// `header` at offset zero lets it recover the common header storage with a pointer cast. The C
 /// representation makes that offset stable.
 #[repr(C)]
 #[derive(Debug)]
@@ -111,7 +111,7 @@ pub struct Memo<C: Configuration> {
     /// Configuration-independent state used to validate and manage this memo.
     ///
     /// Must be at offset zero for [`ErasedMemo::header`].
-    pub(super) header: MemoHeader,
+    pub(super) header: HeaderStorage,
 
     /// The result of the query, if we decide to memoize it.
     pub(super) value: Option<C::Output<'static>>,
@@ -166,7 +166,7 @@ impl<'memo> ErasedMemo<'memo> {
     pub(super) fn header(self) -> &'memo MemoHeader {
         // SAFETY: `data` points to the base address of a `Memo` allocation valid for `'memo`, with
         // spatial provenance covering the allocation, and `Memo::header` has offset zero.
-        unsafe { self.data.cast::<MemoHeader>().as_ref() }
+        unsafe { self.data.cast::<HeaderStorage>().as_ref() }
     }
 
     /// Returns whether the memo currently contains a value.
@@ -197,14 +197,91 @@ impl<'memo> ErasedMemo<'memo> {
     }
 }
 
+pub(crate) type IterationMemo = std::sync::Arc<IterationHeader>;
+
+/// Validation of this execution's input history is independent of validating
+/// the current logical value. The latter can require finalizing cycle heads.
+pub(crate) struct IterationHeader {
+    header: MemoHeader,
+    // Only whole Copy stamps are read or replaced while locked. A panic
+    // during validation cannot leave a partially published stamp.
+    pub(super) checked: std::panic::AssertUnwindSafe<crate::sync::Mutex<Option<CheckInterval>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckInterval {
+    pub(super) since: Revision,
+    pub(super) now: Revision,
+    pub(super) cancellation: u8,
+}
+
+impl std::fmt::Debug for IterationHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.header.fmt(f)
+    }
+}
+
+impl Drop for IterationHeader {
+    fn drop(&mut self) {
+        // Bound stack use when the final reader releases a chain spanning
+        // many participants and iterations. Only drain uniquely owned headers.
+        let Some(inputs) = self.header.revisions.take_iteration_links() else {
+            return;
+        };
+        let mut pending = inputs;
+        while let Some(input) = pending.pop() {
+            if let Some(mut child) = std::sync::Arc::into_inner(input.header)
+                && let Some(inputs) = child.header.revisions.take_iteration_links()
+            {
+                pending.extend(inputs);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for IterationHeader {
+    type Target = MemoHeader;
+
+    fn deref(&self) -> &MemoHeader {
+        &self.header
+    }
+}
+
+/// Only a provisional allocation lends its header to dependent memos.
 #[derive(Debug)]
-pub(super) struct MemoHeader {
+pub(crate) enum HeaderStorage {
+    Inline(MemoHeader),
+    Iteration(IterationMemo),
+}
+
+impl HeaderStorage {
+    pub(crate) fn provisional_execution(&self) -> &IterationMemo {
+        match self {
+            Self::Iteration(header) => header,
+            Self::Inline(_) => unreachable!("provisional memo must share its header"),
+        }
+    }
+}
+
+impl std::ops::Deref for HeaderStorage {
+    type Target = MemoHeader;
+
+    fn deref(&self) -> &MemoHeader {
+        match self {
+            Self::Inline(header) => header,
+            Self::Iteration(header) => header,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct MemoHeader {
     /// Last revision when this memo was verified; this begins
     /// as the current revision.
     pub(super) verified_at: AtomicRevision,
 
     /// Revision information
-    pub(super) revisions: QueryRevisions,
+    pub(crate) revisions: QueryRevisions,
 }
 
 impl MemoHeader {
@@ -221,7 +298,7 @@ impl MemoHeader {
 
     #[inline]
     pub(super) fn origin(&self) -> QueryOriginRef<'_> {
-        self.revisions.origin()
+        self.revisions.local_origin()
     }
 
     fn can_evict_value(&self) -> bool {
@@ -229,7 +306,7 @@ impl MemoHeader {
         // assigned as output of another query
         // or those with untracked inputs
         // as their values cannot be reconstructed.
-        matches!(self.origin(), QueryOriginRef::Derived(_))
+        matches!(self.revisions.local_origin(), QueryOriginRef::Derived(_))
     }
 
     /// True if this may be a provisional cycle-iteration result.
@@ -244,7 +321,7 @@ impl MemoHeader {
 
     /// Cycle heads that should be propagated to dependent queries.
     #[inline(always)]
-    pub(super) fn cycle_heads(&self) -> &CycleHeads {
+    pub(crate) fn cycle_heads(&self) -> &CycleHeads {
         if self.may_be_provisional() {
             self.revisions.cycle_heads()
         } else {
@@ -278,7 +355,7 @@ impl MemoHeader {
         zalsa: &Zalsa,
         database_key_index: DatabaseKeyIndex,
     ) {
-        for output in self.revisions.origin().outputs() {
+        for output in self.revisions.local_origin().outputs() {
             output.mark_validated_output(zalsa, database_key_index);
         }
     }
@@ -313,7 +390,7 @@ impl MemoHeader {
     }
 
     pub(super) fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        for stale_output in self.revisions.origin().outputs() {
+        for stale_output in self.revisions.local_origin().outputs() {
             stale_output.remove_stale_output(zalsa, executor);
         }
 
@@ -328,14 +405,26 @@ impl<C: Configuration> Memo<C> {
     pub(super) fn new(
         value: Option<C::Output<'_>>,
         revision_now: Revision,
-        revisions: QueryRevisions,
+        mut revisions: QueryRevisions,
     ) -> Self {
+        if let Some(ids) = revisions.tracked_struct_ids_mut() {
+            ids.shrink_to_fit();
+        }
+        let header = MemoHeader::new(revision_now, revisions);
+        let header = if header.may_be_provisional() {
+            HeaderStorage::Iteration(std::sync::Arc::new(IterationHeader {
+                header,
+                checked: std::panic::AssertUnwindSafe(crate::sync::Mutex::new(None)),
+            }))
+        } else {
+            HeaderStorage::Inline(header)
+        };
         Self {
             value: value.map(|value| {
                 // SAFETY: Guaranteed by `Configuration` and retained only in this memo.
                 unsafe { std::mem::transmute::<C::Output<'_>, C::Output<'static>>(value) }
             }),
-            header: MemoHeader::new(revision_now, revisions),
+            header,
         }
     }
 
@@ -370,11 +459,19 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
 
     #[cfg(feature = "salsa_unstable")]
     fn memory_usage(&self) -> crate::database::MemoInfo {
-        let size_of = std::mem::size_of::<Memo<C>>() + self.header.revisions.allocation_size();
+        let mut size_of = std::mem::size_of::<Memo<C>>();
+        let shared_header = match &self.header {
+            HeaderStorage::Inline(header) => {
+                size_of += header.revisions.allocation_size();
+                header.revisions.iteration_headers().cloned().collect()
+            }
+            HeaderStorage::Iteration(header) => vec![header.clone()],
+        };
         let heap_size = self.value().map_or(Some(0), C::heap_size);
 
         crate::database::MemoInfo {
             debug_name: C::DEBUG_NAME,
+            shared_header,
             output: crate::database::SlotInfo {
                 size_of_metadata: size_of - std::mem::size_of::<C::Output<'static>>(),
                 debug_name: std::any::type_name::<C::Output<'static>>(),
@@ -414,7 +511,7 @@ mod persistence {
             let MemoHeader {
                 ref verified_at,
                 ref revisions,
-            } = *header;
+            } = **header;
 
             MappedMemo {
                 value,
@@ -524,7 +621,7 @@ mod _memory_usage {
     const _: () = assert!(std::mem::offset_of!(super::Memo<DummyConfiguration>, header) == 0);
     const _: () = assert!(
         std::mem::offset_of!(super::Memo<DummyConfiguration>, value)
-            == std::mem::size_of::<super::MemoHeader>()
+            == std::mem::size_of::<super::HeaderStorage>()
     );
 
     // Memos are stored a lot, make sure their size doesn't randomly increase.

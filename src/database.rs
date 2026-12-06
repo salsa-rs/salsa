@@ -443,6 +443,7 @@ mod memory_usage {
             let _ = self.zalsa_mut();
 
             let mut queries = HashMap::new();
+            let mut counted_headers = crate::hash::FxHashSet::default();
             let mut structs = Vec::new();
             let mut page_infos = self.zalsa().table().page_infos();
             let page_capacity = self.zalsa().table().page_capacity();
@@ -478,6 +479,18 @@ mod memory_usage {
                         info.count += 1;
                         info.size_of_fields += memo.output.size_of_fields;
                         info.size_of_metadata += memo.output.size_of_metadata;
+                        // Several slots can reach the same historical execution. Attribute
+                        // its allocation once across the whole database walk.
+                        let mut shared = memo.shared_header;
+                        while let Some(header) = shared.pop() {
+                            if !counted_headers.insert(std::sync::Arc::as_ptr(&header)) {
+                                continue;
+                            }
+                            info.size_of_metadata += std::mem::size_of_val(header.as_ref())
+                                + 2 * std::mem::size_of::<usize>()
+                                + header.revisions.allocation_size();
+                            shared.extend(header.revisions.iteration_headers().cloned());
+                        }
 
                         if let Some(memo_heap_size) = memo.output.heap_size_of_fields {
                             info.heap_size_of_fields =
@@ -677,6 +690,7 @@ mod memory_usage {
 
     /// Memory usage information about a particular memo.
     pub struct MemoInfo {
+        pub(crate) shared_header: Vec<crate::function::IterationMemo>,
         pub(crate) debug_name: &'static str,
         pub(crate) output: SlotInfo,
     }
