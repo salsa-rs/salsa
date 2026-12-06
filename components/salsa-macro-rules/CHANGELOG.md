@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.28.8](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.7...salsa-macro-rules-v0.28.8) - 2026-12-06
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Other
+
+- skip ingredient lookups for identity fields on tracked structs ([#1459](https://github.com/salsa-rs/salsa/pull/1459))
+- skip ingredient lookups when reading interned fields ([#1457](https://github.com/salsa-rs/salsa/pull/1457))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.6...salsa-macro-rules-v0.28.7) - 2026-11-28
 
 ### Added
