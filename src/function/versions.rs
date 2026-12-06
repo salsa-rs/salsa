@@ -13,7 +13,7 @@ use crate::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use crate::zalsa::Zalsa;
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{QueryEdge, QueryOriginRef, QueryRevisions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct VersionId(pub(crate) u32);
@@ -57,19 +57,21 @@ impl<'db, C: Configuration> Fetched<'db, C> {
 }
 
 pub(crate) struct Publication {
-    roots: Arc<Roots>,
+    selected: VersionId,
     value: Option<Arc<dyn Execution>>,
-    visible: Arc<AtomicBool>,
+    commit: Arc<Commit>,
 }
 
-struct Roots {
-    selected: VersionId,
+/// Every derived selection is reached by exact reads from the decision.
+/// All of the ordinary slots become visible with this one release store.
+struct Commit {
     decision: VersionId,
+    visible: AtomicBool,
 }
 
 impl Publication {
-    pub(super) fn roots(&self) -> [VersionId; 2] {
-        [self.roots.selected, self.roots.decision]
+    pub(super) fn decision(&self) -> VersionId {
+        self.commit.decision
     }
 
     pub(super) fn value<C: Configuration>(&self) -> Option<&C::Output<'_>> {
@@ -81,7 +83,7 @@ impl Publication {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.visible.load(Ordering::Acquire)
+        self.commit.visible.load(Ordering::Acquire)
     }
 }
 
@@ -94,12 +96,11 @@ pub(super) trait Execution: Any + Send + Sync {
         &self,
         zalsa: &Zalsa,
         key: DatabaseKeyIndex,
+        decision: &QueryRevisions,
         publication: Publication,
-    ) -> Box<dyn Install>;
-}
+    ) -> QueryRevisions;
 
-pub(super) trait Install {
-    fn install(self: Box<Self>, zalsa: &Zalsa, key: DatabaseKeyIndex);
+    fn install(&self, zalsa: &Zalsa, key: DatabaseKeyIndex, revisions: QueryRevisions);
 }
 
 impl dyn Execution {
@@ -108,8 +109,8 @@ impl dyn Execution {
     }
 }
 
-impl<C: Configuration> Install for Memo<C> {
-    fn install(self: Box<Self>, zalsa: &Zalsa, key: DatabaseKeyIndex) {
+impl<C: Configuration> Execution for Memo<C> {
+    fn install(&self, zalsa: &Zalsa, key: DatabaseKeyIndex, revisions: QueryRevisions) {
         let ingredient = zalsa
             .lookup_ingredient(key.ingredient_index())
             .assert_type::<IngredientImpl<C>>();
@@ -117,13 +118,11 @@ impl<C: Configuration> Install for Memo<C> {
         ingredient.insert_memo(
             zalsa,
             id,
-            *self,
+            Memo::new(None, zalsa.current_revision(), revisions),
             ingredient.memo_ingredient_index(zalsa, id),
         );
     }
-}
 
-impl<C: Configuration> Execution for Memo<C> {
     fn header(&self) -> &MemoHeader {
         &self.header
     }
@@ -140,17 +139,14 @@ impl<C: Configuration> Execution for Memo<C> {
         &self,
         zalsa: &Zalsa,
         key: DatabaseKeyIndex,
+        decision: &QueryRevisions,
         publication: Publication,
-    ) -> Box<dyn Install> {
+    ) -> QueryRevisions {
         let ingredient = zalsa
             .lookup_ingredient(key.ingredient_index())
             .assert_type::<IngredientImpl<C>>();
         let id = key.key_index();
-        let (_, decision) = zalsa.versions.get(publication.roots.decision).unwrap();
-        let mut revisions = self
-            .header
-            .revisions
-            .for_publication(&decision.header().revisions, publication);
+        let mut revisions = self.header.revisions.for_publication(decision, publication);
         revisions.changed_at = zalsa.current_revision();
         if let Some(old) = ingredient.get_memo_from_table_for(
             zalsa,
@@ -159,7 +155,7 @@ impl<C: Configuration> Execution for Memo<C> {
         ) {
             ingredient.backdate_if_appropriate(old, key, &mut revisions, self.value().unwrap());
         }
-        Box::new(Memo::<C>::new(None, zalsa.current_revision(), revisions))
+        revisions
     }
 }
 
@@ -172,6 +168,7 @@ pub(crate) struct VersionStore {
 #[derive(Default)]
 struct State {
     next: u32,
+    commits: Vec<Weak<Commit>>,
     // Outputs transferred from a committed memo or created in a private
     // execution. On success ownership passes to the new committed memo.
     // On unwind they stay here until the read lock expires.
@@ -186,7 +183,7 @@ struct State {
 struct Entry {
     key: DatabaseKeyIndex,
     memo: Arc<dyn Execution>,
-    root: Weak<Roots>,
+    live: bool,
 }
 
 impl State {
@@ -295,7 +292,7 @@ impl VersionStore {
             Entry {
                 key,
                 memo,
-                root: Weak::new(),
+                live: false,
             },
         );
         state.seeds.remove(&key);
@@ -435,73 +432,84 @@ impl VersionStore {
     }
 
     pub(super) fn commit(&self, zalsa: &Zalsa, key: DatabaseKeyIndex) {
-        let visible = Arc::new(AtomicBool::new(false));
-        let (members, converged) = {
+        let (commit, decision, selected, seeds) = {
             let mut state = self.state.lock();
             let converged = state.private[&key].working.cycle_converged;
-            let members = state.take_solve(key);
+            let mut members = state.take_solve(key);
             self.active
                 .store(!state.private.is_empty(), Ordering::Release);
-            (members, converged)
-        };
-        let decision = members[&key];
-        // Select exactly the members reached from the converged body
-        // through the last execution of each key. Crossing a back edge to
-        // an older execution is necessary for verification, but would also
-        // publish members dropped by the final round.
-        let mut selected = FxHashSet::default();
-        let mut todo = vec![decision];
-        while let Some(id) = todo.pop() {
-            let (member, memo) = self.get(id).unwrap();
-            if members.get(&member) != Some(&id) || !selected.insert(id) {
-                continue;
-            }
-            for edge in memo.header().origin().edges() {
-                if let Some(id) = edge.version() {
-                    todo.push(id);
-                } else if edge.kind() == crate::zalsa_local::QueryEdgeKind::Output
-                    && let Some(&id) = members.get(&edge.key())
-                {
-                    todo.push(id);
-                }
-            }
-        }
-        let mut seeds = Vec::new();
-        let mut prepared = Vec::with_capacity(selected.len());
-        for (&member, &id) in &members {
-            let (_, memo) = self.get(id).unwrap();
-            if !selected.contains(&id) {
-                if converged {
-                    seeds.push((member, id));
-                }
-                continue;
-            }
-            let roots = Arc::new(Roots {
-                selected: id,
+
+            let decision = members[&key];
+            let commit = Arc::new(Commit {
                 decision,
+                visible: AtomicBool::new(false),
             });
-            let value = {
-                let mut state = self.state.lock();
-                let entry = state.entries.get_mut(&id).unwrap();
-                entry.root = Arc::downgrade(&roots);
-                Some(entry.memo.clone())
-            };
-            // Run user equality before installing any selections.
-            let publication = Publication {
-                roots,
-                value,
-                visible: visible.clone(),
-            };
-            prepared.push((member, memo, memo.prepare(zalsa, member, publication)));
-        }
-        for (member, memo, selection) in prepared {
+            state.commits.push(Arc::downgrade(&commit));
+            let mut selected = Vec::with_capacity(members.len());
+            let mut todo = vec![decision];
+            // Follow exact reads to the latest execution of each member.
+            // Crossing to an older round would publish dropped participants.
+            while let Some(id) = todo.pop() {
+                let entry = &state.entries[&id];
+                if members.get(&entry.key) != Some(&id) {
+                    continue;
+                }
+                members.remove(&entry.key);
+                for edge in entry.memo.header().origin().edges() {
+                    if let Some(child) = edge.version() {
+                        // May point to a seed from an earlier solve in this revision.
+                        todo.push(child);
+                    } else if edge.kind() == crate::zalsa_local::QueryEdgeKind::Output
+                        && let Some(&child) = members.get(&edge.key())
+                        && matches!(
+                            state.entries[&child].memo.header().origin(),
+                            QueryOriginRef::Assigned(_)
+                        )
+                    {
+                        // A specified value is a leaf with no reads of its own.
+                        todo.push(child);
+                    }
+                }
+                let publication = Publication {
+                    selected: id,
+                    value: Some(entry.memo.clone()),
+                    commit: commit.clone(),
+                };
+                selected.push((
+                    entry.key,
+                    self.get_locked(&state, id).unwrap().1,
+                    publication,
+                ));
+            }
+            if !converged {
+                members.clear();
+            }
+            (
+                commit,
+                self.get_locked(&state, decision).unwrap().1,
+                selected,
+                members,
+            )
+        };
+        // Run all user equality callbacks outside the lock and before installing any slot.
+        let prepared: Vec<_> = selected
+            .into_iter()
+            .map(|(member, memo, publication)| {
+                let revisions =
+                    memo.prepare(zalsa, member, &decision.header().revisions, publication);
+                (member, memo, revisions)
+            })
+            .collect();
+        for (member, memo, revisions) in prepared {
             for (_, id) in memo.header().revisions.tracked_struct_ids() {
                 self.disown(*id);
             }
-            selection.install(zalsa, member);
+            memo.install(zalsa, member, revisions);
         }
-        self.state.lock().seeds.extend(seeds);
-        visible.store(true, Ordering::Release);
+        if !seeds.is_empty() {
+            self.state.lock().seeds.extend(seeds);
+        }
+        commit.visible.store(true, Ordering::Release);
     }
 
     /// At exclusive access no worker can resume a solve, even if the
@@ -520,18 +528,22 @@ impl VersionStore {
         self.discard_private();
         let state = self.state.get_mut();
         state.seeds.clear();
-        let mut live = FxHashSet::default();
         let mut todo = Vec::new();
-        for entry in state.entries.values() {
-            if let Some(root) = entry.root.upgrade() {
-                todo.extend([root.selected, root.decision]);
+        state.commits.retain(|weak| {
+            if let Some(commit) = weak.upgrade() {
+                todo.push(commit.decision);
+                true
+            } else {
+                false
             }
-        }
+        });
         while let Some(id) = todo.pop() {
-            if live.insert(id) {
-                let header = state.entries[&id].memo.header();
+            let entry = state.entries.get_mut(&id).unwrap();
+            if !std::mem::replace(&mut entry.live, true) {
                 todo.extend(
-                    header
+                    entry
+                        .memo
+                        .header()
                         .origin()
                         .edges()
                         .iter()
@@ -539,11 +551,21 @@ impl VersionStore {
                 );
             }
         }
-        state.entries.retain(|id, entry| {
+        state.entries.retain(|_, entry| {
+            let live = std::mem::take(&mut entry.live);
             if let Some(memo) = Arc::get_mut(&mut entry.memo) {
-                memo.evict();
+                if live {
+                    memo.evict();
+                }
+                live
+            } else {
+                // Ordinary slots own their payload. Assigned leaves can be
+                // reached only via a logical output and are never LRU-evicted.
+                debug_assert!(
+                    live || matches!(entry.memo.header().origin(), QueryOriginRef::Assigned(_))
+                );
+                true
             }
-            live.contains(id)
         });
     }
 
@@ -621,7 +643,8 @@ impl MemoHeader {
         let Some(p) = self.revisions.publication() else {
             return self.origin().edges();
         };
-        let [selected, decision] = p.roots();
+        let selected = p.selected;
+        let decision = p.decision();
         let mut visited = FxHashSet::default();
         let mut todo = vec![
             (QueryEdge::exact(decision), false),
@@ -770,7 +793,9 @@ mod tests {
             .unwrap()
             .memo(zalsa, key.key_index())
             .unwrap();
-        let [selected, decision] = published.header().revisions.publication().unwrap().roots();
+        let publication = published.header().revisions.publication().unwrap();
+        let selected = publication.selected;
+        let decision = publication.decision();
         assert_eq!(selected, decision);
         assert_ne!(selected, second);
         assert!(zalsa.versions.get(first).unwrap().1.has_payload());
@@ -851,10 +876,9 @@ mod tests {
                 .unwrap()
                 .memo(zalsa, key.key_index())
                 .unwrap();
-            assert_eq!(
-                ordinary.header().revisions.publication().unwrap().roots(),
-                [selected, a2]
-            );
+            let publication = ordinary.header().revisions.publication().unwrap();
+            assert_eq!(publication.selected, selected);
+            assert_eq!(publication.decision(), a2);
         }
         input.set_late(&mut db).to(2);
         let zalsa = db.zalsa();

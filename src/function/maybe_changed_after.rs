@@ -401,25 +401,23 @@ impl MemoHeader {
                     old_memo = self.tracing_debug(has_value)
                 );
 
-                if let Some(publication) = self.revisions.publication()
-                    && (!publication.visible()
-                        || !publication
-                            .roots()
-                            .into_iter()
-                            .all(|id| zalsa.versions.verify(db, zalsa, id)))
-                {
-                    return VerifyResult::changed();
-                }
-                let verified_at = self.verified_at.load();
-
-                let result = deep_verify_edges(
-                    db,
-                    zalsa,
-                    &self.revisions,
-                    verified_at,
-                    edges,
-                    database_key_index,
-                );
+                let result = if let Some(publication) = self.revisions.publication() {
+                    // The decision reaches this derived selection by exact
+                    // reads, including its ordered output validations.
+                    if !zalsa.versions.verify(db, zalsa, publication.decision()) {
+                        return VerifyResult::changed();
+                    }
+                    VerifyResult::unchanged_for_memo(&self.revisions)
+                } else {
+                    deep_verify_edges(
+                        db,
+                        zalsa,
+                        &self.revisions,
+                        self.verified_at.load(),
+                        edges,
+                        database_key_index,
+                    )
+                };
 
                 if zalsa.versions.has_private(database_key_index) {
                     return VerifyResult::changed();
