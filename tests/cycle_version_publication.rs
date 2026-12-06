@@ -259,3 +259,47 @@ mod interned_key {
         assert_eq!(member(&db, i), 1);
     }
 }
+
+// Reduced from https://github.com/salsa-rs/salsa/issues/1411
+mod reentered_head {
+    use super::*;
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn outer(db: &dyn Database, input: Input) -> bool {
+        if outer(db, input) {
+            inner(db, input);
+        }
+        true
+    }
+
+    #[salsa::tracked(cycle_initial = |_, _, _, _| ())]
+    fn inner(db: &dyn Database, input: Input) {
+        inner_body(db, input);
+    }
+
+    #[salsa::tracked(cycle_initial = |_, _, _, _| ())]
+    fn inner_body(db: &dyn Database, input: Input) {
+        inner(db, input);
+        back_edges(db, input);
+    }
+
+    #[salsa::tracked(cycle_initial = |_, _, _, _| ())]
+    fn back_edges(db: &dyn Database, input: Input) {
+        if input.late(db) != 0 {
+            outer(db, input);
+            inner_body(db, input);
+        }
+    }
+
+    #[test]
+    fn transferred_head_catches_up_before_reading_its_members() {
+        let mut db = salsa::DatabaseImpl::default();
+        let input = Input::new(&db, 0, 0);
+        // Cache the inner <-> inner_body cycle once outer advances from false to true.
+        assert!(outer(&db, input));
+
+        input.set_late(&mut db).to(1);
+        // While collecting heads for inner, back_edges lists outer at iteration 0,
+        // but outer already lists itself at iteration 1.
+        assert!(outer(&db, input));
+    }
+}

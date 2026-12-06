@@ -34,6 +34,21 @@ pub(crate) struct ActiveVersion {
     pub(crate) working: Working,
 }
 
+impl ActiveVersion {
+    fn advance(
+        active: &mut Arc<Self>,
+        key: DatabaseKeyIndex,
+        iteration: crate::cycle::IterationStamp,
+    ) {
+        let working = &mut Arc::make_mut(active).working;
+        debug_assert!(working.iteration <= iteration);
+        working.iteration = iteration;
+        working
+            .cycle_heads
+            .update_iteration_count_mut(key, iteration);
+    }
+}
+
 pub(super) enum Recursive<'db, C: Configuration> {
     Head(Fetched<'db, C>),
     Initialize {
@@ -413,16 +428,29 @@ impl VersionStore {
         &self,
         key: DatabaseKeyIndex,
     ) -> Option<(Fetched<'_, C>, bool)> {
-        let state = self.state.lock();
+        let mut state = self.state.lock();
         let active = state.private.get(&key)?;
         let heads = &active.working.cycle_heads;
         debug_assert!(heads.iter_not_eq(key).next().is_some());
-        let reuse = heads.iter().all(|head| {
-            state
-                .private
-                .get(&head.database_key_index)
-                .is_some_and(|current| current.working.iteration == head.iteration)
-        });
+        let mut round = active.working.iteration;
+        let mut reuse = true;
+        for head in heads {
+            if let Some(current) = state.private.get(&head.database_key_index) {
+                round = round.max(current.working.iteration);
+                reuse &= current.working.iteration == head.iteration;
+            } else {
+                reuse = false;
+            }
+        }
+        // Verification can transfer a nested head before the outer body
+        // takes the branch that reads it. It then misses advance_nested.
+        // Catch it up before its own participants try to reuse their reads.
+        if !reuse && heads.contains(&key) && round > active.working.iteration {
+            let active = state.private.get_mut(&key).unwrap();
+            ActiveVersion::advance(active, key, round);
+            let active = active.clone();
+            return Some((Self::fetched(&state, active), false));
+        }
         Some((Self::fetched(&state, active.clone()), reuse))
     }
 
@@ -486,12 +514,7 @@ impl VersionStore {
         for head in nested {
             let key = head.database_key_index;
             if let Some(active) = state.private.get_mut(&key) {
-                let working = &mut Arc::make_mut(active).working;
-                debug_assert!(working.iteration <= iteration);
-                working.iteration = iteration;
-                working
-                    .cycle_heads
-                    .update_iteration_count_mut(key, iteration);
+                ActiveVersion::advance(active, key, iteration);
             }
         }
     }
