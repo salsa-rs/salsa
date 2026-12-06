@@ -360,6 +360,17 @@ impl Member {
         self.record.panic_member.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn run_token(&self) -> RunToken {
+        RunToken(
+            self.record
+                .pending
+                .lock()
+                .root
+                .clone()
+                .unwrap_or_else(|| Arc::downgrade(&self.record)),
+        )
+    }
+
     pub(crate) fn run_id(&self) -> usize {
         self.record.root_ptr().addr()
     }
@@ -682,5 +693,15 @@ mod tests {
         }
         // The untracked suffix is still dirty even after all those reads.
         assert!(!seed.visit(now, |_, _| true));
+    }
+}
+
+/// Retains the identity of the allocation, not its dependency graph.
+#[derive(Debug, Clone)]
+pub(crate) struct RunToken(Weak<Record>);
+
+impl RunToken {
+    pub(crate) fn id(&self) -> usize {
+        self.0.as_ptr().addr()
     }
 }

@@ -351,7 +351,9 @@ impl<C: Configuration> Memo<C> {
     pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
+        // A reconstructed sibling's fallback run token is local to this database.
         self.value.is_some()
+            && self.header.revisions.restored().is_none()
             && (!self.header.may_be_provisional()
                 || self
                     .header

@@ -1,3 +1,4 @@
+use crate::function::cycle_graph::RunToken;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
@@ -118,7 +119,7 @@ impl ZalsaLocal {
 
         // The replaced memo stays alive until the end of the revision,
         // keeping its root allocation alive via a strong or weak reference.
-        let run = revisions.cycle_member()?.run_id();
+        let run = revisions.fallback_run_id()?;
         self.rebuilding_fallback.set(true);
         self.rebuilding_runs
             .borrow_mut()
@@ -134,8 +135,8 @@ impl ZalsaLocal {
     #[cold]
     fn rebuilding_run(&self, revisions: &QueryRevisions) -> bool {
         revisions
-            .cycle_member()
-            .is_some_and(|run| self.rebuilding_runs.borrow().contains(&run.run_id()))
+            .fallback_run_id()
+            .is_some_and(|id| self.rebuilding_runs.borrow().contains(&id))
     }
 
     pub(crate) fn verifying_run(&self) -> bool {
@@ -523,6 +524,41 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    pub(crate) fn restored(&self) -> Option<&RunToken> {
+        match &self.extra()?.cycle.as_ref()?.member {
+            Membership::Inactive(token) => token.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn fallback_run_id(&self) -> Option<usize> {
+        self.cycle_member()
+            .map(|run| run.run_id())
+            .or_else(|| self.restored().map(RunToken::id))
+    }
+
+    /// Reconstructing an evicted member can hit a final sibling instead of
+    /// recursing. Keep the new direct reads for validation, and remember
+    /// which solve to miss this value in if the fallback is evicted next.
+    #[cold]
+    pub(crate) fn inherit_run(&mut self, old: &Self) {
+        if self.cycle_member().is_some() {
+            return;
+        }
+        let Some(token) = old
+            .cycle_member()
+            .map(|r| r.run_token())
+            .or_else(|| old.restored().cloned())
+        else {
+            return;
+        };
+        self.origin_and_extra
+            .get_or_insert_extra()
+            .cycle
+            .get_or_insert_with(Default::default)
+            .member = Membership::Inactive(Some(token));
+    }
+
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
@@ -619,7 +655,7 @@ impl QueryRevisionsExtra {
                 cycle: (member.is_some() || !cycle_heads.is_empty()).then(|| {
                     Box::new(CycleData {
                         heads: std::mem::take(cycle_heads),
-                        member,
+                        member: member.map(Membership::Current).unwrap_or_default(),
                     })
                 }),
                 tracked_struct_ids,
@@ -701,7 +737,28 @@ enum CycleRetry {
 #[derive(Default, Clone)]
 struct CycleData {
     heads: CycleHeads,
-    member: Option<Member>,
+    member: Membership,
+}
+
+#[derive(Clone)]
+enum Membership {
+    Current(Member),
+    Inactive(Option<RunToken>),
+}
+
+impl Default for Membership {
+    fn default() -> Self {
+        Self::Inactive(None)
+    }
+}
+
+impl CycleData {
+    fn member(&self) -> Option<&Member> {
+        match &self.member {
+            Membership::Current(member) => Some(member),
+            _ => None,
+        }
+    }
 }
 
 impl QueryRevisionsExtraInner {
@@ -735,7 +792,7 @@ impl QueryRevisionsExtraInner {
         let b = 0;
         b + cycle.as_ref().map_or(0, |data| {
             std::mem::size_of::<CycleData>()
-                + data.member.as_ref().map_or(0, Member::allocation_size)
+                + data.member().map_or(0, Member::allocation_size)
                 + data.heads.allocation_size()
         }) + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
@@ -848,7 +905,7 @@ impl QueryRevisions {
     }
 
     pub(crate) fn cycle_member(&self) -> Option<&Member> {
-        self.extra()?.cycle.as_ref()?.member.as_ref()
+        self.extra()?.cycle.as_ref()?.member()
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
@@ -2159,7 +2216,7 @@ pub(crate) mod persistence {
                         .get_or_insert_with(super::QueryRevisionsExtraInner::empty)
                         .cycle
                         .get_or_insert_default()
-                        .member = Some(history.load()?);
+                        .member = super::Membership::Current(history.load()?);
                     Self::derived(outputs.iter().copied(), extra)
                 }
                 PersistentQueryOrigin::Assigned(key) => match extra.0 {
@@ -2631,3 +2688,6 @@ mod tests {
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Membership>() == size_of::<Member>());
