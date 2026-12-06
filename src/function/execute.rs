@@ -389,6 +389,13 @@ impl MemoHeader {
         //    (we can't rely on `iteration` being updated for nested cycles because the nested cycles may have completed successfully).
         // b) It's guaranteed that this query will panic again anyway.
         // That's why we simply propagate the panic here. It simplifies our lives and it also avoids duplicate panic messages.
+        // A memo verified as final has no value only because it was evicted (by LRU),
+        // so the query simply executes again. Only the provisional memo that
+        // `PoisonProvisionalIfPanicking` inserts stands for a cycle head that panicked.
+        if !has_value && !self.may_be_provisional() {
+            return None;
+        }
+
         if !has_value {
             tracing::warn!(
                 "Propagating panic for cycle head that panicked in an earlier execution in that revision"
