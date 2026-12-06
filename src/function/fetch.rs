@@ -1,3 +1,4 @@
+use crate::cycle::step::ReadKind;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
@@ -28,7 +29,7 @@ where
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
 
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
+        let (memo, kind) = self.refresh_memo(db, zalsa, zalsa_local, id);
 
         // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
         let memo_value = unsafe { memo.value().unwrap_unchecked() };
@@ -39,6 +40,7 @@ where
             database_key_index,
             &memo.header.revisions,
             memo.header.cycle_heads(),
+            kind,
         );
 
         memo_value
@@ -51,13 +53,13 @@ where
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-    ) -> &'db Memo<C> {
+    ) -> (&'db Memo<C>, ReadKind) {
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
 
         if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
-            return memo;
+            return (memo, ReadKind::Current);
         }
         self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
     }
@@ -69,7 +71,7 @@ where
         zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> &'db Memo<C> {
+    ) -> (&'db Memo<C>, ReadKind) {
         loop {
             if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
                 return memo;
@@ -77,7 +79,7 @@ where
 
             // A different thread may have finished the query while we waited.
             if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
-                return memo;
+                return (memo, ReadKind::Current);
             }
         }
     }
@@ -119,7 +121,7 @@ where
         db: &'db C::DbView,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Option<&'db Memo<C>> {
+    ) -> Option<(&'db Memo<C>, ReadKind)> {
         let database_key_index = self.database_key_index(id);
         // Try to claim this query: if someone else has claimed it already, go back and start again.
         let claim_guard = match self
@@ -132,13 +134,16 @@ where
                 return None;
             }
             ClaimResult::Cycle { .. } => {
-                return Some(self.fetch_cold_cycle(
-                    zalsa,
-                    zalsa_local,
-                    db,
-                    id,
-                    database_key_index,
-                    slot.index(),
+                return Some((
+                    self.fetch_cold_cycle(
+                        zalsa,
+                        zalsa_local,
+                        db,
+                        id,
+                        database_key_index,
+                        slot.index(),
+                    ),
+                    ReadKind::Feedback,
                 ));
             }
         };
@@ -160,14 +165,17 @@ where
                 .get::<Memo<C>>()
                 .is_some_and(|m| std::ptr::eq(m, old_memo))
             {
-                return Some(old_memo);
+                return Some((old_memo, ReadKind::Current));
             }
             // A speculative recursive read displaced the validated memo.
             // Execute from the current provisional while holding the claim.
-            return self.execute(db, claim_guard, slot.get());
+            return self
+                .execute(db, claim_guard, slot.get())
+                .map(|memo| (memo, ReadKind::Current));
         }
 
         self.execute(db, claim_guard, opt_old_memo)
+            .map(|memo| (memo, ReadKind::Current))
     }
 
     #[cold]
@@ -238,7 +246,7 @@ where
                     .map(|memo| memo.header.revisions.iteration())
                     .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
                 // Record reads on the initial memo so every query using the provisional value
-                // inherits them when flattening its dependencies.
+                // can refer to that exact execution.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
@@ -252,7 +260,7 @@ where
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
+                let revisions = complete_cycle_query(active_query, iteration)
                     .revisions
                     .into_fixpoint_initial(database_key_index, iteration);
                 // The initial memo is replaced without transferring ownership of tracked structs.

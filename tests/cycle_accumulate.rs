@@ -2,9 +2,9 @@
 
 //! Some historical tests related to accumulated values and fixpoint iteration.
 //!
-//! All these tests are currently expected to panic because accumulated values
-//! require preserving the query's dependency tree in full, but fixpoint iteration
-//! now flattens the cycle head dependencies, breaking accumulated values.
+//! All these tests are currently expected to panic because each historical
+//! execution retains only the dependency metadata needed for verification.
+//! Reading accumulators would require retaining their values as well.
 //!
 //! We keep this tests around as they're a good starting point if we decide
 //! to support accumulated values in fixpoint queries.

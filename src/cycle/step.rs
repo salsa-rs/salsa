@@ -1,25 +1,96 @@
 //! Dependencies of a single execution inside a fixpoint computation.
 //!
+//! A read of a provisional value names the execution that produced the value. At
+//! that point the execution has already completed (this includes cycle_initial).
+//! Consequently, these links form a DAG even in a recursive query. They own only
+//! dependency metadata, so replacing a memo can release its value as usual.
+
+use smallvec::SmallVec;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::zalsa_local::{OriginAndExtra, QueryOriginRef};
+use crate::revision::AtomicRevision;
+use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryEdgeIter, QueryOriginRef};
+use crate::{Durability, Revision};
+
+/// Both kinds participate in verification. Only fresh executions
+/// can be published as members of the final round.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReadKind {
+    Current,
+    Feedback,
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Reads(SmallVec<[Read; 1]>);
+
+impl Reads {
+    pub(crate) fn push(&mut self, before: usize, step: &Arc<Step>, kind: ReadKind) {
+        if self.0.last().is_some_and(|last| {
+            Arc::ptr_eq(&last.step, step)
+                && (last.kind == ReadKind::Current || kind == ReadKind::Feedback)
+        }) {
+            return;
+        }
+        self.0.push(Read {
+            before: u32::try_from(before).unwrap(),
+            kind,
+            step: Arc::clone(step),
+        });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+#[derive(Debug)]
+struct Read {
+    /// Number of direct edges preceding this read.
+    before: u32,
+    kind: ReadKind,
+    step: Arc<Step>,
+}
 
 pub(crate) struct Step {
     origin: OriginAndExtra,
+    reads: Reads,
+    pub(crate) durability: Durability,
+    verified_at: AtomicRevision,
+    dirty_at: AtomicRevision,
+    specifies: bool,
+    pub(crate) panic_only_member: bool,
 }
 
 impl fmt::Debug for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Step")
             .field("origin", &self.origin)
+            .field("reads", &self.reads.0.len())
             .finish()
     }
 }
 
 impl Step {
-    pub(crate) fn new(origin: OriginAndExtra) -> Arc<Self> {
-        Arc::new(Self { origin })
+    pub(crate) fn new(
+        origin: OriginAndExtra,
+        reads: Reads,
+        durability: Durability,
+        panic_only_member: bool,
+    ) -> Arc<Self> {
+        let panic_only_member =
+            panic_only_member || reads.0.iter().any(|r| r.step.panic_only_member);
+        let specifies = origin.origin().edges().iter_outputs().next().is_some()
+            || reads.0.iter().any(|r| r.step.specifies);
+        Arc::new(Self {
+            specifies,
+            panic_only_member,
+            origin,
+            reads,
+            durability,
+            verified_at: AtomicRevision::start(),
+            dirty_at: AtomicRevision::start(),
+        })
     }
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -29,6 +100,82 @@ impl Step {
     pub(crate) fn untracked(&self) -> bool {
         matches!(self.origin(), QueryOriginRef::DerivedUntracked(_))
     }
+
+    /// Visit the reads in their original execution order. An explicit stack
+    /// bounds the native stack even for histories spanning many iterations.
+    /// Cache success on immutable steps so that shared subgraphs are checked
+    /// once across requests for different participants.
+    pub(crate) fn verify(&self, now: Revision, mut check: impl FnMut(QueryEdge) -> bool) -> bool {
+        if self.verified_at.load() == now {
+            return true;
+        }
+        // Replaying a historical `specify` would make the current
+        // assignment visible before we have checked the execution of
+        // its owner. Leave it to a fresh execution to assign the value.
+        if self.specifies || self.dirty_at.load() == now {
+            return false;
+        }
+        let mut stack = Vec::new();
+        stack.push(Frame::new(self));
+        while let Some(frame) = stack.last_mut() {
+            if let Some(read) = frame.next_read() {
+                if read.verified_at.load() != now {
+                    stack.push(Frame::new(read));
+                }
+            } else if let Some(edge) = frame.edges.next() {
+                frame.index += 1;
+                if !check(edge) {
+                    self.dirty_at.store(now);
+                    return false;
+                }
+            } else {
+                frame.step.verified_at.store(now);
+                stack.pop();
+            }
+        }
+        true
+    }
+}
+
+struct Frame<'a> {
+    step: &'a Step,
+    edges: QueryEdgeIter<'a>,
+    index: usize,
+    reads: &'a [Read],
+}
+
+impl<'a> Frame<'a> {
+    fn new(step: &'a Step) -> Self {
+        Self {
+            step,
+            edges: step.origin().edges().iter(),
+            index: 0,
+            reads: &step.reads.0,
+        }
+    }
+
+    fn next_read(&mut self) -> Option<&'a Step> {
+        let (read, tail) = self.reads.split_first()?;
+        if read.before as usize == self.index {
+            self.reads = tail;
+            Some(&read.step)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        // The last public memo retaining a long history may release all its
+        // ancestors. Avoid recursive drops along such a chain.
+        let mut pending = std::mem::take(&mut self.reads.0);
+        while let Some(read) = pending.pop() {
+            if let Some(mut step) = Arc::into_inner(read.step) {
+                pending.append(&mut step.reads.0);
+            }
+        }
+    }
 }
 
 #[cfg(feature = "salsa_unstable")]
@@ -36,7 +183,7 @@ pub(crate) mod memory {
     use std::cell::RefCell;
     use std::sync::Arc;
 
-    use super::Step;
+    use super::{Read, Step};
     use crate::hash::FxHashSet;
 
     type Seen = FxHashSet<*const Step>;
@@ -73,6 +220,10 @@ pub(crate) mod memory {
                     continue;
                 }
                 size += size_of::<Step>() + 2 * size_of::<usize>() + step.origin.allocation_size();
+                if step.reads.0.spilled() {
+                    size += step.reads.0.capacity() * size_of::<Read>();
+                }
+                pending.extend(step.reads.0.iter().map(|r| &r.step));
             }
             size
         })
