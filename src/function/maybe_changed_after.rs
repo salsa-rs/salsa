@@ -201,11 +201,22 @@ where
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
-                return ColdResult::Verified(if old_header.revisions.changed_at > revision {
-                    VerifyResult::changed()
-                } else {
-                    VerifyResult::unchanged_for_memo(&old_header.revisions)
-                });
+                // Validation can recursively execute a dependency which
+                // reads this key, replacing the memo we just validated.
+                if !memo_slot
+                    .get_erased()
+                    .is_some_and(|m| std::ptr::eq(m.header(), old_header))
+                {
+                    return ColdResult::Verified(VerifyResult::changed());
+                }
+                return ColdResult::Verified(
+                    if old_header.revisions.changed_at > revision || old_header.may_be_provisional()
+                    {
+                        VerifyResult::changed()
+                    } else {
+                        VerifyResult::unchanged_for_memo(&old_header.revisions)
+                    },
+                );
             }
 
             // If the memo is not provisional, the generic continuation can check whether it has
