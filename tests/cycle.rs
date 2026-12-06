@@ -1072,9 +1072,9 @@ fn cycle_sibling_interference() {
     db.assert_logs(expect![[r#"
         [
             "salsa_event(DidValidateMemoizedValue { database_key: min_panic(Id(2)) })",
-            "salsa_event(WillExecute { database_key: min_panic(Id(3)) })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(0)) })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(1)) })",
+            "salsa_event(WillExecute { database_key: min_panic(Id(3)) })",
             "salsa_event(WillIterateCycle { database_key: min_iterate(Id(0)), iteration: 1 })",
             "salsa_event(WillExecute { database_key: min_iterate(Id(1)) })",
             "salsa_event(DidFinalizeCycle { database_key: min_iterate(Id(0)), iteration: 1 })",
