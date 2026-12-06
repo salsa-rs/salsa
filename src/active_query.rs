@@ -1,3 +1,4 @@
+use crate::cycle::step::Step;
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -255,6 +256,7 @@ impl ActiveQuery {
             force_extra,
         );
         QueryCompletion {
+            versioned: force_extra,
             changed_at,
             durability,
             untracked_read,
@@ -458,6 +460,7 @@ impl QueryStack {
 }
 
 pub(crate) struct QueryCompletion {
+    versioned: bool,
     changed_at: Revision,
     durability: Durability,
     untracked_read: bool,
@@ -477,7 +480,15 @@ impl QueryCompletion {
         // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
         // bookkeeping clears the hash table; there are no remaining indices to rebuild.
         let edges = input_outputs.iter().copied();
-        let origin_and_extra = if self.untracked_read {
+        let origin_and_extra = if self.versioned {
+            let direct = if self.untracked_read {
+                OriginAndExtra::derived_untracked(edges, Default::default())
+            } else {
+                OriginAndExtra::derived(edges, Default::default())
+            };
+            let step = Step::new(direct);
+            OriginAndExtra::from_step(step, self.extra)
+        } else if self.untracked_read {
             OriginAndExtra::derived_untracked(edges, self.extra)
         } else {
             OriginAndExtra::derived(edges, self.extra)

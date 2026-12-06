@@ -436,6 +436,7 @@ mod memory_usage {
         /// cancellation. It blocks until all other database handles are dropped,
         /// which can deadlock if the current thread owns another handle.
         pub fn memory_usage(&mut self) -> DatabaseInfo {
+            let _report = crate::cycle::step::memory::Report::start();
             // Measuring fields and memos requires exclusive access to their storage.
             // `Database::trigger_cancellation` can be overridden by safe downstream code,
             // so it cannot provide this safety guarantee. Call `zalsa_mut` directly, relying
