@@ -127,10 +127,7 @@ impl SyncTable {
                             reentrant,
                         ) {
                             Ok(claimed) => claimed,
-                            Err(other_thread) => match other_thread.block(write) {
-                                BlockResult::Cycle => ClaimResult::Cycle { inner: false },
-                                BlockResult::Running(running) => ClaimResult::Running(running),
-                            },
+                            Err(other_thread) => ClaimResult::Running(other_thread.block(write)),
                         };
                     }
                 };
@@ -188,10 +185,7 @@ impl SyncTable {
                     SyncOwner::Transferred => {
                         return match self.peek_claim_transferred(zalsa, occupied_entry, reentrant) {
                             Ok(claimed) => claimed,
-                            Err(other_thread) => match other_thread.block(write) {
-                                BlockResult::Cycle => ClaimResult::Cycle { inner: false },
-                                BlockResult::Running(running) => ClaimResult::Running(running),
-                            },
+                            Err(other_thread) => ClaimResult::Running(other_thread.block(write)),
                         };
                     }
                 };

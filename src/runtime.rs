@@ -94,30 +94,16 @@ pub(super) struct BlockOnTransferredOwner<'me> {
 }
 
 impl<'me> BlockOnTransferredOwner<'me> {
-    /// Block on the other thread to complete the computation.
-    pub(super) fn block(self, query_mutex_guard: SyncGuard<'me>) -> BlockResult<'me> {
-        // Cycle in the same thread.
-        if self.thread_id == self.other_id {
-            return BlockResult::Cycle;
-        }
-
-        if self.dg.depends_on(self.other_id, self.thread_id) {
-            crate::tracing::debug!(
-                "block_on: cycle detected for {:?} in thread {thread_id:?} on {:?}",
-                self.database_key,
-                self.other_id,
-                thread_id = self.thread_id
-            );
-            return BlockResult::Cycle;
-        }
-
-        BlockResult::Running(Running(Box::new(BlockedOnInner {
+    /// Prepare to block on the transferred query's owner.
+    pub(super) fn block(self, query_mutex_guard: SyncGuard<'me>) -> Running<'me> {
+        // `block_transferred` already ruled out a cycle and we still hold the graph lock.
+        Running(Box::new(BlockedOnInner {
             dg: self.dg,
             query_mutex_guard,
             database_key: self.database_key,
             other_id: self.other_id,
             thread_id: self.thread_id,
-        })))
+        }))
     }
 }
 
