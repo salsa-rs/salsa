@@ -499,6 +499,7 @@ mod tests {
     }
 
     thread_local! {
+        static FAIL: Cell<bool> = const { Cell::new(false) };
         static PAIR: Cell<Option<(DatabaseKeyIndex,VersionId,VersionId)>> = const { Cell::new(None) };
     }
 
@@ -526,6 +527,10 @@ mod tests {
                     .is_none()
             );
             PAIR.set(Some((key, first, second)));
+            assert!(
+                !FAIL.replace(false),
+                "interrupt with both versions in the store"
+            );
         }
         if previous == 0 {
             input.early(db)
@@ -535,7 +540,33 @@ mod tests {
     }
 
     #[test]
+    fn aborted_versions_live_through_borrows_and_are_collected() {
+        let mut db = DatabaseImpl::new();
+        let input = Input::new(&db, 1, 2);
+        FAIL.set(true);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(&db, input))).is_err());
+        let (key, first, second) = PAIR.get().unwrap();
+        let zalsa = db.zalsa();
+        assert!(zalsa.versions.private(key).is_none());
+        assert!(
+            zalsa
+                .lookup_ingredient(key.ingredient_index())
+                .as_function()
+                .unwrap()
+                .memo(zalsa, key.key_index())
+                .is_none()
+        );
+        let borrowed = zalsa.versions.get(first).unwrap().1;
+        assert_eq!(a(&db, input), 2);
+        assert!(borrowed.has_payload());
+        db.trigger_lru_eviction();
+        assert!(db.zalsa().versions.get(first).is_none());
+        assert!(db.zalsa().versions.get(second).is_none());
+    }
+
+    #[test]
     fn exact_lookup_across_commit_and_eviction() {
+        PAIR.set(None);
         let mut db = DatabaseImpl::new();
         let input = Input::new(&db, 1, 2);
         assert_eq!(a(&db, input), 2);
@@ -560,5 +591,84 @@ mod tests {
         assert_eq!(a(&db, input), 3);
         db.synthetic_write(crate::Durability::LOW);
         assert!(db.zalsa().versions.get(first).is_none());
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_,_,_,_| 0)]
+    fn head(db: &dyn Database, input: Input) -> u32 {
+        if participant(db, input) == 0 {
+            input.early(db)
+        } else {
+            input.late(db)
+        }
+    }
+    #[salsa::tracked(returns(copy), cycle_initial = |_,_,_,_| 0)]
+    fn participant(db: &dyn Database, input: Input) -> u32 {
+        head(db, input)
+    }
+
+    #[test]
+    fn b_consumed_a1_and_was_published_by_a2() {
+        let mut db = DatabaseImpl::new();
+        let input = Input::new(&db, 1, 1);
+        assert_eq!(head(&db, input), 1);
+        let zalsa = db.zalsa();
+        let store = &zalsa.versions;
+        let runs = {
+            let state = store.state.lock();
+            let mut runs = state
+                .entries
+                .iter()
+                .map(|(id, e)| (*id, e.key))
+                .collect::<Vec<_>>();
+            runs.sort_by_key(|(id, _)| id.0);
+            runs
+        };
+        let [(a0, a), (b1, b), (a1, _), (b2, _), (a2, _)] = runs[..] else {
+            panic!("{runs:?}")
+        };
+        let reads = |id| {
+            store
+                .get(id)
+                .unwrap()
+                .1
+                .header()
+                .origin()
+                .edges()
+                .iter()
+                .collect::<Vec<_>>()
+        };
+        assert!(reads(a0).is_empty());
+        assert_eq!(reads(b1), [QueryEdge::exact(a0)]);
+        assert_eq!(reads(b2), [QueryEdge::exact(a1)]);
+        for (id, member, field, previous) in [(a1, b1, "early", a0), (a2, b2, "late", a1)] {
+            let deps = reads(id);
+            assert_eq!(deps.len(), 3);
+            assert_eq!(deps[0].version(), Some(member));
+            assert!(
+                zalsa
+                    .lookup_ingredient(deps[1].key().ingredient_index())
+                    .debug_name()
+                    .ends_with(field)
+            );
+            assert_eq!(deps[2].version(), Some(previous));
+        }
+        for (key, selected) in [(a, a2), (b, b2)] {
+            let ordinary = zalsa
+                .lookup_ingredient(key.ingredient_index())
+                .as_function()
+                .unwrap()
+                .memo(zalsa, key.key_index())
+                .unwrap();
+            assert_eq!(
+                ordinary.header().revisions.publication().unwrap().roots(),
+                [selected, a2]
+            );
+        }
+        input.set_late(&mut db).to(2);
+        let zalsa = db.zalsa();
+        let raw = (&db as &dyn Database).into();
+        assert!(zalsa.versions.verify(raw, zalsa, b2));
+        assert!(!zalsa.versions.verify(raw, zalsa, a2));
+        assert_eq!(participant(&db, input), 2);
     }
 }

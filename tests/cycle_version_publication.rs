@@ -1,12 +1,16 @@
 #![cfg(feature = "inventory")]
+
 use salsa::{Database, Setter};
 use std::cell::Cell;
+
 thread_local! {
- static BODIES:Cell<usize>=const{Cell::new(0)};
- static CONSUMERS:Cell<usize>=const{Cell::new(0)};
- static INTERRUPT: Cell<bool>=const{Cell::new(false)};
+    static BODIES: Cell<usize> = const { Cell::new(0) };
+    static CONSUMERS: Cell<usize> = const { Cell::new(0) };
+    static INTERRUPT: Cell<bool> = const { Cell::new(false) };
 }
-#[salsa::input]
+
+#[cfg_attr(feature = "persistence", salsa::input(persist))]
+#[cfg_attr(not(feature = "persistence"), salsa::input)]
 struct Input {
     #[returns(copy)]
     early: u32,
@@ -14,17 +18,22 @@ struct Input {
     late: u32,
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = |_,_,_,_| 0)]
+#[cfg_attr(feature="persistence", salsa::tracked(persist, returns(copy), cycle_initial = |_, _, _, _| 0))]
+#[cfg_attr(not(feature="persistence"), salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0))]
 fn a(db: &dyn Database, i: Input) -> u32 {
     BODIES.set(BODIES.get() + 1);
     if b(db, i) == 0 {
         i.early(db)
     } else {
+        #[cfg(not(feature = "shuttle"))]
+        waiter::pause();
         assert!(!INTERRUPT.replace(false), "interrupted after B returned");
         i.late(db)
     }
 }
-#[salsa::tracked(returns(copy), cycle_initial = |_,_,_,_| 0)]
+
+#[cfg_attr(feature="persistence", salsa::tracked(persist, returns(copy), cycle_initial = |_, _, _, _| 0))]
+#[cfg_attr(not(feature="persistence"), salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0))]
 fn b(db: &dyn Database, i: Input) -> u32 {
     BODIES.set(BODIES.get() + 1);
     a(db, i)
@@ -86,4 +95,106 @@ fn aborted_edit_retries_from_b_in_same_revision() {
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(&db, i))).is_err());
     assert_eq!(b(&db, i), 2);
     assert_eq!(a(&db, i), 2);
+}
+
+#[salsa::tracked]
+struct Item<'db> {
+    #[tracked]
+    #[returns(copy)]
+    field: u32,
+}
+
+#[salsa::tracked(returns(copy), cycle_initial=|_, _, _, _|None)]
+fn producer(db: &dyn Database, i: Input) -> Option<Item<'_>> {
+    let prev = producer(db, i);
+    if prev.is_some() {
+        assert!(
+            !INTERRUPT.replace(false),
+            "failed after writing a tracked field"
+        );
+        return prev;
+    }
+    let field = i.late(db);
+    Some(Item::new(db, if INTERRUPT.get() { 999 } else { field }))
+}
+
+#[test]
+fn aborted_tracked_output_is_fresh_on_retry() {
+    let mut db = salsa::DatabaseImpl::new();
+    let i = Input::new(&db, 0, 10);
+    assert_eq!(producer(&db, i).unwrap().field(&db), 10);
+    i.set_late(&mut db).to(20);
+    INTERRUPT.set(true);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| producer(&db, i))).is_err());
+    assert_eq!(producer(&db, i).unwrap().field(&db), 20);
+    db.synthetic_write(salsa::Durability::LOW);
+    assert_eq!(producer(&db, i).unwrap().field(&db), 20);
+}
+
+#[cfg(not(feature = "shuttle"))]
+mod waiter {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc::{Receiver, Sender, channel};
+    use std::time::Duration;
+
+    thread_local! {
+        static PAUSE:RefCell<Option<(Sender<()>,Receiver<()>)>> = const{RefCell::new(None)};
+    }
+
+    pub(super) fn pause() {
+        if let Some((ready, release)) = PAUSE.take() {
+            ready.send(()).unwrap();
+            release.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
+    }
+
+    #[salsa::db]
+    #[derive(Clone)]
+    struct Db {
+        storage: salsa::Storage<Self>,
+    }
+    #[salsa::db]
+    impl Database for Db {}
+
+    #[test]
+    fn independent_reader_waits_for_decision() {
+        for abort in [false, true] {
+            let (blocked, observed) = channel();
+            let mut db = Db {
+                storage: salsa::Storage::new(Some(Box::new(move |e| {
+                    if matches!(e.kind, salsa::EventKind::WillBlockOn { .. }) {
+                        let _ = blocked.send(());
+                    }
+                }))),
+            };
+            let i = Input::new(&db, 1, 1);
+            assert_eq!(a(&db, i), 1);
+            i.set_late(&mut db).to(2);
+            let (ready, waiting) = channel();
+            let (resume, release) = channel();
+            let writer = db.clone();
+            let head = std::thread::spawn(move || {
+                PAUSE.set(Some((ready, release)));
+                INTERRUPT.set(abort);
+                a(&writer, i)
+            });
+            waiting.recv_timeout(Duration::from_secs(10)).unwrap();
+            let reader = db.clone();
+            let member = std::thread::spawn(move || b(&reader, i));
+            observed.recv_timeout(Duration::from_secs(10)).unwrap();
+            resume.send(()).unwrap();
+            let (head, member) = (head.join(), member.join());
+            if abort {
+                assert!(head.is_err());
+                assert!(matches!(
+                    member.unwrap_err().downcast_ref::<salsa::Cancelled>(),
+                    Some(&salsa::Cancelled::PropagatedPanic)
+                ));
+            } else {
+                assert_eq!((head.unwrap(), member.unwrap()), (2, 2));
+            }
+            assert_eq!(b(&db, i), 2);
+        }
+    }
 }
