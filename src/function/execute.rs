@@ -854,11 +854,15 @@ fn try_complete_cycle_head(
             let function = zalsa
                 .lookup_ingredient(key.ingredient_index())
                 .as_function()
-                .unwrap();
+                .expect("cycle heads must be function ingredients");
             if let Some(memo) = function.memo(zalsa, key.key_index()) {
                 let revisions = &memo.header().revisions;
-                nested_converged &= memo.header().cycle_converged()
-                    && revisions.iteration() == head.iteration.load();
+                if !memo.header().cycle_converged()
+                    || revisions.iteration() != head.iteration.load()
+                {
+                    tracing::debug!("inner cycle {key:?} has not converged");
+                    nested_converged = false;
+                }
                 active_query.report_nested_head_read(revisions);
             }
         }
