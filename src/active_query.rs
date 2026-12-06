@@ -1,5 +1,7 @@
 use std::{fmt, ops};
 
+use thin_vec::ThinVec;
+
 use crate::Revision;
 #[cfg(feature = "accumulator")]
 use crate::accumulator::{
@@ -13,7 +15,7 @@ use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
 use crate::zalsa_local::{
-    ExecutionOrigin, OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra,
+    IterationLink, OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra,
 };
 use crate::{
     Id,
@@ -41,7 +43,7 @@ pub(crate) struct ActiveQuery {
     input_outputs: FxIndexSet<QueryEdge>,
 
     /// Fetches whose logical dependency can denote a different execution by completion.
-    iteration_reads: Option<ExecutionOrigin>,
+    iteration_links: Option<ThinVec<IterationLink>>,
 
     /// True if there was an untracked read.
     untracked_read: bool,
@@ -124,9 +126,7 @@ impl ActiveQuery {
         let record_input = record_input || accumulated_inputs.is_any();
 
         if !cycle_heads.is_empty() {
-            self.iteration_reads
-                .get_or_insert_with(ExecutionOrigin::new)
-                .push(self.input_outputs.len(), header.provisional_execution());
+            self.add_iteration_link(header);
         } else if record_input {
             self.input_outputs.insert(QueryEdge::input(input));
         }
@@ -136,6 +136,22 @@ impl ActiveQuery {
         {
             self.accumulated_inputs |= accumulated_inputs;
         }
+    }
+
+    fn add_iteration_link(&mut self, header: &HeaderStorage) {
+        let header = header.provisional_execution();
+        let links = self
+            .iteration_links
+            .get_or_insert_with(|| ThinVec::with_capacity(1));
+        if let Some(last) = links.last()
+            && std::sync::Arc::ptr_eq(header, &last.header)
+        {
+            return;
+        }
+        links.push(IterationLink {
+            position: self.input_outputs.len(),
+            header: header.clone(),
+        });
     }
 
     pub(super) fn add_read_simple(
@@ -163,9 +179,7 @@ impl ActiveQuery {
     }
 
     pub(super) fn add_previous_result_read(&mut self, previous: &HeaderStorage) {
-        self.iteration_reads
-            .get_or_insert_with(ExecutionOrigin::new)
-            .push(self.input_outputs.len(), previous.provisional_execution());
+        self.add_iteration_link(previous);
         let previous = &previous.revisions;
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
@@ -210,7 +224,7 @@ impl ActiveQuery {
             durability: Durability::MAX,
             changed_at: Revision::start(),
             input_outputs: FxIndexSet::default(),
-            iteration_reads: Default::default(),
+            iteration_links: Default::default(),
             untracked_read: false,
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
@@ -229,7 +243,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             ref mut input_outputs,
-            ref mut iteration_reads,
+            ref mut iteration_links,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
@@ -253,7 +267,7 @@ impl ActiveQuery {
             active_tracked_structs,
             cycle_heads,
             iteration,
-            iteration_reads.take(),
+            iteration_links.take(),
         );
         // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
         // This preserves the dependency order of `drain(..)` while using a plain slice iterator
@@ -285,7 +299,7 @@ impl ActiveQuery {
             durability: _,
             changed_at: _,
             input_outputs,
-            iteration_reads,
+            iteration_links,
             untracked_read: _,
             disambiguator_map,
             tracked_struct_ids,
@@ -295,7 +309,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
         } = self;
-        *iteration_reads = None;
+        *iteration_links = None;
         clear_input_outputs(input_outputs);
         disambiguator_map.clear();
         tracked_struct_ids.clear();
@@ -310,7 +324,7 @@ impl ActiveQuery {
             durability,
             changed_at,
             input_outputs,
-            iteration_reads: _,
+            iteration_links: _,
             untracked_read,
             disambiguator_map,
             tracked_struct_ids,

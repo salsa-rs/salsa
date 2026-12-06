@@ -575,7 +575,7 @@ impl Verification<'_> {
     fn verify(mut self, revisions: &QueryRevisions, local: &ZalsaLocal) -> VerifyResult {
         // Stop at the first changed input. Later reads and outputs may be on
         // a branch the current execution will never take.
-        let unchanged = if revisions.execution_origin().is_some() {
+        let unchanged = if revisions.iteration_links().is_some() {
             self.verify_history(revisions, local)
         } else {
             revisions

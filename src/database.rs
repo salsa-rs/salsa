@@ -489,9 +489,7 @@ mod memory_usage {
                             info.size_of_metadata += std::mem::size_of_val(header.as_ref())
                                 + 2 * std::mem::size_of::<usize>()
                                 + header.revisions.allocation_size();
-                            if let Some(origin) = header.revisions.execution_origin() {
-                                shared.extend(origin.sources().cloned());
-                            }
+                            shared.extend(header.revisions.iteration_headers().cloned());
                         }
 
                         if let Some(memo_heap_size) = memo.output.heap_size_of_fields {

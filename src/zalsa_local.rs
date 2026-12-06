@@ -460,38 +460,8 @@ pub(crate) struct QueryRevisions {
 /// Position of an exact execution among this memo's ordinary local edges.
 #[derive(Debug)]
 pub(crate) struct IterationLink {
-    position: usize,
+    pub(crate) position: usize,
     pub(crate) header: crate::function::IterationMemo,
-}
-
-#[derive(Debug)]
-pub(crate) struct ExecutionOrigin {
-    links: ThinVec<IterationLink>,
-}
-
-impl ExecutionOrigin {
-    #[cfg(feature = "salsa_unstable")]
-    pub(crate) fn sources(&self) -> impl Iterator<Item = &crate::function::IterationMemo> {
-        self.links.iter().map(|link| &link.header)
-    }
-
-    pub(crate) fn new() -> Self {
-        Self {
-            links: ThinVec::with_capacity(1),
-        }
-    }
-
-    pub(crate) fn push(&mut self, position: usize, header: &crate::function::IterationMemo) {
-        if let Some(last) = self.links.last()
-            && std::sync::Arc::ptr_eq(header, &last.header)
-        {
-            return;
-        }
-        self.links.push(IterationLink {
-            position,
-            header: header.clone(),
-        });
-    }
 }
 
 pub(crate) enum ExecutionRead<'a> {
@@ -511,7 +481,7 @@ impl<'a> ExecutionReads<'a> {
     pub(crate) fn new(revisions: &'a QueryRevisions) -> Self {
         Self {
             edges: revisions.local_origin().edges().iter(),
-            links: revisions.execution_origin().map_or(&[], |o| &o.links),
+            links: revisions.iteration_links().unwrap_or_default(),
             position: 0,
         }
     }
@@ -567,7 +537,7 @@ impl QueryRevisions {
         &'a self,
         temp: &'a mut Vec<QueryEdge>,
     ) -> QueryOriginRef<'a> {
-        match self.execution_origin() {
+        match self.iteration_links() {
             Some(_) => {
                 *temp = self.projected();
                 if self.is_derived_untracked() {
@@ -580,12 +550,22 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) fn execution_origin(&self) -> Option<&ExecutionOrigin> {
-        self.extra()?.source.as_ref()
+    pub(crate) fn iteration_links(&self) -> Option<&[IterationLink]> {
+        self.extra()?.iteration_links.as_deref()
+    }
+
+    #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn iteration_headers(
+        &self,
+    ) -> impl Iterator<Item = &crate::function::IterationMemo> {
+        self.iteration_links()
+            .unwrap_or_default()
+            .iter()
+            .map(|link| &link.header)
     }
 
     pub(crate) fn take_iteration_links(&mut self) -> Option<ThinVec<IterationLink>> {
-        Some(self.origin_and_extra.extra_mut()?.source.take()?.links)
+        self.origin_and_extra.extra_mut()?.iteration_links.take()
     }
 
     #[inline]
@@ -614,7 +594,7 @@ impl QueryRevisions {
         }
 
         if let Some(extra) = self.origin_and_extra.extra_mut() {
-            extra.source = None;
+            extra.iteration_links = None;
         }
         self.origin_and_extra.clear_edges();
     }
@@ -656,13 +636,13 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        source: Option<ExecutionOrigin>,
+        iteration_links: Option<ThinVec<IterationLink>>,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
         #[cfg(not(feature = "accumulator"))]
         let accumulated_is_empty = true;
-        let inner = if source.is_none()
+        let inner = if iteration_links.is_none()
             && accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
@@ -673,7 +653,7 @@ impl QueryRevisionsExtra {
             tracked_struct_ids.shrink_to_fit();
 
             Some(QueryRevisionsExtraInner {
-                source,
+                iteration_links,
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
                 cycle_heads: std::mem::take(cycle_heads),
@@ -690,7 +670,7 @@ impl QueryRevisionsExtra {
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
     #[cfg_attr(feature = "persistence", serde(skip))]
-    source: Option<ExecutionOrigin>,
+    iteration_links: Option<ThinVec<IterationLink>>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -740,7 +720,7 @@ struct QueryRevisionsExtraInner {
 impl QueryRevisionsExtraInner {
     fn empty() -> Self {
         QueryRevisionsExtraInner {
-            source: None,
+            iteration_links: None,
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
@@ -753,7 +733,7 @@ impl QueryRevisionsExtraInner {
     #[cfg(feature = "salsa_unstable")]
     fn allocation_size(&self) -> usize {
         let QueryRevisionsExtraInner {
-            source,
+            iteration_links,
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
@@ -766,8 +746,8 @@ impl QueryRevisionsExtraInner {
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        let history = source.as_ref().map_or(0, |origin| {
-            2 * size_of::<usize>() + origin.links.capacity() * size_of::<IterationLink>()
+        let history = iteration_links.as_ref().map_or(0, |links| {
+            2 * size_of::<usize>() + links.capacity() * size_of::<IterationLink>()
         });
         history
             + b

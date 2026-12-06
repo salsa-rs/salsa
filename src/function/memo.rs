@@ -463,11 +463,7 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
         let shared_header = match &self.header {
             HeaderStorage::Inline(header) => {
                 size_of += header.revisions.allocation_size();
-                header
-                    .revisions
-                    .execution_origin()
-                    .map(|o| o.sources().cloned().collect())
-                    .unwrap_or_default()
+                header.revisions.iteration_headers().cloned().collect()
             }
             HeaderStorage::Iteration(header) => vec![header.clone()],
         };
