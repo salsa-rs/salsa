@@ -230,16 +230,13 @@ impl ActiveQuery {
         }
     }
 
-    fn prepare_completion(
-        &mut self,
-        iteration: IterationStamp,
-        cycle_query: bool,
-    ) -> QueryCompletion {
+    /// Build the completed query, leaving the frame and its edge set ready for reuse.
+    fn complete(&mut self, iteration: IterationStamp, cycle_query: bool) -> CompletedQuery {
         let &mut Self {
             database_key_index: _,
             durability,
             changed_at,
-            input_outputs: _,
+            ref mut input_outputs,
             ref mut reads,
             untracked_read,
             ref mut disambiguator_map,
@@ -266,17 +263,35 @@ impl ActiveQuery {
             iteration,
             cycle_query,
         );
-        QueryCompletion {
-            versioned: cycle_query || !verified_final || !reads.is_empty(),
-            panic_only: !cycle_query && !verified_final,
-            reads: std::mem::take(reads),
-            changed_at,
-            durability,
-            untracked_read,
-            extra,
-            #[cfg(feature = "accumulator")]
-            accumulated_inputs,
-            verified_final,
+        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
+        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
+        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
+        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
+        let edges = input_outputs.iter().copied();
+        let origin_and_extra = if cycle_query || !verified_final || !reads.is_empty() {
+            let direct = if untracked_read {
+                OriginAndExtra::derived_untracked(edges, Default::default())
+            } else {
+                OriginAndExtra::derived(edges, Default::default())
+            };
+            let panic_only = !cycle_query && !verified_final;
+            let step = Step::new(direct, std::mem::take(reads), durability, panic_only);
+            OriginAndExtra::from_step(step, extra)
+        } else if untracked_read {
+            OriginAndExtra::derived_untracked(edges, extra)
+        } else {
+            OriginAndExtra::derived(edges, extra)
+        };
+        clear_input_outputs(input_outputs);
+        CompletedQuery {
+            revisions: QueryRevisions {
+                changed_at,
+                durability,
+                origin_and_extra,
+                #[cfg(feature = "accumulator")]
+                accumulated_inputs,
+                verified_final: AtomicBool::new(verified_final),
+            },
             stale_tracked_structs,
         }
     }
@@ -430,8 +445,7 @@ impl QueryStack {
             #[cfg(debug_assertions)]
             push_len,
         );
-        let completion = active_query.prepare_completion(iteration, versioned);
-        completion.finish(&mut active_query.input_outputs)
+        active_query.complete(iteration, versioned)
     }
 
     pub(crate) fn pop_active_query(
@@ -446,57 +460,6 @@ impl QueryStack {
         let active_query = &mut self.stack[self.len];
         debug_assert_eq!(active_query.database_key_index, key, "unbalanced push/pop");
         active_query
-    }
-}
-
-pub(crate) struct QueryCompletion {
-    versioned: bool,
-    panic_only: bool,
-    reads: Reads,
-    changed_at: Revision,
-    durability: Durability,
-    untracked_read: bool,
-    extra: QueryRevisionsExtra,
-    #[cfg(feature = "accumulator")]
-    accumulated_inputs: AtomicInputAccumulatedValues,
-    verified_final: bool,
-    stale_tracked_structs: Vec<(Identity, Id)>,
-}
-
-impl QueryCompletion {
-    /// Builds the [`CompletedQuery`] from the given edges, leaving `input_outputs` empty
-    /// for reuse.
-    pub(crate) fn finish(self, input_outputs: &mut FxIndexSet<QueryEdge>) -> CompletedQuery {
-        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
-        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
-        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
-        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
-        let edges = input_outputs.iter().copied();
-        let origin_and_extra = if self.versioned {
-            let direct = if self.untracked_read {
-                OriginAndExtra::derived_untracked(edges, Default::default())
-            } else {
-                OriginAndExtra::derived(edges, Default::default())
-            };
-            let step = Step::new(direct, self.reads, self.durability, self.panic_only);
-            OriginAndExtra::from_step(step, self.extra)
-        } else if self.untracked_read {
-            OriginAndExtra::derived_untracked(edges, self.extra)
-        } else {
-            OriginAndExtra::derived(edges, self.extra)
-        };
-        clear_input_outputs(input_outputs);
-        CompletedQuery {
-            revisions: QueryRevisions {
-                changed_at: self.changed_at,
-                durability: self.durability,
-                origin_and_extra,
-                #[cfg(feature = "accumulator")]
-                accumulated_inputs: self.accumulated_inputs,
-                verified_final: AtomicBool::new(self.verified_final),
-            },
-            stale_tracked_structs: self.stale_tracked_structs,
-        }
     }
 }
 
