@@ -373,7 +373,10 @@ impl<C: Configuration> Memo<C> {
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
-        self.header.tracing_debug(self.value.is_some())
+        self.header.tracing_debug(
+            // A reconstructed sibling's fallback run token is local to this database.
+            self.value.is_some() && self.header.revisions.restored().is_none(),
+        )
     }
 }
 

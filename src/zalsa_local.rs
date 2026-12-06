@@ -1,3 +1,4 @@
+use crate::cycle::step::RunToken;
 use crate::cycle::step::{Executions, ReadKind, Step};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -119,7 +120,7 @@ impl ZalsaLocal {
 
         // The replaced memo stays alive until the end of the revision,
         // keeping its root allocation alive via a strong or weak reference.
-        let run = revisions.executions()?.run_id();
+        let run = revisions.fallback_run_id()?;
         self.rebuilding_fallback.set(true);
         self.rebuilding_runs
             .borrow_mut()
@@ -135,8 +136,8 @@ impl ZalsaLocal {
     #[cold]
     fn rebuilding_run(&self, revisions: &QueryRevisions) -> bool {
         revisions
-            .executions()
-            .is_some_and(|run| self.rebuilding_runs.borrow().contains(&run.run_id()))
+            .fallback_run_id()
+            .is_some_and(|id| self.rebuilding_runs.borrow().contains(&id))
     }
 
     pub(crate) fn execution_deferred(&self) -> bool {
@@ -517,6 +518,54 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    pub(crate) fn restored(&self) -> Option<&RunToken> {
+        match &self.origin_and_extra.versioned()?.proof {
+            VersionedProof::Restored(m) => Some(&m.token),
+            _ => None,
+        }
+    }
+
+    fn fallback_run_id(&self) -> Option<usize> {
+        self.executions()
+            .map(|run| run.run_id())
+            .or_else(|| self.restored().map(RunToken::id))
+    }
+
+    /// Reconstructing an evicted member can hit a final sibling instead of
+    /// recursing. Keep the new direct reads for validation, and remember
+    /// which solve to miss this value in if the fallback is evicted next.
+    #[cold]
+    pub(crate) fn inherit_run(&mut self, old: &Self) {
+        if self.executions().is_some() {
+            return;
+        }
+        let Some(token) = old
+            .executions()
+            .map(|r| r.run_token())
+            .or_else(|| old.restored().cloned())
+        else {
+            return;
+        };
+        let kind = if self.is_derived_untracked() {
+            DerivedOriginKind::DerivedUntracked
+        } else {
+            DerivedOriginKind::Derived
+        };
+        let extra = self
+            .origin_and_extra
+            .extra_mut()
+            .map(|extra| std::mem::replace(extra, QueryRevisionsExtraInner::empty()));
+        let direct = std::mem::replace(
+            &mut self.origin_and_extra,
+            OriginAndExtra::derived([].into_iter(), QueryRevisionsExtra::default()),
+        );
+        self.origin_and_extra = OriginAndExtra::from_proof(
+            kind,
+            VersionedProof::Restored(Box::new(RestoredMemo { direct, token })),
+            QueryRevisionsExtra(extra),
+        );
+    }
+
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -536,7 +585,7 @@ impl QueryRevisions {
     }
 
     pub(crate) fn executions(&self) -> Option<&Executions> {
-        Some(self.origin_and_extra.versioned()?.proof.executions())
+        self.origin_and_extra.versioned()?.proof.executions()
     }
 
     /// Can the direct inputs represent this memo when substituting an
@@ -1347,7 +1396,10 @@ impl OriginAndExtra {
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
         if let Some(history) = self.versioned() {
-            return history.proof.executions().step.origin();
+            return match &history.proof {
+                VersionedProof::Restored(m) => m.direct.origin(),
+                proof => proof.executions().unwrap().step.origin(),
+            };
         }
         let tag = self.tag.origin();
         match tag.kind() {
@@ -1421,10 +1473,13 @@ impl OriginAndExtra {
     pub(crate) fn allocation_size(&self) -> usize {
         #[cfg(feature = "salsa_unstable")]
         if let Some(history) = self.versioned() {
-            let root = history.proof.executions().root();
-            return size_of::<VersionedOriginAndExtra>()
-                + history.extra.allocation_size()
-                + crate::cycle::step::memory::size(root);
+            let size = match &history.proof {
+                VersionedProof::Restored(m) => {
+                    size_of::<RestoredMemo>() + m.direct.allocation_size()
+                }
+                proof => crate::cycle::step::memory::size(proof.executions().unwrap().root()),
+            };
+            return size_of::<VersionedOriginAndExtra>() + history.extra.allocation_size() + size;
         }
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
@@ -1597,8 +1652,14 @@ struct VersionedOriginAndExtra {
     proof: VersionedProof,
 }
 
+pub(crate) struct RestoredMemo {
+    direct: OriginAndExtra,
+    token: RunToken,
+}
+
 pub(crate) enum VersionedProof {
     Ready(Executions),
+    Restored(Box<RestoredMemo>),
     /// Only used if the deserializer reorders ingredients or memo entries.
     #[cfg(feature = "persistence")]
     Deferred(Arc<std::sync::OnceLock<Executions>>),
@@ -1606,11 +1667,14 @@ pub(crate) enum VersionedProof {
 
 impl VersionedProof {
     #[inline]
-    fn executions(&self) -> &Executions {
+    fn executions(&self) -> Option<&Executions> {
         match self {
-            VersionedProof::Ready(run) => run,
+            VersionedProof::Ready(run) => Some(run),
+            VersionedProof::Restored(..) => None,
             #[cfg(feature = "persistence")]
-            VersionedProof::Deferred(pending) => pending.get().expect("incomplete cycle snapshot"),
+            VersionedProof::Deferred(pending) => {
+                Some(pending.get().expect("incomplete cycle snapshot"))
+            }
         }
     }
 }
@@ -2674,3 +2738,6 @@ mod tests {
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }
 }
+
+#[cfg(all(target_pointer_width = "64", not(feature = "persistence")))]
+const _: () = assert!(size_of::<VersionedProof>() == size_of::<Executions>());

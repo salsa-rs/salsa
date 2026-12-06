@@ -76,3 +76,40 @@ fn evicted_head_still_uses_its_fallback() {
     x.set_cyclic(&mut db).to(false);
     assert_eq!(a(&db, x), 0);
 }
+
+#[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1, lru = 1)]
+fn fallback(db: &dyn salsa::Database, key: Key) -> u32 {
+    if key.cyclic(db) {
+        sibling(db, key) + 2
+    } else {
+        0
+    }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0, cycle_fn = |_, _, _, _, _| 0, lru = 1)]
+fn sibling(db: &dyn salsa::Database, key: Key) -> u32 {
+    if key.cyclic(db) { fallback(db, key) } else { 0 }
+}
+
+#[test]
+fn restoring_a_sibling_then_the_fallback_preserves_the_solve() {
+    use salsa::{Durability, Setter};
+    let mut db = salsa::DatabaseImpl::new();
+    let x = Key::builder(true).durability(Durability::HIGH).new(&db);
+    let y = Key::new(&db, false);
+    assert_eq!(fallback(&db, x), 1);
+
+    sibling(&db, y);
+    y.set_cyclic(&mut db).to(false); // Evict sibling(x).
+    // The sibling can reconstruct 1 from fallback(x). Starting a new
+    // solve through sibling(x) would select its recovery value (0).
+    assert_eq!(sibling(&db, x), 1);
+
+    fallback(&db, y);
+    y.set_cyclic(&mut db).to(false); // Evict fallback(x).
+    // Reusing the restored sibling here would mask the recursion.
+    assert_eq!(fallback(&db, x), 1);
+
+    x.set_cyclic(&mut db).to(false);
+    assert_eq!(fallback(&db, x), 0);
+}

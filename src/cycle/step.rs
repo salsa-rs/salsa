@@ -107,6 +107,16 @@ impl Executions {
         true
     }
 
+    pub(crate) fn run_token(&self) -> RunToken {
+        RunToken(
+            self.step
+                .committed
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Arc::downgrade(self.root())),
+        )
+    }
+
     pub(crate) fn run_id(&self) -> usize {
         // A participant can still be waiting for lazy promotion. After
         // deserialization only the memo's committed root is populated.
@@ -391,5 +401,15 @@ pub(crate) mod memory {
             }
             size
         })
+    }
+}
+
+/// Retains the identity of the allocation, not its dependency graph.
+#[derive(Debug, Clone)]
+pub(crate) struct RunToken(Weak<Step>);
+
+impl RunToken {
+    pub(crate) fn id(&self) -> usize {
+        self.0.as_ptr().addr()
     }
 }
