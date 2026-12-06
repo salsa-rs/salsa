@@ -457,11 +457,87 @@ pub(crate) struct QueryRevisions {
     pub(super) verified_final: AtomicBool,
 }
 
+/// A memo's ordered direct inputs. Historical edges borrow a published memo
+/// header, so looking up a logical slot cannot redirect an earlier observation.
+pub(crate) enum ExecutionInput {
+    Logical(QueryEdge),
+    Historical(crate::function::IterationMemo),
+}
+
+pub(crate) struct ExecutionOrigin {
+    inputs: Box<[ExecutionInput]>,
+}
+
+impl ExecutionOrigin {
+    #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn sources(&self) -> impl Iterator<Item = &crate::function::IterationMemo> {
+        self.inputs.iter().filter_map(|edge| match edge {
+            ExecutionInput::Historical(header) => Some(header),
+            ExecutionInput::Logical(_) => None,
+        })
+    }
+
+    // Compatibility for consumers requiring conventional keys (serialization,
+    // accumulator enumeration, and cycle paths with owned outputs).
+    fn projected(&self) -> Vec<QueryEdge> {
+        let mut result = crate::hash::FxIndexSet::default();
+        let mut visited = crate::hash::FxHashSet::default();
+        let mut stack = vec![self.inputs.iter()];
+        while let Some(cursor) = stack.last_mut() {
+            match cursor.next() {
+                None => {
+                    stack.pop();
+                }
+                Some(ExecutionInput::Logical(edge)) => {
+                    result.insert(*edge);
+                }
+                Some(ExecutionInput::Historical(header)) => {
+                    if visited.insert(std::sync::Arc::as_ptr(header)) {
+                        if let Some(child) = header.revisions.execution_origin() {
+                            stack.push(child.inputs.iter());
+                        } else {
+                            result.extend(
+                                header
+                                    .revisions
+                                    .local_origin()
+                                    .inputs()
+                                    .map(QueryEdge::input),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        result.into_iter().collect()
+    }
+}
+
 impl QueryRevisions {
-    /// Returns the semantic origin of this query.
-    #[inline]
-    pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
+    pub(crate) fn local_origin(&self) -> QueryOriginRef<'_> {
         self.origin_and_extra.origin()
+    }
+
+    pub(crate) fn projected_origin<'a>(
+        &'a self,
+        temp: &'a mut Vec<QueryEdge>,
+    ) -> QueryOriginRef<'a> {
+        match self.execution_origin() {
+            Some(origin) => {
+                *temp = origin.projected();
+                QueryOriginRef::Derived(QueryEdges::wide(temp))
+            }
+            None => self.local_origin(),
+        }
+    }
+
+    pub(crate) fn execution_origin(&self) -> Option<&ExecutionOrigin> {
+        self.extra()?.source.as_deref()
+    }
+
+    pub(crate) fn set_execution_origin(&mut self, inputs: Vec<ExecutionInput>) {
+        self.origin_and_extra.get_or_insert_extra().source = Some(Box::new(ExecutionOrigin {
+            inputs: inputs.into_boxed_slice(),
+        }));
     }
 
     #[inline]
@@ -478,7 +554,7 @@ impl QueryRevisions {
     #[cfg(not(feature = "persistence"))]
     pub(crate) fn discard_edges_if_never_change(&mut self) {
         if self.durability != Durability::NEVER_CHANGE
-            || !matches!(self.origin(), QueryOriginRef::Derived(_))
+            || !matches!(self.local_origin(), QueryOriginRef::Derived(_))
             || !self.cycle_heads().is_empty()
         {
             return;
@@ -489,6 +565,9 @@ impl QueryRevisions {
             return;
         }
 
+        if let Some(extra) = self.origin_and_extra.extra_mut() {
+            extra.source = None;
+        }
         self.origin_and_extra.clear_edges();
     }
 
@@ -549,6 +628,7 @@ impl QueryRevisionsExtra {
             tracked_struct_ids.shrink_to_fit();
 
             Some(QueryRevisionsExtraInner {
+                source: None,
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
                 cycle_heads: std::mem::take(cycle_heads),
@@ -564,6 +644,8 @@ impl QueryRevisionsExtra {
 
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    source: Option<Box<ExecutionOrigin>>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -613,6 +695,7 @@ struct QueryRevisionsExtraInner {
 impl QueryRevisionsExtraInner {
     fn empty() -> Self {
         QueryRevisionsExtraInner {
+            source: None,
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
@@ -625,6 +708,7 @@ impl QueryRevisionsExtraInner {
     #[cfg(feature = "salsa_unstable")]
     fn allocation_size(&self) -> usize {
         let QueryRevisionsExtraInner {
+            source,
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
@@ -637,7 +721,13 @@ impl QueryRevisionsExtraInner {
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + cycle_heads.allocation_size() + std::mem::size_of_val(tracked_struct_ids.as_slice())
+        let history = source.as_ref().map_or(0, |origin| {
+            size_of::<ExecutionOrigin>() + size_of_val(&*origin.inputs)
+        });
+        history
+            + b
+            + cycle_heads.allocation_size()
+            + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
 
@@ -686,7 +776,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 8 } else { 4 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -1907,7 +1997,7 @@ impl<'me> ActiveQueryGuard<'me> {
     pub(crate) fn seed_iteration(&self, previous: &QueryRevisions) {
         let durability = previous.durability;
         let changed_at = previous.changed_at;
-        let edges = previous.origin().edges();
+        let edges = previous.local_origin().edges();
         let untracked_read = previous.is_derived_untracked();
 
         let tracked_ids = previous.tracked_struct_ids();
@@ -1992,6 +2082,10 @@ pub(crate) struct DetachedQuery<'me> {
 impl DetachedQuery<'_> {
     pub(crate) fn iteration_reads(&self) -> &[crate::active_query::IterationRead] {
         &self.input_outputs.reads
+    }
+
+    pub(crate) fn is_tracked(&self) -> bool {
+        self.input_outputs.is_tracked()
     }
 
     pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {

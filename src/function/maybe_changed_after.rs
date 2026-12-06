@@ -465,8 +465,8 @@ impl MemoHeader {
         let zalsa = claim_guard.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
-        match self.origin() {
-            QueryOriginRef::Derived(edges) => {
+        match self.revisions.local_origin() {
+            QueryOriginRef::Derived(_) => {
                 #[cfg(feature = "detailed-trace")]
                 crate::tracing::debug!(
                     "{database_key_index:?}: deep_verify_memo(old_memo = {old_memo:#?})",
@@ -508,7 +508,7 @@ impl MemoHeader {
                     zalsa,
                     &self.revisions,
                     verified_at,
-                    edges,
+                    self.revisions.projected_origin(&mut Vec::new()).edges(),
                     database_key_index,
                 );
 

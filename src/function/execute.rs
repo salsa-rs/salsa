@@ -942,18 +942,42 @@ pub(super) fn complete_cycle_query(
     debug_assert!(seen.is_empty());
 
     let detached_query = active_query.detach();
-    flattened.reserve(detached_query.input_outputs().len());
-    flatten_cycle_dependencies(
+    let reads = detached_query.iteration_reads();
+    // Preserve output ownership and untracked validation on their existing paths.
+    let retain = !reads.is_empty()
+        && detached_query.is_tracked()
+        && detached_query
+            .input_outputs()
+            .iter()
+            .all(|edge| edge.kind() == QueryEdgeKind::Input)
+        && reads
+            .iter()
+            .filter_map(|read| read.source.as_ref())
+            .all(|header| {
+                #[cfg(feature = "accumulator")]
+                if header.revisions.accumulated().is_some() {
+                    return false;
+                }
+                matches!(
+                    header.revisions.local_origin(),
+                    crate::zalsa_local::QueryOriginRef::Derived(_)
+                )
+            });
+    let mut history = retain.then(Vec::new);
+    collect_cycle_dependencies(
         zalsa,
         detached_query.input_outputs(),
-        detached_query.iteration_reads(),
+        reads,
         &mut flattened,
         &mut seen,
+        history.as_mut(),
     );
-
     seen.clear();
     let completion = detached_query.pop_completion(iteration, true);
-    let completed_query = completion.finish(&mut flattened);
+    let mut completed_query = completion.finish(&mut flattened);
+    if let Some(history) = history {
+        completed_query.revisions.set_execution_origin(history);
+    }
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query
@@ -967,14 +991,15 @@ pub(super) fn complete_cycle_query(
     completed_query
 }
 
-/// Flattens the dependencies of `head` so that `head`'s origin only depends on finalized queries,
-/// or salsa structs (input, tracked, interned).
-fn flatten_cycle_dependencies(
+/// Collect dependencies in first-read order. With history enabled, flush the
+/// ordinary inputs at each observed execution and retain a link to its header.
+fn collect_cycle_dependencies(
     zalsa: &Zalsa,
     direct_input_outputs: &FxIndexSet<QueryEdge>,
     reads: &[crate::active_query::IterationRead],
     flattened: &mut FxIndexSet<QueryEdge>,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
+    mut history: Option<&mut Vec<crate::zalsa_local::ExecutionInput>>,
 ) {
     // Don't insert the key of `head` here. This is important to ensure that we copy over the
     // dependencies from this memo in the previous iteration.
@@ -985,7 +1010,21 @@ fn flatten_cycle_dependencies(
         while let Some(read) = reads.next_if(|r| r.position == position) {
             replaced |= read.new_edge;
             if let Some(source) = &read.source {
-                super::extend_flattened_inputs(flattened, source.origin().inputs());
+                if let Some(parts) = &mut history {
+                    parts.extend(
+                        flattened
+                            .drain(..)
+                            .map(crate::zalsa_local::ExecutionInput::Logical),
+                    );
+                    parts.push(crate::zalsa_local::ExecutionInput::Historical(
+                        source.clone(),
+                    ));
+                } else {
+                    super::extend_flattened_inputs(
+                        flattened,
+                        source.revisions.projected_origin(&mut Vec::new()).inputs(),
+                    );
+                }
             } else {
                 flatten_edge(zalsa, QueryEdge::input(read.key), flattened, seen);
             }
@@ -993,6 +1032,13 @@ fn flatten_cycle_dependencies(
         if !replaced && let Some(&edge) = direct_input_outputs.get_index(position) {
             flatten_edge(zalsa, edge, flattened, seen);
         }
+    }
+    if let Some(parts) = history {
+        parts.extend(
+            flattened
+                .drain(..)
+                .map(crate::zalsa_local::ExecutionInput::Logical),
+        );
     }
 }
 

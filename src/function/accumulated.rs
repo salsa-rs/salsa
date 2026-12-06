@@ -79,9 +79,10 @@ where
             // output vector, we want to push in execution order, so reverse order to
             // ensure the first child that was executed will be the first child popped
             // from the stack.
+            let mut temp = Vec::new();
             let Some(origin) = function
                 .memo(zalsa, k.key_index())
-                .map(|memo| memo.header().origin())
+                .map(|memo| memo.header().revisions.projected_origin(&mut temp))
             else {
                 continue;
             };

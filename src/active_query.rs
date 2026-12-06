@@ -108,6 +108,7 @@ impl ActiveQuery {
         DetachedInputOutputs {
             edges: std::mem::take(&mut self.input_outputs),
             reads: std::mem::take(&mut self.iteration_reads),
+            untracked: self.untracked_read,
         }
     }
 
@@ -386,11 +387,16 @@ pub(crate) struct IterationRead {
 pub(crate) struct DetachedInputOutputs {
     edges: FxIndexSet<QueryEdge>,
     pub(crate) reads: thin_vec::ThinVec<IterationRead>,
+    untracked: bool,
 }
 
 impl DetachedInputOutputs {
     pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
         &self.edges
+    }
+
+    pub(crate) fn is_tracked(&self) -> bool {
+        !self.untracked
     }
 }
 

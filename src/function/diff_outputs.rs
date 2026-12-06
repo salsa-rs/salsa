@@ -15,7 +15,7 @@ impl MemoHeader {
         completed_query: &CompletedQuery,
     ) {
         let (QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges)) =
-            self.origin()
+            self.revisions.local_origin()
         else {
             return;
         };
@@ -36,7 +36,7 @@ impl MemoHeader {
         let mut stale_outputs = old_outputs.collect::<FxIndexSet<_>>();
 
         // Preserve any outputs that were recreated in the current revision.
-        for new_output in completed_query.revisions.origin().outputs() {
+        for new_output in completed_query.revisions.local_origin().outputs() {
             stale_outputs.swap_remove(&new_output);
         }
 

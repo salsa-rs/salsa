@@ -250,7 +250,7 @@ impl MemoHeader {
 
     #[inline]
     pub(super) fn origin(&self) -> QueryOriginRef<'_> {
-        self.revisions.origin()
+        self.revisions.local_origin()
     }
 
     fn can_evict_value(&self) -> bool {
@@ -258,7 +258,7 @@ impl MemoHeader {
         // assigned as output of another query
         // or those with untracked inputs
         // as their values cannot be reconstructed.
-        matches!(self.revisions.origin(), QueryOriginRef::Derived(_))
+        matches!(self.revisions.local_origin(), QueryOriginRef::Derived(_))
     }
 
     /// True if this may be a provisional cycle-iteration result.
@@ -307,7 +307,7 @@ impl MemoHeader {
         zalsa: &Zalsa,
         database_key_index: DatabaseKeyIndex,
     ) {
-        for output in self.revisions.origin().outputs() {
+        for output in self.revisions.local_origin().outputs() {
             output.mark_validated_output(zalsa, database_key_index);
         }
     }
@@ -342,7 +342,7 @@ impl MemoHeader {
     }
 
     pub(super) fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        for stale_output in self.revisions.origin().outputs() {
+        for stale_output in self.revisions.local_origin().outputs() {
             stale_output.remove_stale_output(zalsa, executor);
         }
 
@@ -414,7 +414,11 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
         let shared_header = match &self.header {
             HeaderStorage::Inline(header) => {
                 size_of += header.revisions.allocation_size();
-                Vec::new()
+                header
+                    .revisions
+                    .execution_origin()
+                    .map(|o| o.sources().cloned().collect())
+                    .unwrap_or_default()
             }
             HeaderStorage::Iteration(header) => vec![header.clone()],
         };

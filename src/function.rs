@@ -598,7 +598,12 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges.insert(edge);
 
     // Collect the minimum dependency tree.
-    for edge in memo.header().origin().edges() {
+    for edge in memo
+        .header()
+        .revisions
+        .projected_origin(&mut Vec::new())
+        .edges()
+    {
         // Avoid forming cycles.
         if visited_edges.contains(&edge) {
             continue;
@@ -648,7 +653,8 @@ fn flatten_cycle_head_dependencies(
         return;
     }
 
-    let inputs = memo_header.origin().inputs();
+    let mut temp = Vec::new();
+    let inputs = memo_header.revisions.projected_origin(&mut temp).inputs();
 
     match cycle_recovery_strategy {
         // Queries with cycle handling already flattened their own dependencies when completing
@@ -804,7 +810,9 @@ mod persistence {
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
-                    let flattened_origin = match memo.header.origin() {
+                    let mut projection = Vec::new();
+                    let origin = memo.header.revisions.projected_origin(&mut projection);
+                    let flattened_origin = match origin {
                         QueryOriginRef::Derived(edges) => {
                             // SAFETY: Serialization's exclusive storage access prevents database writes.
                             unsafe {
