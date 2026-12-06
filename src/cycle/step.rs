@@ -107,6 +107,15 @@ impl Executions {
         true
     }
 
+    pub(crate) fn run_id(&self) -> usize {
+        // A participant can still be waiting for lazy promotion. After
+        // deserialization only the memo's committed root is populated.
+        self.step.committed.get().map_or_else(
+            || Arc::as_ptr(self.root()).addr(),
+            |root| root.as_ptr().addr(),
+        )
+    }
+
     pub(crate) fn root(&self) -> &Arc<Step> {
         self.committed.get().unwrap_or(&self.step)
     }
