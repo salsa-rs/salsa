@@ -71,6 +71,13 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         visited_edges: &mut FxHashSet<QueryEdge>,
     );
 
+    /// An input field check only compares a revision fixed for the duration
+    /// of a read. Repeating it has no side effects or transitive work.
+    #[doc(hidden)]
+    fn is_input_field(&self) -> bool {
+        false
+    }
+
     /// Returns the function-specific interface for this ingredient, if any.
     #[doc(hidden)]
     fn as_function(&self) -> Option<FunctionIngredientRef<'_>> {

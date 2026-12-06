@@ -633,9 +633,20 @@ fn verify_execution(
         cancellation: zalsa.runtime().cancellation_count(),
     };
     let start = local.provisional_checks.get();
+    // Rechecking an input field only compares its revision. Deduplicate
+    // other keys to preserve validation order and effects (e.g. interning).
+    // Keep the first such key inline for histories with one query dependency.
+    let mut first_input = None;
     let mut seen_inputs = crate::hash::FxHashSet::default();
+    let mut first_check = |key| match first_input {
+        None => {
+            first_input = Some(key);
+            true
+        }
+        Some(first) => first != key && seen_inputs.insert(key),
+    };
     let mut local_only = crate::hash::FxHashSet::default();
-    let mut stack = vec![(None, Reads::new(revisions))];
+    let mut stack: smallvec::SmallVec<[_; 4]> = smallvec::smallvec![(None, Reads::new(revisions))];
     #[cfg(feature = "accumulator")]
     let mut inputs = InputAccumulatedValues::Empty;
     while let Some((_, frame)) = stack.last_mut() {
@@ -647,7 +658,14 @@ fn verify_execution(
                     stack.push((Some(header), Reads::new(&header.revisions)));
                 }
             }
-            Some(Read::Input(key)) if !seen_inputs.insert(key) => continue,
+            Some(Read::Input(key))
+                if !zalsa
+                    .lookup_ingredient(key.ingredient_index())
+                    .is_input_field()
+                    && !first_check(key) =>
+            {
+                continue;
+            }
             Some(Read::Input(key)) => match key.maybe_changed_after(db, zalsa, since) {
                 VerifyResult::Changed => return VerifyResult::changed(),
                 #[cfg(feature = "accumulator")]
