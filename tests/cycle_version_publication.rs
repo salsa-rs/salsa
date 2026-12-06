@@ -198,3 +198,21 @@ mod waiter {
         }
     }
 }
+
+#[test]
+#[cfg(feature = "persistence")]
+fn snapshot_keeps_both_reads() {
+    let mut db = salsa::DatabaseImpl::new();
+    let i = Input::new(&db, 1, 1);
+    assert_eq!(a(&db, i), 1);
+    let snapshot = serde_json::to_string(&<dyn Database>::as_serialize(&mut db)).unwrap();
+    let mut db = salsa::DatabaseImpl::new();
+    <dyn Database>::deserialize(&mut db, &mut serde_json::Deserializer::from_str(&snapshot))
+        .unwrap();
+    db.synthetic_write(salsa::Durability::LOW);
+    BODIES.set(0);
+    assert_eq!(b(&db, i), 1);
+    assert_eq!(BODIES.get(), 0);
+    i.set_late(&mut db).to(2);
+    assert_eq!(b(&db, i), 2);
+}

@@ -478,6 +478,43 @@ impl VersionStore {
     }
 }
 
+impl MemoHeader {
+    /// Only snapshot export expands the DAG: version IDs are database-local.
+    pub(super) fn snapshot_edges<'a>(
+        &'a self,
+        zalsa: &Zalsa,
+        buffer: &'a mut Vec<QueryEdge>,
+    ) -> crate::zalsa_local::QueryEdges<'a> {
+        let Some(p) = self.revisions.publication() else {
+            return self.origin().edges();
+        };
+        let [selected, decision] = p.roots();
+        let mut visited = FxHashSet::default();
+        let mut todo = vec![
+            (QueryEdge::exact(decision), false),
+            (QueryEdge::exact(selected), true),
+        ];
+        while let Some((edge, own)) = todo.pop() {
+            if let Some(id) = edge.version() {
+                if visited.insert(id) {
+                    let (_, memo) = zalsa.versions.get(id).unwrap();
+                    todo.extend(
+                        memo.header()
+                            .origin()
+                            .edges()
+                            .iter()
+                            .rev()
+                            .map(|e| (e, id == selected)),
+                    );
+                }
+            } else if own || edge.kind() == crate::zalsa_local::QueryEdgeKind::Input {
+                buffer.push(edge);
+            }
+        }
+        crate::zalsa_local::QueryEdges::wide(buffer)
+    }
+}
+
 #[cfg(all(
     test,
     feature = "inventory",

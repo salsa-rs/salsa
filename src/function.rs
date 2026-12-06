@@ -535,7 +535,8 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges.insert(edge);
 
     // Collect the minimum dependency tree.
-    for edge in memo.header().origin().edges() {
+    let mut snapshot = Vec::new();
+    for edge in memo.header().snapshot_edges(zalsa, &mut snapshot) {
         // Avoid forming cycles.
         if visited_edges.contains(&edge) {
             continue;
@@ -652,8 +653,10 @@ mod persistence {
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
+                    let mut snapshot = Vec::new();
+                    let edges = memo.header.snapshot_edges(zalsa, &mut snapshot);
                     let flattened_origin = match memo.header.origin() {
-                        QueryOriginRef::Derived(edges) => {
+                        QueryOriginRef::Derived(_) => {
                             // SAFETY: Serialization's exclusive storage access prevents database writes.
                             unsafe {
                                 collect_minimum_serialized_edges(
@@ -666,7 +669,7 @@ mod persistence {
 
                             PersistentQueryOrigin::derived(flattened_edges.drain(..))
                         }
-                        QueryOriginRef::DerivedUntracked(edges) => {
+                        QueryOriginRef::DerivedUntracked(_) => {
                             // SAFETY: Serialization's exclusive storage access prevents database writes.
                             unsafe {
                                 collect_minimum_serialized_edges(
