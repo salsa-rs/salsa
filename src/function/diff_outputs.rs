@@ -27,11 +27,11 @@ impl MemoHeader {
             report_stale_output(zalsa, key, output);
         }
 
-        let mut stale_outputs = output_edges(edges).collect::<FxIndexSet<_>>();
-
-        if stale_outputs.is_empty() {
+        let mut old_outputs = output_edges(edges).peekable();
+        if old_outputs.peek().is_none() {
             return;
         }
+        let mut stale_outputs = old_outputs.collect::<FxIndexSet<_>>();
 
         // Preserve any outputs that were recreated in the current revision.
         for new_output in completed_query.revisions.origin().outputs() {
