@@ -1698,6 +1698,9 @@ pub(crate) enum VersionedProof {
     Deferred(Arc<std::sync::OnceLock<Executions>>),
 }
 
+#[cfg(all(target_pointer_width = "64", not(feature = "persistence")))]
+const _: () = assert!(size_of::<VersionedProof>() == size_of::<Executions>());
+
 impl VersionedProof {
     #[inline]
     fn executions(&self) -> Option<&Executions> {
@@ -2776,6 +2779,3 @@ mod tests {
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }
 }
-
-#[cfg(all(target_pointer_width = "64", not(feature = "persistence")))]
-const _: () = assert!(size_of::<VersionedProof>() == size_of::<Executions>());

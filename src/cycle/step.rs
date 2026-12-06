@@ -168,7 +168,15 @@ impl Executions {
             key.maybe_changed_after(db, zalsa, verified_at)
                 .is_unchanged()
         };
-        let _history = local.verify_history(root.panic_only_member);
+        // Entering through a different member or under an active
+        // caller can change which head owns the next round. A dirty
+        // input executed here could leave participants stamped with
+        // the validating head's seed before its body starts. Let the
+        // current entry establish its heads when it executes.
+        let defer = root.panic_only_member
+            || !Arc::ptr_eq(root, &self.step)
+            || local.with_query_stack(|stack| !stack.is_empty());
+        let _history = local.verify_history(defer);
         root.verify(&self.step, zalsa.current_revision(), check)
     }
 }
