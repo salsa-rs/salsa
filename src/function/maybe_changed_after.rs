@@ -9,7 +9,7 @@ use crate::table::memo::MemoSlot;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
-use crate::zalsa::{MemoIngredientIndex, Zalsa, ZalsaDatabase};
+use crate::zalsa::{Zalsa, ZalsaDatabase};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
 use crate::{Id, Revision};
 
@@ -96,26 +96,27 @@ where
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
         zalsa.unwind_if_revision_cancelled(zalsa_local);
 
+        // The slot is stable across retries, but its contents can change while
+        // we wait for another thread to release the claim.
+        let memo_slot = self.memo_slot(zalsa, id, memo_ingredient_index);
+        let database_key_index = self.database_key_index(id);
         loop {
-            let database_key_index = self.database_key_index(id);
-
             crate::tracing::debug!(
                 "{database_key_index:?}: maybe_changed_after(revision = {revision:?})"
             );
 
             // Check if we have a verified version: this is the hot path.
-            let memo_guard = self.get_memo_from_table_for(zalsa, id, memo_ingredient_index);
-            let Some(memo) = memo_guard else {
+            let Some(memo) = memo_slot.get_erased() else {
                 // No memo? Assume has changed.
                 return VerifyResult::changed();
             };
 
-            if let Some(result) = memo.header.maybe_changed_after_hot(
+            if let Some(result) = memo.header().maybe_changed_after_hot(
                 zalsa,
                 database_key_index,
                 revision,
                 #[cfg(feature = "detailed-trace")]
-                memo.value.is_some(),
+                memo.has_value(),
             ) {
                 return result;
             }
@@ -126,7 +127,7 @@ where
                 db,
                 database_key_index,
                 revision,
-                memo_ingredient_index,
+                &memo_slot,
             ) {
                 return result;
             }
@@ -140,7 +141,7 @@ where
         db: &C::DbView,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
-        memo_ingredient_index: MemoIngredientIndex,
+        memo_slot: &MemoSlot<'_>,
     ) -> Option<VerifyResult> {
         enum ColdResult<'db> {
             Retry,
@@ -157,7 +158,7 @@ where
             zalsa: &'db Zalsa,
             zalsa_local: &'db ZalsaLocal,
             db: RawDatabase<'db>,
-            memo_slot: MemoSlot<'db>,
+            memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
             cycle_recovery_strategy: CycleRecoveryStrategy,
@@ -222,9 +223,6 @@ where
                 ColdResult::Verified(VerifyResult::changed())
             }
         }
-
-        let memo_slot =
-            self.memo_slot(zalsa, database_key_index.key_index(), memo_ingredient_index);
 
         match inner(
             &self.sync_table,
