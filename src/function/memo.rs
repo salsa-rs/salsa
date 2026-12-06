@@ -3,7 +3,6 @@ use std::fmt::{Debug, Formatter};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 
-use crate::cycle::CycleHeads;
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
@@ -229,25 +228,10 @@ impl MemoHeader {
         matches!(self.origin(), QueryOriginRef::Derived(_))
     }
 
-    pub(super) fn is_private(&self) -> bool {
-        self.revisions.version().is_some()
-    }
-
-    #[inline]
-    pub(super) fn cycle_heads(&self) -> &CycleHeads {
-        self.revisions.cycle_heads()
-    }
-
     #[inline]
     pub(super) fn invalid(&self) -> bool {
         self.revisions.invalidated.load(Ordering::Acquire)
             || self.revisions.publication().is_some_and(|p| !p.visible())
-    }
-
-    /// Returns `true` if this memo was part of a cycle in it's last iteration.
-    #[inline(always)]
-    pub(super) fn was_cycle_participant(&self) -> bool {
-        !self.revisions.cycle_heads().is_empty()
     }
 
     /// Mark memo as having been verified in the `revision_now`, which should

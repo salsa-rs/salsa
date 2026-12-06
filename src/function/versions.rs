@@ -18,17 +18,42 @@ use crate::zalsa_local::QueryEdge;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct VersionId(pub(crate) u32);
 
-pub(crate) enum Selection {
-    Private(Working),
-    Published(Publication),
+/// Scheduling data belongs to the current selection. A reader holds its
+/// snapshot through a transfer, independently of the execution's lifetime.
+#[derive(Clone, Default, Debug)]
+pub(crate) struct Working {
+    pub(crate) cycle_heads: crate::cycle::CycleHeads,
+    pub(crate) iteration: crate::cycle::IterationStamp,
+    pub(crate) cycle_converged: bool,
 }
 
-#[derive(Default, Debug)]
-pub(crate) struct Working {
-    pub(crate) id: Option<VersionId>,
-    pub(crate) cycle_heads: crate::cycle::CycleHeads,
-    pub(crate) iteration: crate::cycle::AtomicIterationStamp,
-    pub(crate) cycle_converged: bool,
+#[derive(Clone)]
+pub(crate) struct ActiveVersion {
+    pub(crate) id: VersionId,
+    pub(crate) working: Working,
+}
+
+pub(super) enum Recursive<'db, C: Configuration> {
+    Head(Fetched<'db, C>),
+    Initialize {
+        previous: Option<(VersionId, &'db Memo<C>)>,
+        iteration: crate::cycle::IterationStamp,
+    },
+}
+
+pub(super) struct Fetched<'db, C: Configuration> {
+    pub(super) memo: &'db Memo<C>,
+    pub(super) active: Option<Arc<ActiveVersion>>,
+}
+
+impl<'db, C: Configuration> Fetched<'db, C> {
+    pub(super) fn ordinary(memo: &'db Memo<C>) -> Self {
+        Self { memo, active: None }
+    }
+
+    pub(super) fn version(&self) -> (VersionId, &'db Memo<C>) {
+        (self.active.as_ref().unwrap().id, self.memo)
+    }
 }
 
 pub(crate) struct Publication {
@@ -62,7 +87,6 @@ impl Publication {
 
 pub(super) trait Execution: Any + Send + Sync {
     fn header(&self) -> &MemoHeader;
-    fn set_version(&mut self, id: VersionId);
     fn evict(&mut self);
     #[cfg(test)]
     fn has_payload(&self) -> bool;
@@ -100,9 +124,6 @@ impl<C: Configuration> Install for Memo<C> {
 }
 
 impl<C: Configuration> Execution for Memo<C> {
-    fn set_version(&mut self, id: VersionId) {
-        self.header.revisions.set_version(id);
-    }
     fn header(&self) -> &MemoHeader {
         &self.header
     }
@@ -156,7 +177,7 @@ struct State {
     // On unwind they stay here until the read lock expires.
     outputs: FxHashMap<u32, (DatabaseKeyIndex, DatabaseKeyIndex)>,
     entries: FxHashMap<VersionId, Entry>,
-    private: FxHashMap<DatabaseKeyIndex, VersionId>,
+    private: FxHashMap<DatabaseKeyIndex, Arc<ActiveVersion>>,
     seeds: FxHashMap<DatabaseKeyIndex, VersionId>,
     owners: FxHashMap<DatabaseKeyIndex, DatabaseKeyIndex>,
     children: FxHashMap<DatabaseKeyIndex, FxHashSet<DatabaseKeyIndex>>,
@@ -183,7 +204,7 @@ impl State {
         while let Some(key) = todo.pop() {
             self.detach(key);
             if let Some(id) = self.private.remove(&key) {
-                members.insert(key, id);
+                members.insert(key, id.id);
             }
             if let Some(children) = self.children.remove(&key) {
                 todo.extend(children);
@@ -247,25 +268,28 @@ impl VersionStore {
         &self,
         key: DatabaseKeyIndex,
         memo: Memo<C>,
+        working: Working,
         owner: Option<DatabaseKeyIndex>,
-    ) -> &Memo<C> {
-        let id = self.insert(key, Arc::new(memo), owner);
-        self.get(id).unwrap().1.typed::<C>()
+    ) -> Fetched<'_, C> {
+        let mut state = self.state.lock();
+        let active = self.insert(&mut state, key, Arc::new(memo), working, owner);
+        self.fetched(&state, active)
     }
 
     fn insert(
         &self,
+        state: &mut State,
         key: DatabaseKeyIndex,
-        mut memo: Arc<dyn Execution>,
+        memo: Arc<dyn Execution>,
+        working: Working,
         owner: Option<DatabaseKeyIndex>,
-    ) -> VersionId {
-        let mut state = self.state.lock();
+    ) -> Arc<ActiveVersion> {
         state.next = state
             .next
             .checked_add(1)
             .expect("exhausted cycle version IDs");
         let id = VersionId(state.next);
-        Arc::get_mut(&mut memo).unwrap().set_version(id);
+        let active = Arc::new(ActiveVersion { id, working });
         state.entries.insert(
             id,
             Entry {
@@ -275,37 +299,130 @@ impl VersionStore {
             },
         );
         state.seeds.remove(&key);
-        state.private.insert(key, id);
+        state.private.insert(key, active.clone());
         if let Some(owner) = owner {
             state.detach(key);
             state.children.entry(owner).or_default().insert(key);
             state.owners.insert(key, owner);
         }
         self.active.store(true, Ordering::Release);
-        id
+        active
     }
 
     pub(super) fn get(&self, id: VersionId) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
-        let state = self.state.lock();
+        self.get_locked(&self.state.lock(), id)
+    }
+
+    fn get_locked(
+        &self,
+        state: &State,
+        id: VersionId,
+    ) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
         let entry = state.entries.get(&id)?;
         // SAFETY: The store owns a strong reference to the allocation until
         // collect(&mut self) or drop. IDs are never reused.
         Some((entry.key, unsafe { &*Arc::as_ptr(&entry.memo) }))
     }
 
-    pub(super) fn private(&self, key: DatabaseKeyIndex) -> Option<&dyn Execution> {
+    pub(super) fn has_private(&self, key: DatabaseKeyIndex) -> bool {
+        self.active.load(Ordering::Acquire) && self.state.lock().private.contains_key(&key)
+    }
+
+    pub(super) fn working(&self, key: DatabaseKeyIndex) -> Option<Arc<ActiveVersion>> {
+        self.state.lock().private.get(&key).cloned()
+    }
+
+    /// With a claim, only reuse a participant whose heads are in the same
+    /// round. A self-only head needs a body execution.
+    pub(super) fn claimed<C: Configuration>(
+        &self,
+        key: DatabaseKeyIndex,
+    ) -> Option<(Fetched<'_, C>, bool)> {
         if !self.active.load(Ordering::Acquire) {
             return None;
         }
-        let id = *self.state.lock().private.get(&key)?;
-        self.get(id).map(|(_, memo)| memo)
+        let state = self.state.lock();
+        let active = state.private.get(&key)?;
+        let heads = &active.working.cycle_heads;
+        let reuse = heads.iter_not_eq(key).next().is_some()
+            && heads.iter().all(|head| {
+                state
+                    .private
+                    .get(&head.database_key_index)
+                    .is_some_and(|current| current.working.iteration == head.iteration)
+            });
+        Some((self.fetched(&state, active.clone()), reuse))
     }
 
-    // An earlier participant omitted from the final round may later become
-    // a head. Only cycle_initial may consume that value in this revision.
-    pub(super) fn seed(&self, key: DatabaseKeyIndex) -> Option<&dyn Execution> {
-        let id = *self.state.lock().seeds.get(&key)?;
-        self.get(id).map(|(_, memo)| memo)
+    /// A recursive read starts a fresh head set. Earlier readers keep their
+    /// snapshot if they are still reporting a dependency.
+    pub(super) fn recursive<C: Configuration>(&self, key: DatabaseKeyIndex) -> Recursive<'_, C> {
+        let mut state = self.state.lock();
+        let (id, iteration) = if let Some(active) = state.private.get_mut(&key) {
+            let heads = &active.working.cycle_heads;
+            if heads.contains(&key) {
+                if heads.iter_not_eq(key).next().is_some() {
+                    Arc::make_mut(active).working.cycle_heads.retain_head(key);
+                }
+                let active = active.clone();
+                return Recursive::Head(self.fetched(&state, active));
+            }
+            (Some(active.id), active.working.iteration)
+        } else {
+            // Only the initializer may consume a seed omitted by a successful solve.
+            (state.seeds.get(&key).copied(), Default::default())
+        };
+        Recursive::Initialize {
+            previous: id.map(|id| (id, self.get_locked(&state, id).unwrap().1.typed())),
+            iteration,
+        }
+    }
+
+    pub(super) fn private<C: Configuration>(
+        &self,
+        key: DatabaseKeyIndex,
+    ) -> Option<Fetched<'_, C>> {
+        if !self.active.load(Ordering::Acquire) {
+            return None;
+        }
+        let state = self.state.lock();
+        Some(self.fetched(&state, state.private.get(&key)?.clone()))
+    }
+
+    fn fetched<C: Configuration>(
+        &self,
+        state: &State,
+        active: Arc<ActiveVersion>,
+    ) -> Fetched<'_, C> {
+        let memo = self.get_locked(state, active.id).unwrap().1;
+        Fetched {
+            memo: memo.typed(),
+            active: Some(active),
+        }
+    }
+
+    pub(super) fn advance_nested(
+        &self,
+        heads: &crate::cycle::CycleHeads,
+        me: DatabaseKeyIndex,
+        iteration: crate::cycle::IterationStamp,
+    ) {
+        let mut nested = heads.iter_not_eq(me).peekable();
+        if nested.peek().is_none() {
+            return;
+        }
+        let mut state = self.state.lock();
+        for head in nested {
+            let key = head.database_key_index;
+            if let Some(active) = state.private.get_mut(&key) {
+                let working = &mut Arc::make_mut(active).working;
+                debug_assert!(working.iteration <= iteration);
+                working.iteration = iteration;
+                working
+                    .cycle_heads
+                    .update_iteration_count_mut(key, iteration);
+            }
+        }
     }
 
     pub(super) fn abort(&self, key: DatabaseKeyIndex) {
@@ -319,21 +436,15 @@ impl VersionStore {
 
     pub(super) fn commit(&self, zalsa: &Zalsa, key: DatabaseKeyIndex) {
         let visible = Arc::new(AtomicBool::new(false));
-        let members = {
+        let (members, converged) = {
             let mut state = self.state.lock();
+            let converged = state.private[&key].working.cycle_converged;
             let members = state.take_solve(key);
             self.active
                 .store(!state.private.is_empty(), Ordering::Release);
-            members
+            (members, converged)
         };
         let decision = members[&key];
-        let converged = self
-            .get(decision)
-            .unwrap()
-            .1
-            .header()
-            .revisions
-            .cycle_converged();
         // Select exactly the members reached from the converged body
         // through the last execution of each key. Crossing a back edge to
         // an older execution is necessary for verification, but would also
@@ -558,6 +669,7 @@ mod tests {
     }
 
     thread_local! {
+        static FIRST_ROUND: Cell<Option<Weak<ActiveVersion>>> = const { Cell::new(None) };
         static FAIL: Cell<bool> = const { Cell::new(false) };
         static PAIR: Cell<Option<(DatabaseKeyIndex,VersionId,VersionId)>> = const { Cell::new(None) };
     }
@@ -565,13 +677,19 @@ mod tests {
     #[salsa::tracked(returns(copy), cycle_initial = |_,_,_,_| 0)]
     fn a(db: &dyn Database, input: Input) -> u32 {
         let previous = a(db, input);
+        if previous == 1 && PAIR.get().is_none() {
+            let state = db.zalsa().versions.state.lock();
+            FIRST_ROUND.set(Some(Arc::downgrade(state.private.values().next().unwrap())));
+        }
         if previous == 2 && PAIR.get().is_none() {
+            // A₁ is still in the store, but its scheduling data is already gone.
+            assert!(FIRST_ROUND.take().unwrap().upgrade().is_none());
             let zalsa = db.zalsa();
             let store = &zalsa.versions;
             let (key, second) = {
                 let state = store.state.lock();
-                let (&key, &second) = state.private.iter().next().unwrap();
-                (key, second)
+                let (&key, second) = state.private.iter().next().unwrap();
+                (key, second.id)
             };
             let reads = |id| store.get(id).unwrap().1.header().origin().edges().iter();
             let first = reads(second).find_map(QueryEdge::version).unwrap();
@@ -606,7 +724,7 @@ mod tests {
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| a(&db, input))).is_err());
         let (key, first, second) = PAIR.get().unwrap();
         let zalsa = db.zalsa();
-        assert!(zalsa.versions.private(key).is_none());
+        assert!(!zalsa.versions.has_private(key));
         assert!(
             zalsa
                 .lookup_ingredient(key.ingredient_index())

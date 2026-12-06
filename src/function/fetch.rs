@@ -1,3 +1,4 @@
+use super::versions::Fetched;
 use crate::cycle::CycleRecoveryStrategy;
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
@@ -28,7 +29,7 @@ where
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
 
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
+        let Fetched { memo, active } = self.refresh_memo(db, zalsa, zalsa_local, id);
 
         let memo_value = memo.value().unwrap();
 
@@ -37,7 +38,7 @@ where
         zalsa_local.report_tracked_read(
             database_key_index,
             &memo.header.revisions,
-            memo.header.cycle_heads(),
+            active.as_deref(),
         );
 
         memo_value
@@ -50,13 +51,13 @@ where
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-    ) -> &'db Memo<C> {
+    ) -> Fetched<'db, C> {
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
 
         if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
-            return memo;
+            return Fetched::ordinary(memo);
         }
         self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
     }
@@ -68,7 +69,7 @@ where
         zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> &'db Memo<C> {
+    ) -> Fetched<'db, C> {
         loop {
             if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
                 return memo;
@@ -76,7 +77,7 @@ where
 
             // A different thread may have finished the query while we waited.
             if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
-                return memo;
+                return Fetched::ordinary(memo);
             }
         }
     }
@@ -118,7 +119,7 @@ where
         db: &'db C::DbView,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Option<&'db Memo<C>> {
+    ) -> Option<Fetched<'db, C>> {
         let database_key_index = self.database_key_index(id);
         // Try to claim this query: if someone else has claimed it already, go back and start again.
         let claim_guard = match self
@@ -135,24 +136,12 @@ where
             }
         };
 
-        if let Some(private) = zalsa.versions.private(database_key_index) {
-            let memo = private.typed::<C>();
-            // A self-only head is the previous approximation for a recursive
-            // read (ClaimResult::Cycle). With a claim we must execute its body.
-            let heads = memo.header.cycle_heads();
-            if heads.iter_not_eq(database_key_index).next().is_some()
-                && heads.iter().all(|head| {
-                    zalsa
-                        .versions
-                        .private(head.database_key_index)
-                        .is_some_and(|current| {
-                            current.header().revisions.iteration() == head.iteration.load()
-                        })
-                })
-            {
-                return Some(memo);
-            }
-            return self.execute(db, claim_guard, Some(memo));
+        if let Some((private, reuse)) = zalsa.versions.claimed(database_key_index) {
+            return if reuse {
+                Some(private)
+            } else {
+                self.execute(db, claim_guard, Some(private))
+            };
         }
 
         let opt_old_memo = slot.get::<Memo<C>>();
@@ -165,10 +154,10 @@ where
                 true,
             )
         {
-            return Some(old_memo);
+            return Some(Fetched::ordinary(old_memo));
         }
 
-        self.execute(db, claim_guard, opt_old_memo)
+        self.execute(db, claim_guard, opt_old_memo.map(Fetched::ordinary))
     }
 
     #[cold]
@@ -180,8 +169,7 @@ where
         db: &'db C::DbView,
         id: Id,
         database_key_index: DatabaseKeyIndex,
-    ) -> &'db Memo<C> {
-        // no provisional value; create/insert/return initial provisional value
+    ) -> Fetched<'db, C> {
         match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
                 let stack = zalsa_local.query_stack_keys();
@@ -192,69 +180,46 @@ where
                 );
             }
             CycleRecoveryStrategy::Fixpoint | CycleRecoveryStrategy::FallbackImmediate => {
-                let last_provisional_memo = zalsa
-                    .versions
-                    .private(database_key_index)
-                    .map(|m| m.typed::<C>());
-                if let Some(memo) = last_provisional_memo {
-                    let revisions = &memo.header.revisions;
-                    // An existing cycle head can reuse its memo directly. Otherwise, call
-                    // `cycle_initial` below so the callback can introduce a cycle marker or
-                    // choose to preserve the previous participant value.
-                    if revisions.cycle_heads().contains(&database_key_index) {
-                        revisions
-                            .cycle_heads()
-                            .remove_all_except(database_key_index);
-
-                        crate::tracing::debug!(
-                            "hit cycle at {database_key_index:#?}, \
-                                returning last provisional value: {:#?}",
-                            revisions
-                        );
-
-                        return memo;
-                    }
-                }
-
-                crate::tracing::debug!(
-                    "hit cycle at {database_key_index:#?}, \
-                    inserting and returning fixpoint initial value"
-                );
-
-                let iteration = last_provisional_memo
-                    .map(|memo| memo.header.revisions.iteration())
-                    .unwrap_or_default();
-                let last_provisional_memo = last_provisional_memo.or_else(|| {
-                    zalsa
-                        .versions
-                        .seed(database_key_index)
-                        .map(|m| m.typed::<C>())
-                });
+                let (previous, iteration) = match zalsa.versions.recursive::<C>(database_key_index)
+                {
+                    super::versions::Recursive::Head(memo) => return memo,
+                    super::versions::Recursive::Initialize {
+                        previous,
+                        iteration,
+                    } => (previous, iteration),
+                };
                 // The initializer itself has ordered dependencies and an address.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
-                    && let Some(previous) = last_provisional_memo
+                    && let Some((version, previous)) = previous
                 {
-                    active_query.report_previous_result_read(&previous.header.revisions);
+                    active_query.report_previous_result_read(version, &previous.header.revisions);
                 }
                 let initial_value = C::cycle_initial(
                     db,
                     id,
-                    last_provisional_memo.and_then(Memo::value),
+                    previous.and_then(|(_, m)| m.value()),
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
-                    .revisions
-                    .into_fixpoint_initial(database_key_index, iteration);
-                // The initial memo is replaced without transferring ownership of tracked structs.
+                let mut completed = complete_cycle_query(zalsa, active_query);
+                completed.working.iteration = iteration;
+                completed
+                    .working
+                    .cycle_heads
+                    .insert(database_key_index, iteration);
                 assert!(
-                    revisions.tracked_struct_ids().is_empty(),
+                    completed.revisions.tracked_struct_ids().is_empty(),
                     "cycle initializers cannot directly create tracked structs; call another tracked query instead"
                 );
                 zalsa.versions.stage(
                     database_key_index,
-                    Memo::<C>::new(Some(initial_value), zalsa.current_revision(), revisions),
+                    Memo::<C>::new(
+                        Some(initial_value),
+                        zalsa.current_revision(),
+                        completed.revisions,
+                    ),
+                    completed.working,
                     None,
                 )
             }

@@ -1,3 +1,4 @@
+use crate::function::versions::{ActiveVersion, VersionId, Working};
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -12,10 +13,7 @@ use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
 use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
-use crate::{
-    Id,
-    cycle::{CycleHeads, IterationStamp},
-};
+use crate::{Id, cycle::CycleHeads};
 use crate::{durability::Durability, tracked_struct::Identity};
 
 #[derive(Debug)]
@@ -105,7 +103,7 @@ impl ActiveQuery {
         &mut self,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
+        active: Option<&ActiveVersion>,
     ) {
         self.durability = self.durability.min(revisions.durability);
         self.changed_at = self.changed_at.max(revisions.changed_at);
@@ -116,21 +114,17 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = revisions.durability != Durability::NEVER_CHANGE || active.is_some();
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
         if record_input {
-            self.input_outputs.insert(
-                revisions
-                    .version()
-                    .map_or_else(|| QueryEdge::input(input), QueryEdge::exact),
-            );
+            self.input_outputs
+                .insert(active.map_or_else(|| QueryEdge::input(input), |a| QueryEdge::exact(a.id)));
         }
 
-        self.cycle_heads.extend(cycle_heads);
-        if !cycle_heads.is_empty() {
+        if let Some(active) = active {
+            self.cycle_heads.extend(&active.working.cycle_heads);
             self.untracked_read |= revisions.is_derived_untracked();
         }
         #[cfg(feature = "accumulator")]
@@ -163,9 +157,8 @@ impl ActiveQuery {
         self.changed_at = changed_at;
     }
 
-    pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
-        self.input_outputs
-            .insert(QueryEdge::exact(previous.version().unwrap()));
+    pub(super) fn add_previous_result_read(&mut self, id: VersionId, previous: &QueryRevisions) {
+        self.input_outputs.insert(QueryEdge::exact(id));
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();
@@ -220,11 +213,7 @@ impl ActiveQuery {
         }
     }
 
-    fn prepare_completion(
-        &mut self,
-        iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
+    fn prepare_completion(&mut self) -> QueryCompletion {
         let &mut Self {
             database_key_index: _,
             durability,
@@ -250,11 +239,12 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
             accumulated,
             active_tracked_structs,
-            cycle_heads,
-            iteration,
-            force_extra,
         );
         QueryCompletion {
+            working: Working {
+                cycle_heads: std::mem::take(cycle_heads),
+                ..Working::default()
+            },
             changed_at,
             durability,
             untracked_read,
@@ -401,7 +391,6 @@ impl QueryStack {
     pub(crate) fn pop_into_revisions(
         &mut self,
         key: DatabaseKeyIndex,
-        iteration: IterationStamp,
         #[cfg(debug_assertions)] push_len: usize,
     ) -> CompletedQuery {
         let active_query = self.pop_active_query(
@@ -409,7 +398,7 @@ impl QueryStack {
             #[cfg(debug_assertions)]
             push_len,
         );
-        let completion = active_query.prepare_completion(iteration, false);
+        let completion = active_query.prepare_completion();
         completion.finish(&mut active_query.input_outputs)
     }
 
@@ -429,6 +418,7 @@ impl QueryStack {
 }
 
 pub(crate) struct QueryCompletion {
+    working: Working,
     changed_at: Revision,
     durability: Durability,
     untracked_read: bool,
@@ -454,6 +444,7 @@ impl QueryCompletion {
         };
         clear_input_outputs(input_outputs);
         CompletedQuery {
+            working: self.working,
             revisions: QueryRevisions {
                 changed_at: self.changed_at,
                 durability: self.durability,
@@ -487,6 +478,7 @@ fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
 
 /// The state of a completed query.
 pub(crate) struct CompletedQuery {
+    pub(crate) working: Working,
     /// Inputs and outputs accumulated during query execution.
     pub(crate) revisions: QueryRevisions,
 
@@ -590,7 +582,7 @@ impl fmt::Display for Backtrace {
                             fmt,
                             "{:?} -> iteration = {}",
                             head.database_key_index,
-                            head.iteration.load().iteration()
+                            head.iteration.iteration()
                         )?;
                     }
                     writeln!(fmt)?;

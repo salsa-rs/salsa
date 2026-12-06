@@ -225,13 +225,16 @@ where
             } => {
                 let old_memo = old_memo.downcast::<C>();
 
-                if old_memo.value().is_none()
-                    && zalsa.versions.private(database_key_index).is_none()
-                {
+                if old_memo.value().is_none() && !zalsa.versions.has_private(database_key_index) {
                     return Some(VerifyResult::changed());
                 }
 
-                let memo = self.execute(db, claim_guard, Some(old_memo))?;
+                let fetched = self.execute(
+                    db,
+                    claim_guard,
+                    Some(super::versions::Fetched::ordinary(old_memo)),
+                )?;
+                let memo = fetched.memo;
                 let changed_at = memo.header.revisions.changed_at;
 
                 // Always assume that a provisional value has changed.
@@ -239,7 +242,7 @@ where
                 // We don't know if a provisional value has actually changed. To determine whether
                 // a provisional value has changed, we need to iterate the outer cycle, which cannot
                 // be done here.
-                Some(if changed_at > revision || memo.header.is_private() {
+                Some(if changed_at > revision || fetched.active.is_some() {
                     VerifyResult::changed()
                 } else {
                     VerifyResult::unchanged_for_memo(&memo.header.revisions)
@@ -418,7 +421,7 @@ impl MemoHeader {
                     database_key_index,
                 );
 
-                if zalsa.versions.private(database_key_index).is_some() {
+                if zalsa.versions.has_private(database_key_index) {
                     return VerifyResult::changed();
                 }
                 if result.is_unchanged() {

@@ -18,7 +18,7 @@ use crate::accumulator::{
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
 use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
-use crate::cycle::{CycleHeads, IterationStamp, empty_cycle_heads};
+use crate::cycle::CycleHeads;
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
@@ -315,7 +315,7 @@ impl ZalsaLocal {
         &self,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
+        active: Option<&ActiveVersion>,
     ) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
@@ -324,7 +324,7 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| query.add_read(input, revisions, active));
     }
 
     /// Register that the active query reads the given input.
@@ -450,32 +450,21 @@ pub(crate) struct QueryRevisions {
     pub(super) invalidated: AtomicBool,
 }
 
-use crate::function::versions::{Publication, Selection, VersionId, Working};
+use crate::function::versions::{ActiveVersion, Publication, VersionId};
 
 impl QueryRevisions {
-    pub(crate) fn version(&self) -> Option<VersionId> {
-        self.extra()?.working()?.id
-    }
-
     pub(crate) fn publication(&self) -> Option<&Publication> {
-        match self.extra()?.selection.as_deref()? {
-            Selection::Published(p) => Some(p),
-            Selection::Private(_) => None,
-        }
+        self.extra()?.publication.as_deref()
     }
 
     pub(crate) fn evict_publication(&mut self) {
-        if let Some(Selection::Published(p)) = self
+        if let Some(p) = self
             .origin_and_extra
             .extra_mut()
-            .and_then(|e| e.selection.as_deref_mut())
+            .and_then(|e| e.publication.as_deref_mut())
         {
             p.evict();
         }
-    }
-
-    pub(crate) fn set_version(&mut self, id: VersionId) {
-        self.origin_and_extra.get_or_insert_extra().working_mut().id = Some(id);
     }
 
     pub(crate) fn for_publication(&self, decision: &Self, publication: Publication) -> Self {
@@ -483,7 +472,7 @@ impl QueryRevisions {
         extra
             .tracked_struct_ids
             .extend_from_slice(self.tracked_struct_ids());
-        extra.selection = Some(Box::new(Selection::Published(publication)));
+        extra.publication = Some(Box::new(publication));
         let outputs: Vec<_> = self.origin().edges().iter_outputs().collect();
         let origin_and_extra = match self.origin() {
             QueryOriginRef::Assigned(owner) => OriginAndExtra::assigned_with_extra(owner, extra),
@@ -525,7 +514,6 @@ impl QueryRevisions {
     pub(crate) fn discard_edges_if_never_change(&mut self) {
         if self.durability != Durability::NEVER_CHANGE
             || !matches!(self.origin(), QueryOriginRef::Derived(_))
-            || !self.cycle_heads().is_empty()
         {
             return;
         }
@@ -566,30 +554,15 @@ pub(crate) struct QueryRevisionsExtra(Option<QueryRevisionsExtraInner>);
 impl QueryRevisionsExtra {
     /// Builds the extra data for a completing query.
     ///
-    /// `accumulated` and `cycle_heads` are taken by reference because most queries neither
-    /// accumulate nor participate in a cycle. Moving them out unconditionally would drop (and
-    /// free) the empty containers owned by the reusable query stack frame on every query
-    /// completion, even though the result is discarded right away.
     pub fn new(
         #[cfg(feature = "accumulator")] accumulated: &mut AccumulatedMap,
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
-        cycle_heads: &mut CycleHeads,
-        iteration: IterationStamp,
-        force_extra: bool,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
         #[cfg(not(feature = "accumulator"))]
         let accumulated_is_empty = true;
-        // `cycle_heads` may be empty because cycle completion moved its entries out before
-        // constructing the revisions. Preserve extra storage so those heads can be restored
-        // without rebuilding the origin allocation.
-        let inner = if !force_extra
-            && accumulated_is_empty
-            && tracked_struct_ids.is_empty()
-            && cycle_heads.is_empty()
-            && iteration.is_default()
-        {
+        let inner = if accumulated_is_empty && tracked_struct_ids.is_empty() {
             None
         } else {
             tracked_struct_ids.shrink_to_fit();
@@ -598,13 +571,7 @@ impl QueryRevisionsExtra {
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
                 tracked_struct_ids,
-                selection: (!cycle_heads.is_empty() || !iteration.is_default()).then(|| {
-                    Box::new(Selection::Private(Working {
-                        cycle_heads: std::mem::take(cycle_heads),
-                        iteration: iteration.into(),
-                        ..Working::default()
-                    }))
-                }),
+                publication: None,
                 transferred: AtomicBool::new(false),
             })
         };
@@ -653,41 +620,24 @@ struct QueryRevisionsExtraInner {
             serialize_with = "serialize_no_heads"
         )
     )]
-    selection: Option<Box<Selection>>,
+    publication: Option<Box<Publication>>,
 }
 
 #[cfg(feature = "persistence")]
 fn serialize_no_heads<S: serde::Serializer>(
-    _: &Option<Box<Selection>>,
+    _: &Option<Box<Publication>>,
     s: S,
 ) -> Result<S::Ok, S::Error> {
-    serde::Serialize::serialize(empty_cycle_heads(), s)
+    serde::Serialize::serialize(&CycleHeads::default(), s)
 }
 
 impl QueryRevisionsExtraInner {
-    fn working(&self) -> Option<&Working> {
-        match self.selection.as_deref()? {
-            Selection::Private(w) => Some(w),
-            Selection::Published(_) => None,
-        }
-    }
-
-    fn working_mut(&mut self) -> &mut Working {
-        match &mut **self
-            .selection
-            .get_or_insert_with(|| Box::new(Selection::Private(Working::default())))
-        {
-            Selection::Private(w) => w,
-            Selection::Published(_) => unreachable!("published a working state"),
-        }
-    }
-
     fn empty() -> Self {
         QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
-            selection: None,
+            publication: None,
             transferred: AtomicBool::new(false),
         }
     }
@@ -698,7 +648,7 @@ impl QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
-            selection,
+            publication,
             transferred: _,
         } = self;
 
@@ -706,12 +656,9 @@ impl QueryRevisionsExtraInner {
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + self
-            .working()
-            .map_or(0, |w| w.cycle_heads.allocation_size())
-            + selection
-                .as_ref()
-                .map_or(0, |_| std::mem::size_of::<Selection>())
+        b + publication
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<Publication>())
             + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
@@ -735,8 +682,6 @@ impl fmt::Debug for QueryRevisionsExtraInner {
         }
 
         let mut f = f.debug_struct("QueryRevisionsExtraInner");
-
-        f.field("working", &self.working());
 
         #[cfg(feature = "accumulator")]
         {
@@ -777,19 +722,6 @@ impl QueryRevisions {
         }
     }
 
-    /// Make these revisions provisional while preserving the initializer's dependencies.
-    pub(crate) fn into_fixpoint_initial(
-        mut self,
-        query: DatabaseKeyIndex,
-        iteration: IterationStamp,
-    ) -> Self {
-        let extra = self.origin_and_extra.get_or_insert_extra().working_mut();
-        extra.cycle_heads.insert(query, iteration);
-        extra.iteration = iteration.into();
-        extra.cycle_converged = false;
-        self
-    }
-
     /// Returns a reference to the `AccumulatedMap` for this query, or `None` if the map is empty.
     #[cfg(feature = "accumulator")]
     pub(crate) fn accumulated(&self) -> Option<&AccumulatedMap> {
@@ -807,59 +739,6 @@ impl QueryRevisions {
             Some(_) => InputAccumulatedValues::Any,
             None => self.accumulated_inputs.load(),
         }
-    }
-
-    /// Returns a reference to the `CycleHeads` for this query.
-    pub(crate) fn cycle_heads(&self) -> &CycleHeads {
-        match self.extra().and_then(|e| e.working()) {
-            Some(extra) => &extra.cycle_heads,
-            None => empty_cycle_heads(),
-        }
-    }
-
-    /// Sets the `CycleHeads` for this query.
-    pub(crate) fn set_cycle_heads(&mut self, cycle_heads: CycleHeads, iteration: IterationStamp) {
-        let extra = self.origin_and_extra.get_or_insert_extra().working_mut();
-        extra.cycle_heads = cycle_heads;
-        extra.iteration = iteration.into();
-    }
-
-    pub(crate) fn cycle_converged(&self) -> bool {
-        match self.extra().and_then(|e| e.working()) {
-            Some(extra) => extra.cycle_converged,
-            None => false,
-        }
-    }
-
-    pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
-        self.origin_and_extra
-            .get_or_insert_extra()
-            .working_mut()
-            .cycle_converged = cycle_converged;
-    }
-
-    pub(crate) fn iteration(&self) -> IterationStamp {
-        match self.extra().and_then(|e| e.working()) {
-            Some(extra) => extra.iteration.load(),
-            None => IterationStamp::default(),
-        }
-    }
-
-    pub(crate) fn set_iteration_count(
-        &self,
-        database_key_index: DatabaseKeyIndex,
-        iteration: IterationStamp,
-    ) {
-        let Some(extra) = self.extra().and_then(|e| e.working()) else {
-            return;
-        };
-        debug_assert!(extra.iteration.load() <= iteration);
-
-        extra.iteration.store_iteration(iteration);
-
-        extra
-            .cycle_heads
-            .update_iteration_count(database_key_index, iteration);
     }
 
     const fn extra(&self) -> Option<&QueryRevisionsExtraInner> {
@@ -1229,24 +1108,6 @@ impl OriginAndExtra {
             }
             OriginAndExtraLayout::WithoutExtra => None,
         }
-    }
-
-    fn get_or_insert_extra(&mut self) -> &mut QueryRevisionsExtraInner {
-        if matches!(self.tag.layout(), OriginAndExtraLayout::WithoutExtra) {
-            let extra = QueryRevisionsExtraInner::empty();
-            let replacement = match self.origin() {
-                QueryOriginRef::Assigned(key) => Self::assigned_with_extra(key, extra),
-                QueryOriginRef::Derived(edges) => {
-                    Self::derived(edges.iter(), QueryRevisionsExtra(Some(extra)))
-                }
-                QueryOriginRef::DerivedUntracked(edges) => {
-                    Self::derived_untracked(edges.iter(), QueryRevisionsExtra(Some(extra)))
-                }
-            };
-            *self = replacement;
-        }
-
-        self.extra_mut().unwrap()
     }
 
     #[cfg(not(feature = "persistence"))]
@@ -2022,8 +1883,8 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Record a read of the previous result before passing it to a cycle callback.
-    pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
-        self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
+    pub(crate) fn report_previous_result_read(&self, id: VersionId, previous: &QueryRevisions) {
+        self.with_frame_mut(|frame| frame.add_previous_result_read(id, previous))
     }
 
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -2031,11 +1892,10 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Invoked when the query has successfully completed execution.
-    fn complete(self, iteration: IterationStamp) -> CompletedQuery {
+    fn complete(self) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
             stack.pop_into_revisions(
                 self.database_key_index,
-                iteration,
                 #[cfg(debug_assertions)]
                 self.push_len,
             )
@@ -2048,8 +1908,8 @@ impl<'me> ActiveQueryGuard<'me> {
     /// which summarizes the other queries that were accessed during this
     /// query's execution.
     #[inline]
-    pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
-        self.complete(iteration)
+    pub(crate) fn pop(self) -> CompletedQuery {
+        self.complete()
     }
 }
 
@@ -2321,12 +2181,7 @@ mod tests {
 
         // Recording resumes on the original frame once its borrow is released.
         local.report_untracked_read(revision);
-        assert!(
-            frame
-                .pop(Default::default())
-                .revisions
-                .is_derived_untracked()
-        );
+        assert!(frame.pop().revisions.is_derived_untracked());
     }
 
     #[test]
@@ -2454,10 +2309,12 @@ mod tests {
     fn stored_derived_origin_inlines_extra_before_packed_edges() {
         let input = QueryEdge::input(key(231, 10_842_122, 41));
         let other_input = QueryEdge::input(key(232, 10_842_123, 42));
-        let mut origin =
-            OriginAndExtra::derived([input, other_input].into_iter(), Default::default());
-
-        origin.get_or_insert_extra().transferred = crate::sync::atomic::AtomicBool::new(true);
+        let mut extra = super::QueryRevisionsExtraInner::empty();
+        extra.transferred = crate::sync::atomic::AtomicBool::new(true);
+        let origin = OriginAndExtra::derived(
+            [input, other_input].into_iter(),
+            super::QueryRevisionsExtra(Some(extra)),
+        );
 
         assert_eq!(
             origin.allocation_size(),
@@ -2531,8 +2388,9 @@ mod tests {
     #[test]
     fn assigned_origin_with_extra_keeps_the_key() {
         let key = key(231, 10_842_122, 41);
-        let mut origin = OriginAndExtra::assigned(key);
-        origin.get_or_insert_extra().transferred = crate::sync::atomic::AtomicBool::new(true);
+        let mut extra = super::QueryRevisionsExtraInner::empty();
+        extra.transferred = crate::sync::atomic::AtomicBool::new(true);
+        let origin = OriginAndExtra::assigned_with_extra(key, extra);
 
         assert_eq!(
             origin.allocation_size(),

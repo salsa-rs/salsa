@@ -7,7 +7,7 @@ use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 
-use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
+use crate::cycle::CycleRecoveryStrategy;
 use crate::database::RawDatabase;
 use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
@@ -557,21 +557,6 @@ unsafe fn collect_minimum_serialized_edges(
                 visited_edges,
             );
         }
-    }
-}
-
-impl memo::MemoHeader {
-    fn set_cycle_iteration_count(
-        &self,
-        database_key_index: DatabaseKeyIndex,
-        iteration: IterationStamp,
-    ) {
-        self.revisions
-            .set_iteration_count(database_key_index, iteration);
-    }
-
-    fn cycle_converged(&self) -> bool {
-        self.revisions.cycle_converged()
     }
 }
 

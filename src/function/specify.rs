@@ -76,10 +76,10 @@ where
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
-        let old_memo = zalsa
-            .versions
-            .private(database_key_index)
-            .map(|m| m.typed::<C>())
+        let private = zalsa.versions.private::<C>(database_key_index);
+        let old_memo = private
+            .as_ref()
+            .map(|r| r.memo)
             .or_else(|| self.get_memo_from_table_for(zalsa, key, memo_ingredient_index));
 
         if let Some(old_memo) = old_memo
@@ -95,16 +95,17 @@ where
             let first_assignment_in_execution = zalsa_local.add_output(database_key_index);
             // Outputs from a prior provisional iteration are seeded into the active query,
             // so they don't count as duplicate calls in this execution.
-            if cycle_heads.is_empty()
-                && !old_memo.header.was_cycle_participant()
-                && !first_assignment_in_execution
-            {
+            if cycle_heads.is_empty() && private.is_none() && !first_assignment_in_execution {
                 panic!("cannot call `specify` twice for the same key in one query execution");
             }
         }
 
         let is_provisional = !cycle_heads.is_empty();
         let mut completed_query = CompletedQuery {
+            working: super::versions::Working {
+                cycle_heads,
+                ..Default::default()
+            },
             revisions: QueryRevisions {
                 changed_at: current_deps.changed_at,
                 durability: current_deps.durability,
@@ -115,23 +116,18 @@ where
             },
             stale_tracked_structs: Vec::new(),
         };
-        if is_provisional {
-            // Assigned memos aren't cycle heads, so only their inherited head stamps matter.
-            completed_query
-                .revisions
-                .set_cycle_heads(cycle_heads, Default::default());
-        }
-
         if let Some(old_memo) = old_memo {
             completed_query
                 .stale_tracked_structs
                 .extend_from_slice(old_memo.header.revisions.tracked_struct_ids());
-            self.backdate_if_appropriate(
-                old_memo,
-                database_key_index,
-                &mut completed_query.revisions,
-                &value,
-            );
+            if !is_provisional && private.is_none() {
+                self.backdate_if_appropriate(
+                    old_memo,
+                    database_key_index,
+                    &mut completed_query.revisions,
+                    &value,
+                );
+            }
             old_memo
                 .header
                 .diff_outputs(zalsa, database_key_index, &completed_query);
@@ -146,9 +142,12 @@ where
         );
         if is_provisional {
             claim_guard.set_release_mode(super::sync::ReleaseMode::TransferTo(active_query_key));
-            zalsa
-                .versions
-                .stage(database_key_index, memo, Some(active_query_key));
+            zalsa.versions.stage(
+                database_key_index,
+                memo,
+                completed_query.working,
+                Some(active_query_key),
+            );
         } else {
             self.insert_memo(zalsa, key, memo, memo_ingredient_index);
         }

@@ -40,13 +40,11 @@
 //! Without this, different threads would compete for the locks of inner cycle heads, leading to potential
 //! hangs (but not deadlocks).
 
-use std::iter::FusedIterator;
 use thin_vec::{ThinVec, thin_vec};
 
 use crate::Id;
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
-use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 /// The maximum number of times we'll fixpoint-iterate before panicking.
 ///
@@ -79,40 +77,19 @@ pub enum CycleRecoveryStrategy {
 /// would be the cycle head. It returns an "initial value" when the cycle is encountered (if
 /// fixpoint iteration is enabled for that query), and then is responsible for re-iterating the
 /// cycle until it converges.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 pub struct CycleHead {
     pub(crate) database_key_index: DatabaseKeyIndex,
     #[cfg_attr(feature = "persistence", serde(skip))]
-    pub(crate) iteration: AtomicIterationStamp,
-
-    /// Marks a cycle head as removed within its `CycleHeads` container.
-    ///
-    /// Cycle heads are marked as removed when the memo from the last iteration (a provisional memo)
-    /// is used as the initial value for the next iteration. It's necessary to remove all but its own
-    /// head from the `CycleHeads` container, because the query might now depend on fewer cycles
-    /// (in case of conditional dependencies). However, we can't actually remove the cycle head
-    /// within `fetch_cold_cycle` because we only have a readonly memo. That's what `removed` is used for.
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    removed: AtomicBool,
+    pub(crate) iteration: IterationStamp,
 }
 
 impl CycleHead {
     pub const fn new(database_key_index: DatabaseKeyIndex, iteration: IterationStamp) -> Self {
         Self {
             database_key_index,
-            iteration: AtomicIterationStamp(AtomicU8::new(iteration.0)),
-            removed: AtomicBool::new(false),
-        }
-    }
-}
-
-impl Clone for CycleHead {
-    fn clone(&self) -> Self {
-        Self {
-            database_key_index: self.database_key_index,
-            iteration: self.iteration.load().into(),
-            removed: self.removed.load(Ordering::Relaxed).into(),
+            iteration,
         }
     }
 }
@@ -122,14 +99,6 @@ impl Clone for CycleHead {
 pub struct IterationStamp(u8);
 
 impl IterationStamp {
-    pub(crate) const fn is_default(self) -> bool {
-        self.0 == 0
-    }
-
-    pub(crate) const fn is_initial_iteration(self) -> bool {
-        self.iteration() == 0
-    }
-
     pub(crate) const fn increment_iteration(self) -> Option<Self> {
         let next = Self(self.0 + 1);
         if next.iteration() <= MAX_ITERATIONS {
@@ -148,38 +117,16 @@ impl IterationStamp {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct AtomicIterationStamp(AtomicU8);
-
-impl AtomicIterationStamp {
-    pub(crate) fn load(&self) -> IterationStamp {
-        IterationStamp(self.0.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn load_mut(&mut self) -> IterationStamp {
-        IterationStamp(*self.0.get_mut())
-    }
-
-    pub(crate) fn store_iteration(&self, iteration: IterationStamp) {
-        self.0.store(iteration.0, Ordering::Release);
-    }
-
-    pub(crate) fn set_iteration(&mut self, iteration: IterationStamp) {
-        *self.0.get_mut() = iteration.0;
-    }
-}
-
-impl From<IterationStamp> for AtomicIterationStamp {
-    fn from(iteration: IterationStamp) -> Self {
-        AtomicIterationStamp(iteration.0.into())
-    }
-}
-
 /// The cycle heads that a provisional value depends on and their current iteration stamps.
 /// Nested cycles can contribute more than one head.
 ///
 /// Cycle heads are sorted by [`DatabaseKeyIndex`].
 #[derive(Clone, Debug, Default)]
+#[cfg_attr(
+    feature = "persistence",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(transparent)
+)]
 pub struct CycleHeads(ThinVec<CycleHead>);
 
 impl CycleHeads {
@@ -188,9 +135,7 @@ impl CycleHeads {
     }
 
     pub(crate) fn iter(&self) -> CycleHeadsIterator<'_> {
-        CycleHeadsIterator {
-            inner: self.0.iter(),
-        }
+        self.0.iter()
     }
 
     pub(crate) fn ids(&self) -> CycleHeadIdsIterator<'_> {
@@ -204,8 +149,7 @@ impl CycleHeads {
     }
 
     pub(crate) fn contains(&self, key: &DatabaseKeyIndex) -> bool {
-        self.slot(*key)
-            .is_ok_and(|i| !self.0[i].removed.load(Ordering::Relaxed))
+        self.slot(*key).is_ok()
     }
 
     /// Pairs each live head in `self` with the live head of the same key in `other`, if any.
@@ -221,10 +165,7 @@ impl CycleHeads {
                     std::cmp::Ordering::Less => right = rest,
                     std::cmp::Ordering::Equal => {
                         right = rest;
-                        return (
-                            left,
-                            (!head.removed.load(Ordering::Relaxed)).then_some(head),
-                        );
+                        return (left, Some(head));
                     }
                     std::cmp::Ordering::Greater => break,
                 }
@@ -239,46 +180,17 @@ impl CycleHeads {
             .filter_map(|(head, matched)| matched.is_none().then_some(head))
     }
 
-    /// Removes all cycle heads except `except` by marking them as removed.
-    ///
-    /// Note that the heads aren't actually removed. They're only marked as removed and will be
-    /// skipped when iterating. This is because we might not have a mutable reference.
-    pub(crate) fn remove_all_except(&self, except: DatabaseKeyIndex) {
-        for head in self.0.iter() {
-            if head.database_key_index == except {
-                continue;
-            }
-
-            head.removed.store(true, Ordering::Release);
-        }
+    pub(crate) fn retain_head(&mut self, key: DatabaseKeyIndex) {
+        self.0.retain(|head| head.database_key_index == key);
     }
 
-    /// Updates the iteration count for the head `cycle_head_index` to `new_iteration`.
-    ///
-    /// Unlike [`update_iteration_count`], this method takes a `&mut self` reference. It should
-    /// be preferred if possible, as it avoids atomic operations.
     pub(crate) fn update_iteration_count_mut(
         &mut self,
-        cycle_head_index: DatabaseKeyIndex,
-        new_iteration: IterationStamp,
+        key: DatabaseKeyIndex,
+        iteration: IterationStamp,
     ) {
-        if let Ok(i) = self.slot(cycle_head_index) {
-            let cycle_head = &mut self.0[i];
-            cycle_head.iteration.set_iteration(new_iteration);
-        }
-    }
-
-    /// Updates the iteration for the head `cycle_head_index` to `new_iteration`.
-    ///
-    /// Unlike [`update_iteration_count_mut`], this method takes a `&self` reference.
-    pub(crate) fn update_iteration_count(
-        &self,
-        cycle_head_index: DatabaseKeyIndex,
-        new_iteration: IterationStamp,
-    ) {
-        if let Ok(i) = self.slot(cycle_head_index) {
-            let cycle_head = &self.0[i];
-            cycle_head.iteration.store_iteration(new_iteration);
+        if let Ok(i) = self.slot(key) {
+            self.0[i].iteration = iteration;
         }
     }
 
@@ -289,15 +201,10 @@ impl CycleHeads {
         }
 
         if self.is_empty() {
-            // The stored length includes removed heads, but avoids a second pass to count live ones.
             self.0.reserve(other.0.len());
         }
 
-        self.extend_sorted(
-            other
-                .iter()
-                .map(|h| (h.database_key_index, h.iteration.load())),
-        );
+        self.extend_sorted(other.iter().map(|h| (h.database_key_index, h.iteration)));
     }
 
     pub(crate) fn extend_missing(&mut self, missing: FxIndexMap<DatabaseKeyIndex, IterationStamp>) {
@@ -361,55 +268,12 @@ impl CycleHeads {
     }
 
     fn merge_stamp(existing: &mut CycleHead, iteration: IterationStamp) -> bool {
-        if *existing.removed.get_mut() {
-            *existing.removed.get_mut() = false;
-            existing.iteration = iteration.into();
-            true
-        } else {
-            let existing_iteration = existing.iteration.load_mut();
-            assert_eq!(
-                existing_iteration, iteration,
-                "Can't merge cycle heads {:?} with different iterations ({existing_iteration:?}, {iteration:?})",
-                existing.database_key_index
-            );
-            false
-        }
-    }
-
-    #[cfg(feature = "salsa_unstable")]
-    pub(crate) fn allocation_size(&self) -> usize {
-        std::mem::size_of_val(self.0.as_slice())
-    }
-}
-
-#[cfg(feature = "persistence")]
-impl serde::Serialize for CycleHeads {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::SerializeSeq;
-
-        let mut seq = serializer.serialize_seq(None)?;
-        for e in self {
-            if e.removed.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            seq.serialize_element(e)?;
-        }
-        seq.end()
-    }
-}
-
-#[cfg(feature = "persistence")]
-impl<'de> serde::Deserialize<'de> for CycleHeads {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let vec: ThinVec<CycleHead> = serde::Deserialize::deserialize(deserializer)?;
-        Ok(CycleHeads(vec))
+        assert_eq!(
+            existing.iteration, iteration,
+            "Can't merge cycle heads {:?} with different iterations",
+            existing.database_key_index
+        );
+        false
     }
 }
 
@@ -422,28 +286,7 @@ impl IntoIterator for CycleHeads {
     }
 }
 
-#[derive(Clone)]
-pub struct CycleHeadsIterator<'a> {
-    inner: std::slice::Iter<'a, CycleHead>,
-}
-
-impl<'a> Iterator for CycleHeadsIterator<'a> {
-    type Item = &'a CycleHead;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let next = self.inner.next()?;
-
-            if next.removed.load(Ordering::Relaxed) {
-                continue;
-            }
-
-            return Some(next);
-        }
-    }
-}
-
-impl FusedIterator for CycleHeadsIterator<'_> {}
+pub type CycleHeadsIterator<'a> = std::slice::Iter<'a, CycleHead>;
 
 impl<'a> std::iter::IntoIterator for &'a CycleHeads {
     type Item = &'a CycleHead;
@@ -458,12 +301,6 @@ impl From<CycleHead> for CycleHeads {
     fn from(value: CycleHead) -> Self {
         Self(thin_vec![value])
     }
-}
-
-#[inline]
-pub(crate) fn empty_cycle_heads() -> &'static CycleHeads {
-    static EMPTY_CYCLE_HEADS: CycleHeads = CycleHeads(ThinVec::new());
-    &EMPTY_CYCLE_HEADS
 }
 
 #[derive(Clone)]

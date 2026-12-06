@@ -1,3 +1,4 @@
+use super::versions::Fetched;
 use indexmap::map::Entry;
 
 use crate::active_query::CompletedQuery;
@@ -36,8 +37,8 @@ where
         &'db self,
         db: &'db C::DbView,
         mut claim_guard: ClaimGuard<'db>,
-        opt_old_memo: Option<&'db Memo<C>>,
-    ) -> Option<&'db Memo<C>> {
+        opt_old_memo: Option<Fetched<'db, C>>,
+    ) -> Option<Fetched<'db, C>> {
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
@@ -52,8 +53,9 @@ where
             })
         });
 
-        if let Some(old) = opt_old_memo.filter(|m| m.header.revisions.version().is_none()) {
-            old.header
+        if let Some(old) = opt_old_memo.as_ref().filter(|m| m.active.is_none()) {
+            old.memo
+                .header
                 .revisions
                 .invalidated
                 .store(true, crate::sync::atomic::Ordering::Release);
@@ -64,31 +66,33 @@ where
                     db,
                     zalsa,
                     claim_guard.zalsa_local().push_query(database_key_index),
-                    opt_old_memo.map(|memo| &memo.header),
+                    opt_old_memo
+                        .as_ref()
+                        .map(|m| (&m.memo.header, m.active.is_some())),
                 );
 
-                (new_value, active_query.pop(IterationStamp::default()))
+                (new_value, active_query.pop())
             }
             CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
                 let _cancellation_guard =
                     DisableLocalCancellationGuard::new(claim_guard.zalsa_local());
 
-                self.execute_maybe_iterate(db, opt_old_memo, &mut claim_guard)
+                self.execute_maybe_iterate(db, opt_old_memo.as_ref(), &mut claim_guard)
             }
         };
 
-        let provisional = !completed_query.revisions.cycle_heads().is_empty();
+        let provisional = !completed_query.working.cycle_heads.is_empty();
         if provisional && claim_guard.owner().is_none() {
             let owner = outer_cycle(
                 zalsa,
                 claim_guard.zalsa_local(),
-                completed_query.revisions.cycle_heads(),
+                &completed_query.working.cycle_heads,
                 database_key_index,
             )
             .expect("a provisional participant must have an owner");
             claim_guard.set_release_mode(ReleaseMode::TransferTo(owner));
         }
-        let versioned = provisional || zalsa.versions.private(database_key_index).is_some();
+        let versioned = provisional || zalsa.versions.has_private(database_key_index);
         if versioned {
             zalsa.versions.own_outputs(
                 zalsa,
@@ -98,6 +102,7 @@ where
             );
         }
         if let Some(old_memo) = opt_old_memo {
+            let old_memo = old_memo.memo;
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
             // "backdate" its `changed_at` revision to be the same as the
@@ -131,18 +136,23 @@ where
             completed_query.revisions,
         );
         let memo = if versioned {
-            let memo = zalsa
-                .versions
-                .stage(database_key_index, memo, claim_guard.owner());
+            let memo = zalsa.versions.stage(
+                database_key_index,
+                memo,
+                completed_query.working,
+                claim_guard.owner(),
+            );
             if provisional {
                 memo
             } else {
                 zalsa.versions.commit(zalsa, database_key_index);
-                self.get_memo_from_table_for(zalsa, id, memo_ingredient_index)
-                    .unwrap()
+                Fetched::ordinary(
+                    self.get_memo_from_table_for(zalsa, id, memo_ingredient_index)
+                        .unwrap(),
+                )
             }
         } else {
-            self.insert_memo(zalsa, id, memo, memo_ingredient_index)
+            Fetched::ordinary(self.insert_memo(zalsa, id, memo, memo_ingredient_index))
         };
 
         if claim_guard.complete() {
@@ -155,7 +165,7 @@ where
     fn execute_maybe_iterate<'db>(
         &'db self,
         db: &'db C::DbView,
-        opt_old_memo: Option<&'db Memo<C>>,
+        opt_old_memo: Option<&Fetched<'db, C>>,
         claim_guard: &mut ClaimGuard<'db>,
     ) -> (C::Output<'db>, CompletedQuery) {
         claim_guard.set_release_mode(ReleaseMode::Default);
@@ -167,15 +177,16 @@ where
 
         // Our provisional value from the previous iteration, when doing fixpoint iteration.
         // This is different from `opt_old_memo` which might be from a different revision.
-        let mut last_provisional_memo_opt: Option<&Memo<C>> = None;
-
+        let mut last_provisional_memo_opt = None;
         let mut last_stale_tracked_ids: Vec<(Identity, Id)> = Vec::new();
         let current_revision = zalsa.current_revision();
         let mut iteration = IterationStamp::default();
-        if let Some(previous) = opt_old_memo.filter(|m| m.header.revisions.version().is_some()) {
-            iteration = previous.header.revisions.iteration();
-            if previous.header.cycle_heads().contains(&database_key_index) {
-                last_provisional_memo_opt = Some(previous);
+        if let Some(previous) = opt_old_memo
+            && let Some(active) = &previous.active
+        {
+            iteration = active.working.iteration;
+            if active.working.cycle_heads.contains(&database_key_index) {
+                last_provisional_memo_opt = Some(previous.version());
             }
         }
 
@@ -195,8 +206,8 @@ where
                 zalsa,
                 active_query,
                 last_provisional_memo_opt
-                    .or(opt_old_memo)
-                    .map(|memo| &memo.header),
+                    .map(|(_, m)| (&m.header, true))
+                    .or_else(|| opt_old_memo.map(|m| (&m.memo.header, m.active.is_some()))),
             );
 
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
@@ -236,24 +247,14 @@ where
 
             // Get the last provisional value for this query so that we can compare it with the new value
             // to test if the cycle converged.
-            let last_provisional_memo = last_provisional_memo_opt.unwrap_or_else(|| {
-                // This is our first time around the loop; a provisional value must have been
-                // staged in the solve when the cycle was hit, so let's pull our
-                // initial provisional value from there.
-                let memo = zalsa
-                    .versions
-                    .private(database_key_index)
-                    .map(|m| m.typed::<C>())
-                    .unwrap_or_else(|| {
-                        unreachable!(
-                            "{database_key_index:#?} is a cycle head, \
-                                        but no provisional memo found"
-                        )
-                    });
-
-                debug_assert!(memo.header.is_private());
-                memo
-            });
+            let (previous_id, last_provisional_memo) =
+                last_provisional_memo_opt.unwrap_or_else(|| {
+                    zalsa
+                        .versions
+                        .private::<C>(database_key_index)
+                        .expect("cycle head must have a staged initializer")
+                        .version()
+                });
 
             let last_provisional_value = last_provisional_memo.value();
 
@@ -281,7 +282,10 @@ where
 
                 // Passing the previous result to recovery is an implicit read. Record it
                 // here to preserve dependency order relative to body and recovery reads.
-                active_query.report_previous_result_read(&last_provisional_memo.header.revisions);
+                active_query.report_previous_result_read(
+                    previous_id,
+                    &last_provisional_memo.header.revisions,
+                );
 
                 // We are in a cycle that hasn't converged; ask the user's
                 // cycle-recovery function what to do (it may return the same value or a different one):
@@ -305,7 +309,6 @@ where
                 cycle_heads,
                 &last_provisional_memo.header.revisions,
                 outer_cycle,
-                iteration,
                 cycle_iteration,
                 value_converged,
             ) {
@@ -321,10 +324,11 @@ where
             let new_memo = zalsa.versions.stage(
                 database_key_index,
                 Memo::<C>::new(Some(new_value), current_revision, completed_query.revisions),
+                completed_query.working,
                 None,
             );
 
-            last_provisional_memo_opt = Some(new_memo);
+            last_provisional_memo_opt = Some(new_memo.version());
 
             last_stale_tracked_ids = completed_query.stale_tracked_structs;
 
@@ -344,12 +348,12 @@ where
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
         active_query: ActiveQueryGuard<'db>,
-        opt_old_header: Option<&MemoHeader>,
+        opt_old_header: Option<(&MemoHeader, bool)>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
         let mut active_query = active_query;
         active_query.zalsa = Some(zalsa);
-        if let Some(old_header) = opt_old_header {
-            old_header.seed_active_query(&active_query);
+        if let Some((old_header, private)) = opt_old_header {
+            old_header.seed_active_query(&active_query, private);
         }
 
         // Query was not previously executed, or value is potentially
@@ -379,7 +383,7 @@ enum QueryExecutionOutcome<'db> {
 }
 
 impl MemoHeader {
-    fn seed_active_query(&self, active_query: &ActiveQueryGuard<'_>) {
+    fn seed_active_query(&self, active_query: &ActiveQueryGuard<'_>, private: bool) {
         // If we already executed this query once, then use the tracked-struct ids from the
         // previous execution as the starting point for the new one.
         active_query.seed_tracked_struct_ids(self.revisions.tracked_struct_ids());
@@ -387,7 +391,7 @@ impl MemoHeader {
         // Carry over outputs and revision metadata from a previous iteration so that
         // tracked structs owned by the query remain alive even if this iteration no
         // longer creates them. Inputs are recorded when the previous result is read.
-        if self.is_private() {
+        if private {
             active_query.seed_iteration(&self.revisions);
         }
     }
@@ -406,17 +410,7 @@ fn try_complete_query<'db>(
 
     // If there are no cycle heads, break out of the loop.
     if cycle_heads.is_empty() {
-        // There's no cycle iteration state to preserve.
-        let iteration = if iteration.is_initial_iteration() {
-            IterationStamp::default()
-        } else {
-            iteration.increment_iteration().unwrap_or_else(|| {
-                tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
-                panic!("{database_key_index:?}: execute: too many cycle iterations")
-            })
-        };
-
-        return QueryExecutionOutcome::Completed(active_query.pop(iteration));
+        return QueryExecutionOutcome::Completed(active_query.pop());
     }
 
     let (max_iteration, depends_on_self) =
@@ -448,7 +442,7 @@ fn try_complete_query<'db>(
     // If this is the outermost cycle, use the maximum iteration count of all cycles.
     // This is important for when later iterations introduce new cycle heads (that then
     // become the outermost cycle). We want to ensure that the iteration count keeps increasing
-    // for all queries or they won't be re-executed because `validate_same_iteration` would
+    // for all queries or they won't be re-executed because the private round check would
     // pass when we go from 1 -> 0 and then increment by 1 to 1).
     let cycle_iteration = if outer_cycle.is_none() {
         max_iteration
@@ -575,12 +569,12 @@ fn collect_all_cycle_heads(
         let mut max_iteration = IterationStamp::default();
         let mut depends_on_self = false;
 
-        let Some(head) = zalsa.versions.private(current_head) else {
+        let Some(head) = zalsa.versions.working(current_head) else {
             // Another owner unwound after a read. This frame cannot publish.
             Cancelled::PropagatedPanic.throw();
         };
-        for (head, known_head) in head.header().cycle_heads().left_join(query_heads) {
-            let iteration = head.iteration.load();
+        for (head, known_head) in head.working.cycle_heads.left_join(query_heads) {
+            let iteration = head.iteration;
             max_iteration = max_iteration.max(iteration);
 
             if known_head.is_some() {
@@ -655,11 +649,10 @@ fn complete_cycle_participant(
         panic!("{database_key_index:?}: execute: too many cycle iterations")
     });
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query = complete_cycle_query(zalsa, active_query);
 
-    completed_query
-        .revisions
-        .set_cycle_heads(cycle_heads, iteration);
+    completed_query.working.cycle_heads = cycle_heads;
+    completed_query.working.iteration = iteration;
 
     completed_query
 }
@@ -675,14 +668,13 @@ fn try_complete_cycle_head(
     mut cycle_heads: CycleHeads,
     last_provisional_revisions: &QueryRevisions,
     outer_cycle: Option<DatabaseKeyIndex>,
-    iteration: IterationStamp,
     max_iteration: IterationStamp,
     value_converged: bool,
 ) -> Result<CompletedQuery, (CompletedQuery, IterationStamp)> {
     let me = active_query.database_key_index;
     let zalsa = claim_guard.zalsa();
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query = complete_cycle_query(zalsa, active_query);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
     // to ensure the reduced durability and changed propagates to all queries depending on this head.
@@ -699,13 +691,9 @@ fn try_complete_cycle_head(
             "Detected nested cycle {me:?}, iterate it as part of the outer cycle {outer_cycle:?}"
         );
 
-        completed_query
-            .revisions
-            .set_cycle_heads(cycle_heads, max_iteration);
-        // Store whether this cycle has converged, so that the outer cycle can check it.
-        completed_query
-            .revisions
-            .set_cycle_converged(this_converged);
+        completed_query.working.cycle_heads = cycle_heads;
+        completed_query.working.iteration = max_iteration;
+        completed_query.working.cycle_converged = this_converged;
 
         // Transfer ownership of this query to the outer cycle, so that it can claim it
         // and other threads don't compete for the same lock.
@@ -721,8 +709,8 @@ fn try_complete_cycle_head(
             let database_key_index = head.database_key_index;
             let converged = zalsa
                 .versions
-                .private(database_key_index)
-                .is_none_or(|memo| memo.header().cycle_converged());
+                .working(database_key_index)
+                .is_none_or(|v| v.working.cycle_converged);
 
             if !converged {
                 tracing::debug!("inner cycle {database_key_index:?} has not converged",);
@@ -737,7 +725,7 @@ fn try_complete_cycle_head(
             max_iteration = max_iteration.iteration()
         );
 
-        completed_query.revisions.set_cycle_converged(true);
+        completed_query.working.cycle_converged = true;
 
         zalsa.event(&|| {
             Event::new(EventKind::DidFinalizeCycle {
@@ -767,20 +755,13 @@ fn try_complete_cycle_head(
         iteration = iteration.iteration()
     );
 
-    // Update the iteration count of nested cycles.
-    for head in cycle_heads.iter_not_eq(me) {
-        if let Some(memo) = zalsa.versions.private(head.database_key_index) {
-            memo.header()
-                .set_cycle_iteration_count(head.database_key_index, iteration);
-        }
-    }
+    zalsa.versions.advance_nested(&cycle_heads, me, iteration);
 
-    debug_assert!(completed_query.revisions.cycle_heads().is_empty());
+    debug_assert!(completed_query.working.cycle_heads.is_empty());
 
     cycle_heads.update_iteration_count_mut(me, iteration);
-    completed_query
-        .revisions
-        .set_cycle_heads(cycle_heads, iteration);
+    completed_query.working.cycle_heads = cycle_heads;
+    completed_query.working.iteration = iteration;
 
     Err((completed_query, iteration))
 }
@@ -801,10 +782,9 @@ fn assert_no_new_cycle_heads(
 pub(super) fn complete_cycle_query(
     zalsa: &Zalsa,
     active_query: ActiveQueryGuard<'_>,
-    iteration: IterationStamp,
 ) -> CompletedQuery {
     let key = active_query.database_key_index;
-    let completed_query = active_query.pop(iteration);
+    let completed_query = active_query.pop();
     zalsa.versions.own_outputs(
         zalsa,
         key,
