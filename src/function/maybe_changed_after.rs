@@ -204,6 +204,10 @@ where
                 return ColdResult::Verified(if old_header.revisions.changed_at > revision {
                     VerifyResult::changed()
                 } else {
+                    if old_header.may_be_provisional() {
+                        let checks = &claim_guard.zalsa_local().provisional_checks;
+                        checks.set(checks.get().wrapping_add(1));
+                    }
                     VerifyResult::unchanged_for_memo(&old_header.revisions)
                 });
             }
@@ -504,7 +508,13 @@ impl MemoHeader {
                 let verified_at = self.verified_at.load();
 
                 let result = if self.revisions.execution_origin().is_some() {
-                    verify_execution(db, zalsa, &self.revisions, verified_at)
+                    verify_execution(
+                        db,
+                        zalsa,
+                        claim_guard.zalsa_local(),
+                        &self.revisions,
+                        verified_at,
+                    )
                 } else {
                     deep_verify_edges(
                         db,
@@ -613,19 +623,28 @@ impl<'a> Reads<'a> {
 fn verify_execution(
     db: RawDatabase,
     zalsa: &Zalsa,
+    local: &ZalsaLocal,
     revisions: &QueryRevisions,
     since: Revision,
 ) -> VerifyResult {
-    let mut stack = vec![Reads::new(revisions)];
+    let interval = super::memo::CheckInterval {
+        since,
+        now: zalsa.current_revision(),
+        cancellation: zalsa.runtime().cancellation_count(),
+    };
+    let start = local.provisional_checks.get();
     let mut seen_inputs = crate::hash::FxHashSet::default();
-    let mut visited = crate::hash::FxHashSet::default();
+    let mut local_only = crate::hash::FxHashSet::default();
+    let mut stack = vec![(None, Reads::new(revisions))];
     #[cfg(feature = "accumulator")]
     let mut inputs = InputAccumulatedValues::Empty;
-    while let Some(frame) = stack.last_mut() {
+    while let Some((_, frame)) = stack.last_mut() {
         match frame.next() {
             Some(Read::Memo(header)) => {
-                if visited.insert(std::sync::Arc::as_ptr(header)) {
-                    stack.push(Reads::new(&header.revisions));
+                if *header.checked.lock() != Some(interval)
+                    && !local_only.contains(&std::sync::Arc::as_ptr(header))
+                {
+                    stack.push((Some(header), Reads::new(&header.revisions)));
                 }
             }
             Some(Read::Input(key)) if !seen_inputs.insert(key) => continue,
@@ -637,7 +656,21 @@ fn verify_execution(
                 VerifyResult::Unchanged { .. } => {}
             },
             None => {
-                stack.pop();
+                // Publish only after every input of this execution passed. The
+                // stamp cannot move the logical slot's verified_at. Concurrent
+                // walks may overlap, and never hold the lock across a fetch.
+                if let Some((Some(header), _)) = stack.pop() {
+                    let share = start == local.provisional_checks.get();
+                    // The stamp represents a successful check with no
+                    // accumulated values to propagate to another reader.
+                    #[cfg(feature = "accumulator")]
+                    let share = share && inputs.is_empty();
+                    if share {
+                        *header.checked.lock() = Some(interval);
+                    } else {
+                        local_only.insert(std::sync::Arc::as_ptr(header));
+                    }
+                }
             }
         }
     }

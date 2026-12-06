@@ -37,6 +37,10 @@ use crate::{Cancelled, Id, Revision};
 /// **Note also that all mutations to the database handle (and hence
 /// to the local-state) must be undone during unwinding.**
 pub struct ZalsaLocal {
+    /// Counts successful logical checks that depended on a still-provisional
+    /// execution on this handle. Their result is local to that iteration.
+    pub(crate) provisional_checks: std::cell::Cell<u64>,
+
     /// Vector of active queries.
     ///
     /// Unwinding note: pushes onto this vector must be popped -- even
@@ -90,6 +94,7 @@ impl CancellationToken {
 impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
+            provisional_checks: std::cell::Cell::new(0),
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),

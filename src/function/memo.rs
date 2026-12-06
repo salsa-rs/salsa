@@ -197,7 +197,37 @@ impl<'memo> ErasedMemo<'memo> {
     }
 }
 
-pub(crate) type IterationMemo = std::sync::Arc<MemoHeader>;
+pub(crate) type IterationMemo = std::sync::Arc<IterationHeader>;
+
+/// Validation of this execution's input history is independent of validating
+/// the current logical value. The latter can require finalizing cycle heads.
+pub(crate) struct IterationHeader {
+    header: MemoHeader,
+    // Only whole Copy stamps are read or replaced while locked. A panic
+    // during validation cannot leave a partially published stamp.
+    pub(super) checked: std::panic::AssertUnwindSafe<crate::sync::Mutex<Option<CheckInterval>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct CheckInterval {
+    pub(super) since: Revision,
+    pub(super) now: Revision,
+    pub(super) cancellation: u8,
+}
+
+impl std::fmt::Debug for IterationHeader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.header.fmt(f)
+    }
+}
+
+impl std::ops::Deref for IterationHeader {
+    type Target = MemoHeader;
+
+    fn deref(&self) -> &MemoHeader {
+        &self.header
+    }
+}
 
 /// Only a provisional allocation lends its header to dependent memos.
 #[derive(Debug)]
@@ -366,7 +396,10 @@ impl<C: Configuration> Memo<C> {
         let header = if C::CYCLE_STRATEGY == crate::cycle::CycleRecoveryStrategy::Fixpoint
             && header.may_be_provisional()
         {
-            HeaderStorage::Iteration(std::sync::Arc::new(header))
+            HeaderStorage::Iteration(std::sync::Arc::new(IterationHeader {
+                header,
+                checked: std::panic::AssertUnwindSafe(crate::sync::Mutex::new(None)),
+            }))
         } else {
             HeaderStorage::Inline(header)
         };

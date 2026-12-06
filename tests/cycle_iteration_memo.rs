@@ -152,3 +152,47 @@ fn late_edit_in_a_wide_ring() {
     assert_eq!(ring(&db, nodes[11]), 9);
     assert_eq!(ring(&db, nodes[0]), 9);
 }
+
+#[salsa::input]
+struct Pair {
+    #[returns(copy)]
+    members: [Input; 2],
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+fn maximum(db: &dyn Database, pair: Pair) -> u32 {
+    let [left, right] = pair.members(db);
+    member(db, pair, left).max(member(db, pair, right))
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _, _| 0)]
+fn member(db: &dyn Database, pair: Pair, input: Input) -> u32 {
+    maximum(db, pair).max(input.n(db))
+}
+
+#[test]
+fn independent_readers_verify_shared_history_again_after_a_later_write() {
+    for order in [[0, 1], [1, 0]] {
+        let mut db = salsa::DatabaseImpl::default();
+        let members = [Input::new(&db, 1), Input::new(&db, 2)];
+        let pair = Pair::new(&db, members);
+        assert_eq!(maximum(&db, pair), 2);
+        for input in members {
+            assert_eq!(member(&db, pair, input), 2);
+        }
+
+        // Give the two readers different verification intervals.
+        db.synthetic_write(salsa::Durability::LOW);
+        assert_eq!(member(&db, pair, members[order[0]]), 2);
+        db.synthetic_write(salsa::Durability::LOW);
+        for i in order {
+            assert_eq!(member(&db, pair, members[i]), 2);
+        }
+
+        // Enter via the other member whose own input stayed the same.
+        members[order[1]].set_n(&mut db).to(4);
+        assert_eq!(member(&db, pair, members[order[0]]), 4);
+        assert_eq!(maximum(&db, pair), 4);
+        assert_eq!(member(&db, pair, members[order[1]]), 4);
+    }
+}
