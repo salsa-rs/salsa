@@ -42,5 +42,9 @@ mod nested_commit {
         input.set_linked(&mut db).to(true);
         assert_eq!(a(&db, input), 2);
         assert_eq!(b(&db, input), 2);
+
+        let fresh = DatabaseImpl::new();
+        let linked = Input::new(&fresh, true);
+        assert_eq!(a(&fresh, linked), 2);
     }
 }

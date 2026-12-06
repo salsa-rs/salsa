@@ -41,6 +41,8 @@ where
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
+        claim_guard.start_execution();
+
         crate::tracing::info!("{:?}: executing query", database_key_index);
 
         zalsa.event(&|| {
@@ -157,8 +159,6 @@ where
         opt_old_memo: Option<&Fetched<'db, C>>,
         claim_guard: &mut ClaimGuard<'db>,
     ) -> (C::Output<'db>, CompletedQuery) {
-        claim_guard.set_release_mode(ReleaseMode::Default);
-
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
