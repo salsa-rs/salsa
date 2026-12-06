@@ -1,11 +1,12 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
+use crate::cycle::{CycleHeads, ProvisionalStatus};
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
@@ -149,7 +150,6 @@ where
             },
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn inner<'db>(
             sync_table: &'db SyncTable,
             zalsa: &'db Zalsa,
@@ -158,7 +158,6 @@ where
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
-            cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let claim_guard = match sync_table.try_claim(
                 zalsa,
@@ -172,11 +171,13 @@ where
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle { .. } => {
-                    return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsa_local,
-                        database_key_index,
-                        cycle_recovery_strategy,
-                    ));
+                    // A cycle on an old verification path tells us the
+                    // dependency needs a fresh execution. Only a back
+                    // edge on the new path needs cycle recovery.
+                    crate::tracing::debug!(
+                        "hit cycle at {database_key_index:?} in `maybe_changed_after`, returning changed",
+                    );
+                    return ColdResult::Verified(VerifyResult::changed());
                 }
             };
 
@@ -197,21 +198,31 @@ where
             if old_header.verify_memo(
                 db,
                 &claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
-                return ColdResult::Verified(if old_header.revisions.changed_at > revision {
-                    VerifyResult::changed()
-                } else {
-                    VerifyResult::unchanged_for_memo(&old_header.revisions)
-                });
+                // Validation can recursively execute a dependency which
+                // reads this key, replacing the memo we just validated.
+                if !memo_slot
+                    .get_erased()
+                    .is_some_and(|m| std::ptr::eq(m.header(), old_header))
+                {
+                    return ColdResult::Verified(VerifyResult::changed());
+                }
+                return ColdResult::Verified(
+                    if old_header.revisions.changed_at > revision || old_header.may_be_provisional()
+                    {
+                        VerifyResult::changed()
+                    } else {
+                        VerifyResult::unchanged_for_memo(&old_header.revisions)
+                    },
+                );
             }
 
             // If the memo is not provisional, the generic continuation can check whether it has
             // an old value and re-execute. The result may equal the old value and be backdated, in
             // which case the new memo has not logically changed.
-            if !old_header.may_be_provisional() {
+            if !old_header.may_be_provisional() && !zalsa_local.execution_deferred() {
                 ColdResult::Reexecute {
                     claim_guard,
                     old_memo,
@@ -221,6 +232,11 @@ where
             }
         }
 
+        // A historical dependency can be visited before the member
+        // that originally called it has a claim. A new backedge would
+        // then select this dependency as its head. If this query has
+        // no recovery, let the actual caller execute dirty inputs.
+        let _defer = zalsa_local.defer_under_claim(C::CYCLE_STRATEGY);
         match inner(
             &self.sync_table,
             zalsa,
@@ -229,7 +245,6 @@ where
             memo_slot,
             database_key_index,
             revision,
-            C::CYCLE_STRATEGY,
         ) {
             ColdResult::Retry => None,
             ColdResult::Verified(result) => Some(result),
@@ -295,12 +310,13 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
         let zalsa_local = claim_guard.zalsa_local();
         let database_key_index = claim_guard.database_key_index();
+
+        self.promote_if_published();
 
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
@@ -323,7 +339,6 @@ impl MemoHeader {
             self.deep_verify_memo(
                 db,
                 claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
             )
@@ -336,8 +351,7 @@ impl MemoHeader {
     ///
     /// In general, a provisional memo (from cycle iteration) does not verify. Since we don't
     /// eagerly finalize all provisional memos in cycle iteration, we have to lazily check here
-    /// (via `validate_provisional`) whether a may-be-provisional memo should actually be verified
-    /// final, because its cycle heads are all now final.
+    /// whether this exact execution participated in the converged round.
     #[inline]
     pub(super) fn shallow_verify_memo(
         &self,
@@ -369,7 +383,7 @@ impl MemoHeader {
         database_key_index: DatabaseKeyIndex,
         verified_at: Revision,
     ) -> ShallowUpdate {
-        let last_changed = zalsa.last_changed_revision(self.revisions.durability);
+        let last_changed = zalsa.last_changed_revision(self.revisions.effective_durability());
         crate::tracing::trace!(
             "{database_key_index:?}: check_durability({database_key_index:#?}, last_changed={:?} <= verified_at={:?}) = {:?}",
             last_changed,
@@ -433,19 +447,21 @@ impl MemoHeader {
         );
 
         let verified_at = self.verified_at.load();
-        validate_provisional(
-            zalsa,
-            database_key_index,
-            &self.revisions,
-            verified_at,
-            cycle_heads,
-        ) || validate_same_iteration(
-            zalsa,
-            zalsa_local,
-            database_key_index,
-            verified_at,
-            cycle_heads,
-        )
+        (self.revisions.executions().is_none()
+            && validate_assignment(
+                zalsa,
+                database_key_index,
+                &self.revisions,
+                verified_at,
+                cycle_heads,
+            ))
+            || validate_same_iteration(
+                zalsa,
+                zalsa_local,
+                database_key_index,
+                verified_at,
+                cycle_heads,
+            )
     }
 
     /// VerifyResult::Unchanged if the memo's value and `changed_at` time is up-to-date in the
@@ -459,7 +475,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
         let zalsa = claim_guard.zalsa();
@@ -481,36 +496,31 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // If the old memo participate in a cycle, but the query doesn't have cycle handling,
-                // always return changed. The reasoning here is:
-                //
-                // * cycle heads flatten their dependecies. Therefore, no query with cycle handling
-                //   participating in the same cycle should ever call `maybe_changed_after` on any other query.
-                //   (we don't get here).
-                // * the query can't be reached from any other query without cycle handling because,
-                //   executing it would immediately panic because of the cycle.
-                // * The only other place where we can reach this code is from `fetch`, this is when
-                //   the outer cycle is being re-executed. Given that the cycle re-executes, this
-                //   query must always be considered changed.
-                //
-                // For queries with cycle handling, verify the flattened
-                // dependencies of the cycle head instead.
-                if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
-                    && self.was_cycle_participant()
-                {
-                    return VerifyResult::changed();
-                }
+                // Completing a derived query with provisional reads records an
+                // execution even if the query itself has no recovery callback.
+                debug_assert!(
+                    !self.was_cycle_participant() || self.revisions.executions().is_some()
+                );
 
                 let verified_at = self.verified_at.load();
 
-                let result = deep_verify_edges(
-                    db,
-                    zalsa,
-                    &self.revisions,
-                    verified_at,
-                    edges,
-                    database_key_index,
-                );
+                let result = if let Some(run) = self.revisions.executions() {
+                    VerifyResult::changed_if(!run.verify(
+                        db,
+                        zalsa,
+                        claim_guard.zalsa_local(),
+                        verified_at,
+                    ))
+                } else {
+                    deep_verify_edges(
+                        db,
+                        zalsa,
+                        &self.revisions,
+                        verified_at,
+                        edges,
+                        database_key_index,
+                    )
+                };
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -537,35 +547,6 @@ impl MemoHeader {
                 // Untracked inputs? Have to assume that it changed.
                 VerifyResult::changed()
             }
-        }
-    }
-}
-
-fn maybe_changed_after_cold_cycle(
-    zalsa_local: &ZalsaLocal,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-) -> VerifyResult {
-    match cycle_recovery_strategy {
-        CycleRecoveryStrategy::Panic => {
-            let stack = zalsa_local.query_stack_keys();
-            panic!(
-                "dependency graph cycle when validating {database_key_index:#?}, \
-                set cycle_fn/cycle_initial to fixpoint iterate.\n\
-                Query stack:\n{stack:#?}",
-            );
-        }
-        // We flatten the dependencies of queries with cycle handling that participate in a query.
-        // Verifying those queries should never result in a cycle because all function dependencies were removed.
-        // That means, if we hit this path, then some query introduced a new cycle that didn't exist
-        // in the previous revision. We have to consider this query changed so that we ultimately
-        // insert the fixpoint initial value in `fetch_cold_cycle`.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            crate::tracing::debug!(
-                "hit cycle at {database_key_index:?} in `maybe_changed_after`,  returning changed",
-            );
-
-            VerifyResult::changed()
         }
     }
 }
@@ -640,59 +621,74 @@ fn deep_verify_edges(
     result
 }
 
+pub(super) fn promote_assignment(zalsa: &Zalsa, key: DatabaseKeyIndex) {
+    let Some(memo) = zalsa
+        .lookup_ingredient(key.ingredient_index())
+        .as_function()
+        .and_then(|function| function.memo(zalsa, key.key_index()))
+    else {
+        return;
+    };
+    let header = memo.header();
+    if header.may_be_provisional() && matches!(header.origin(), QueryOriginRef::Assigned(_)) {
+        validate_assignment(
+            zalsa,
+            key,
+            &header.revisions,
+            header.verified_at.load(),
+            header.cycle_heads(),
+        );
+    }
+}
+
 /// Check if this memo's cycle heads have all been finalized. If so, mark it verified final and
 /// return true, if not return false.
-fn validate_provisional(
+fn validate_assignment(
     zalsa: &Zalsa,
     database_key_index: DatabaseKeyIndex,
     memo_revisions: &QueryRevisions,
     memo_verified_at: Revision,
     cycle_heads: &CycleHeads,
 ) -> bool {
-    crate::tracing::trace!("{database_key_index:?}: validate_provisional({database_key_index:?})",);
+    crate::tracing::trace!("{database_key_index:?}: validate_assignment({database_key_index:?})",);
 
-    // Test if our cycle heads (with the same revision) are now finalized.
+    let mut root = None;
+    // An assigned value has no execution of its own. Its recorded heads
+    // must all belong to the same committed run at their original stamps.
+    // Check publication directly, including heads that no caller has
+    // fetched (and thus promoted) since convergence.
     for cycle_head in cycle_heads {
-        let Some(provisional_status) = zalsa
-            .lookup_ingredient(cycle_head.database_key_index.ingredient_index())
+        let key = cycle_head.database_key_index;
+        let Some(memo) = zalsa
+            .lookup_ingredient(key.ingredient_index())
             .as_function()
-            .and_then(|function| {
-                function.provisional_status(zalsa, cycle_head.database_key_index.key_index())
-            })
+            .and_then(|function| function.memo(zalsa, key.key_index()))
         else {
             return false;
         };
-
-        match provisional_status {
-            ProvisionalStatus::Provisional { .. } | ProvisionalStatus::Poisoned { .. } => {
-                return false;
-            }
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at,
-                ..
-            } => {
-                // Only consider the cycle head if it is from the same revision as the memo
-                if verified_at != memo_verified_at {
-                    return false;
-                }
-
-                // It's important to also account for the iteration for the case where:
-                // thread 1: `b` -> `a` (but only in the first iteration)
-                //               -> `c` -> `b`
-                // thread 2: `a` -> `b`
-                //
-                // If we don't account for the iteration, then `a` (from iteration 0) will be finalized
-                // because its cycle head `b` is now finalized, but `b` never pulled `a` in the last iteration.
-                if iteration != cycle_head.iteration.load() {
-                    return false;
-                }
-            }
+        let header = memo.header();
+        // Thread 1 can take b -> a in the first round and b -> c -> b
+        // in the last, while thread 2 takes a -> b. Finalizing b in the
+        // same revision does not certify a value that depended on b's
+        // first round. Its recorded iteration must also match.
+        if header.verified_at.load() != memo_verified_at
+            || header.revisions.iteration() != cycle_head.iteration.load()
+        {
+            return false;
         }
+        let Some(committed) = header
+            .revisions
+            .executions()
+            .and_then(|run| run.step.published_root())
+        else {
+            return false;
+        };
+        if root.as_ref().is_some_and(|r| !Arc::ptr_eq(r, &committed)) {
+            return false;
+        }
+        root = Some(committed);
     }
-    // Relaxed is sufficient here because there are no other writes we need to ensure have
-    // happened before marking this memo as verified-final.
-    memo_revisions.verified_final.store(true, Ordering::Relaxed);
+    memo_revisions.verified_final.store(true, Ordering::Release);
     true
 }
 

@@ -33,3 +33,44 @@ fn every_entry_query_converges() {
         assert_eq!(conditional(&db), 2);
     }
 }
+
+// Seed 582: checking outer after the edit starts the solve at a different
+// head. When outer is true, inner becomes a head and sibling reads its
+// false initializer. Inner returns true, but reusing sibling makes outer
+// false. That hides the back edge, so outer becomes true again.
+#[test]
+fn repeated_promotion_with_a_constant_initializer_after_edit() {
+    use salsa::{Database, Setter};
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        base: bool,
+        #[returns(copy)]
+        enabled: bool,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn outer(db: &dyn Database, input: Input) -> bool {
+        inner(db, input) && sibling(db, input)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn inner(db: &dyn Database, input: Input) -> bool {
+        (outer(db, input) && input.enabled(db) && sibling(db, input)) || input.base(db)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn sibling(db: &dyn Database, input: Input) -> bool {
+        inner(db, input)
+    }
+
+    let mut db = salsa::DatabaseImpl::new();
+    let input = Input::new(&db, true, false);
+    assert!(inner(&db, input));
+    assert!(outer(&db, input));
+    // The edit enables the inner -> sibling -> inner back edge.
+    input.set_enabled(&mut db).to(true);
+    assert!(outer(&db, input));
+    assert!(sibling(&db, input));
+}

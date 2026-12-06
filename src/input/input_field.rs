@@ -9,7 +9,7 @@ use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{DatabaseKeyIndex, Id, Revision};
+use crate::{Id, Revision};
 
 /// Ingredient used to represent the fields of a `#[salsa::input]`.
 ///
@@ -30,16 +30,16 @@ impl<C> FieldIngredientImpl<C>
 where
     C: Configuration,
 {
+    fn changed_at(&self, zalsa: &Zalsa, input: Id) -> Revision {
+        IngredientImpl::<C>::data(zalsa, input).revisions[self.field_index]
+    }
+
     pub(super) fn new(struct_index: IngredientIndex, field_index: usize) -> Self {
         Self {
             index: struct_index.successor(field_index),
             field_index,
             phantom: PhantomData,
         }
-    }
-
-    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
-        DatabaseKeyIndex::new(self.index, id)
     }
 }
 
@@ -55,6 +55,10 @@ where
         self.index
     }
 
+    fn input_field_changed_at(&self, zalsa: &Zalsa, input: Id) -> Option<Revision> {
+        Some(self.changed_at(zalsa, input))
+    }
+
     unsafe fn maybe_changed_after(
         &self,
         zalsa: &Zalsa,
@@ -62,8 +66,7 @@ where
         input: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let value = <IngredientImpl<C>>::data(zalsa, input);
-        VerifyResult::changed_if(value.revisions[self.field_index] > revision)
+        VerifyResult::changed_if(self.changed_at(zalsa, input) > revision)
     }
 
     unsafe fn collect_minimum_serialized_edges(
@@ -72,7 +75,7 @@ where
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         assert!(
             C::PERSIST,
             "the inputs of a persistable tracked function must be persistable: `{}` is not persistable",
@@ -81,16 +84,7 @@ where
 
         // Input dependencies are the leaves of the minimum dependency tree.
         serialized_edges.insert(edge);
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        _zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        _seen: &mut FxHashSet<crate::DatabaseKeyIndex>,
-    ) {
-        flattened_input_outputs.insert(QueryEdge::input(self.database_key_index(id)));
+        true
     }
 
     fn fmt_index(&self, index: crate::Id, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {

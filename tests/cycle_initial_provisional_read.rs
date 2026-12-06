@@ -9,13 +9,11 @@
 //! `inner`. `inner` also calls itself; its initializer reads the provisional value of `outer`.
 //! This records a dependency inside an initializer while the outer query is still running.
 //!
-//! That dependency must be flattened to `outer`'s underlying inputs. Otherwise, later cycle
-//! completion copies the unflattened dependency on `outer` back into `outer`'s own dependencies.
-//! Validation in the next revision then encounters a cycle and reexecutes both query bodies.
+//! The initializer depends on the earlier execution of `outer` that produced the
+//! provisional value. Re-entering `outer` by key would walk back into its current memo.
 //!
-//! A synthetic write advances the revision without changing the input. With flattened
-//! dependencies, validation can reuse both results and the log stays empty. Without flattening,
-//! the returned value is still `42`, but the log contains `outer` and `inner`, failing the assertion.
+//! A synthetic write advances the revision without changing the input. Following the
+//! earlier execution validates both results and the log stays empty.
 
 use salsa::{Database, Durability};
 

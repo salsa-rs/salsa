@@ -208,6 +208,21 @@ pub(super) struct MemoHeader {
 }
 
 impl MemoHeader {
+    #[inline]
+    pub(super) fn promote_if_published(&self) {
+        // Promotion requires an exact match with an execution in the
+        // converged round. A coincidentally matching iteration number is
+        // insufficient if an earlier memo was replaced during verification.
+        if self.may_be_provisional()
+            && self
+                .revisions
+                .executions()
+                .is_some_and(|run| run.promote_if_published())
+        {
+            self.revisions.verified_final.store(true, Ordering::Release);
+        }
+    }
+
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
         debug_assert!(
             !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
@@ -235,11 +250,10 @@ impl MemoHeader {
     /// True if this may be a provisional cycle-iteration result.
     #[inline]
     pub(super) fn may_be_provisional(&self) -> bool {
-        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
-        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
-        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
-        // we might go validate it again unnecessarily.
-        !self.revisions.verified_final.load(Ordering::Relaxed)
+        // Promotion installs the committed root before the Release store. A reader
+        // that sees true skips promotion, so it must already see that root. Verifying
+        // just the participant's step would miss any inputs the head read later.
+        !self.revisions.verified_final.load(Ordering::Acquire)
     }
 
     /// Cycle heads that should be propagated to dependent queries.
@@ -349,13 +363,20 @@ impl<C: Configuration> Memo<C> {
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
-        // TODO: Serialization is a good opportunity to prune old query results based on
-        // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        if self.value.is_none() {
+            return false;
+        }
+        // The root may have completed while this member still has
+        // its provisional header.
+        self.header.promote_if_published();
+        !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {
-        self.header.tracing_debug(self.value.is_some())
+        self.header.tracing_debug(
+            // A reconstructed sibling's fallback run token is local to this database.
+            self.value.is_some() && self.header.revisions.restored().is_none(),
+        )
     }
 }
 

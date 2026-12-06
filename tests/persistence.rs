@@ -259,8 +259,7 @@ fn everything() {
                         },
                         513
                       ]
-                    ],
-                    "cycle_heads": []
+                    ]
                   }
                 }
               }

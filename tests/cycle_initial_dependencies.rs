@@ -10,7 +10,7 @@
 //!
 //! `head` first calls itself, so its initializer reads `input.value` and creates an interned
 //! value before `reader` starts its own cycle. `reader` then reads `head`'s provisional value
-//! and passes it to `consume`. When flattening `reader`'s dependencies, Salsa must include the
+//! and passes it to `consume`. When verifying `reader`'s dependencies, Salsa must include the
 //! initializer's reads, including the dependency recorded by interning the value.
 //!
 //! The next revision changes only `input.revision`: the interned payload stays the same, but

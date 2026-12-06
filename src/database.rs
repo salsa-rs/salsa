@@ -228,6 +228,7 @@ mod persistence {
         where
             S: serde::Serializer,
         {
+            let _scope = crate::cycle::step::persistence::Scope::enter();
             let SerializeIngredients(zalsa) = self;
 
             let mut ingredients = zalsa
@@ -369,6 +370,7 @@ mod persistence {
         where
             M: serde::de::MapAccess<'de>,
         {
+            let scope = crate::cycle::step::persistence::Scope::enter();
             let DeserializeIngredients(zalsa) = self;
 
             while let Some(index) = access.next_key::<u32>()? {
@@ -383,8 +385,7 @@ mod persistence {
 
                 zalsa.replace_ingredient(index, ingredient);
             }
-
-            Ok(())
+            scope.finish()
         }
     }
 
@@ -436,6 +437,7 @@ mod memory_usage {
         /// cancellation. It blocks until all other database handles are dropped,
         /// which can deadlock if the current thread owns another handle.
         pub fn memory_usage(&mut self) -> DatabaseInfo {
+            let _report = crate::cycle::step::memory::Report::start();
             // Measuring fields and memos requires exclusive access to their storage.
             // `Database::trigger_cancellation` can be overridden by safe downstream code,
             // so it cannot provide this safety guarantee. Call `zalsa_mut` directly, relying
