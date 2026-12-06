@@ -355,6 +355,7 @@ impl ActiveQuery {
             };
             let panic_only = !cycle_query && !verified_final;
             let step = Step::new(
+                Some(self.database_key_index.key_index()),
                 direct,
                 std::mem::take(reads),
                 durability,

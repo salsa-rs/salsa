@@ -187,6 +187,7 @@ pub(crate) enum FieldReads {
 }
 
 pub(crate) struct Step {
+    argument: Option<crate::Id>,
     committed: OnceLock<Weak<Step>>,
     origin: OriginAndExtra,
     reads: Reads,
@@ -209,6 +210,7 @@ impl fmt::Debug for Step {
 
 impl Step {
     pub(crate) fn new(
+        argument: Option<crate::Id>,
         origin: OriginAndExtra,
         mut reads: Reads,
         durability: Durability,
@@ -223,6 +225,7 @@ impl Step {
             reads.skip_duplicate_feedback(origin.origin());
         }
         Arc::new(Self {
+            argument,
             specifies,
             panic_only_member,
             field_reads,
@@ -298,8 +301,18 @@ impl Step {
         if !std::ptr::eq(own, self) && own.verified_at.load() != now {
             stack.push(Frame::new(own));
         }
+        // A call made by this member can supply the publishing head's
+        // argument. Without one its creator could still be stale.
+        let supplies_argument = |step: &Step| {
+            std::ptr::eq(step, self) || self.argument.is_some_and(|id| step.argument == Some(id))
+        };
+        let mut supplied = supplies_argument(own);
         while let Some(frame) = stack.last_mut() {
+            if !supplied && std::ptr::eq(frame.step, self) {
+                return false;
+            }
             if let Some(read) = frame.next_read() {
+                supplied |= supplies_argument(read);
                 if read.verified_at.load() != now {
                     stack.push(Frame::new(read));
                 }

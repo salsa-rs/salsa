@@ -67,6 +67,8 @@ pub(crate) struct History {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct SavedStep {
+    #[serde(default)]
+    argument: Option<crate::Id>,
     inputs: Vec<QueryEdge>,
     links: Vec<(u32, Id)>,
     durability: Durability,
@@ -112,6 +114,7 @@ impl Registry {
             self.saved.insert(key, Some(self.next));
             self.next += 1;
             self.pending.push(SavedStep {
+                argument: step.argument,
                 inputs,
                 links,
                 durability: step.durability,
@@ -150,6 +153,7 @@ impl Registry {
             }
             let origin = OriginAndExtra::derived(saved.inputs.into_iter(), Default::default());
             self.loaded.push(Step::new(
+                saved.argument,
                 origin,
                 reads,
                 saved.durability,
