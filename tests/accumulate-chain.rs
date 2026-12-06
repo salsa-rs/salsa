@@ -6,7 +6,7 @@
 mod common;
 
 use expect_test::expect;
-use salsa::{Accumulator, Database, DatabaseImpl};
+use salsa::{Accumulator, Storage};
 use test_log::test;
 
 #[salsa::accumulator]
@@ -14,36 +14,36 @@ use test_log::test;
 struct Log(#[allow(dead_code)] String);
 
 #[salsa::tracked(returns(copy))]
-fn push_logs(db: &dyn Database) {
+fn push_logs(db: &salsa::Storage) {
     push_a_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_a_logs(db: &dyn Database) {
+fn push_a_logs(db: &salsa::Storage) {
     Log("log a".to_string()).accumulate(db);
     push_b_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_b_logs(db: &dyn Database) {
+fn push_b_logs(db: &salsa::Storage) {
     // No logs
     push_c_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_c_logs(db: &dyn Database) {
+fn push_c_logs(db: &salsa::Storage) {
     // No logs
     push_d_logs(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn push_d_logs(db: &dyn Database) {
+fn push_d_logs(db: &salsa::Storage) {
     Log("log d".to_string()).accumulate(db);
 }
 
 #[test]
 fn accumulate_chain() {
-    DatabaseImpl::new().attach(|db| {
+    Storage::default().attach(|db| {
         let logs = push_logs::accumulated::<Log>(db);
         // Check that we get all the logs.
         expect![[r#"

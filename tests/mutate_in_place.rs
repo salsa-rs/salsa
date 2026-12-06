@@ -13,7 +13,7 @@ struct MyInput {
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::new(&db, "Hello".to_string());
 

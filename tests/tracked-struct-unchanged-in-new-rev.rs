@@ -1,6 +1,6 @@
 #![cfg(feature = "inventory")]
 
-use salsa::{Database as Db, Setter};
+use salsa::Setter;
 use test_log::test;
 
 #[salsa::input]
@@ -16,13 +16,13 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn tracked_fn(db: &dyn Db, input: MyInput) -> MyTracked<'_> {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> MyTracked<'_> {
     MyTracked::new(db, input.field(db) / 2)
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input1 = MyInput::new(&db, 22);
     let input2 = MyInput::new(&db, 44);

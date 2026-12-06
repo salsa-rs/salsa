@@ -6,7 +6,7 @@
 
 mod common;
 
-use salsa::{Database, Setter};
+use salsa::Setter;
 use test_log::test;
 
 #[salsa::input]
@@ -47,7 +47,7 @@ impl Drop for Bomb {
 #[salsa::tracked]
 impl MyInput {
     #[salsa::tracked(returns(copy))]
-    fn create_tracked_struct(self, db: &dyn Database) -> MyTracked<'_> {
+    fn create_tracked_struct(self, db: &salsa::Storage) -> MyTracked<'_> {
         MyTracked::new(
             db,
             self.identity(db),
@@ -60,7 +60,7 @@ impl MyInput {
 
 #[test]
 fn deletion_drops() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
 
     let input = MyInput::new(&db, 22);
 

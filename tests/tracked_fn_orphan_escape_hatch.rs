@@ -16,13 +16,13 @@ struct MyInput {
 struct NotSalsaValue<'a>(PhantomData<fn() -> &'a ()>);
 
 #[salsa::tracked(returns(copy), unsafe(non_salsa_values))]
-fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> NotSalsaValue<'_> {
+fn tracked_fn(db: &salsa::Storage, input: MyInput) -> NotSalsaValue<'_> {
     NotSalsaValue(PhantomData)
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     tracked_fn(&db, input);
 }

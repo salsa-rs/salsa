@@ -5,7 +5,7 @@
 //! Singleton structs are created only once. Subsequent `get`s and `new`s after creation return the same `Id`.
 
 use expect_test::expect;
-use salsa::Database as _;
+
 use test_log::test;
 
 #[salsa::input(singleton, debug)]
@@ -18,7 +18,7 @@ struct MyInput {
 
 #[test]
 fn basic() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let input1 = MyInput::new(&db, 3, 4);
     let input2 = MyInput::get(&db);
 
@@ -31,7 +31,7 @@ fn basic() {
 #[test]
 #[should_panic]
 fn twice() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let input1 = MyInput::new(&db, 3, 4);
     let input2 = MyInput::get(&db);
 
@@ -43,7 +43,7 @@ fn twice() {
 
 #[test]
 fn debug() {
-    salsa::DatabaseImpl::new().attach(|db| {
+    salsa::Storage::default().attach(|db| {
         let input = MyInput::new(db, 3, 4);
         let actual = format!("{input:?}");
         let expected = expect!["MyInput { [salsa id]: Id(0), field: 3, id_field: 4 }"];

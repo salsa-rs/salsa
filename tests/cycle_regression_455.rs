@@ -1,19 +1,19 @@
 #![cfg(feature = "inventory")]
 
-use salsa::{Database, Setter};
+use salsa::Setter;
 
 #[salsa::tracked(returns(copy))]
-fn memoized(db: &dyn Database, input: MyInput) -> u32 {
+fn memoized(db: &salsa::Storage, input: MyInput) -> u32 {
     memoized_a(db, MyTracked::new(db, input.field(db)))
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
-fn memoized_a<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
+fn memoized_a<'db>(db: &'db salsa::Storage, tracked: MyTracked<'db>) -> u32 {
     MyTracked::new(db, 0);
     memoized_b(db, tracked)
 }
 fn cycle_initial(
-    _db: &dyn Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
     _input: MyTracked,
@@ -22,7 +22,7 @@ fn cycle_initial(
 }
 
 #[salsa::tracked(returns(copy))]
-fn memoized_b<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
+fn memoized_b<'db>(db: &'db salsa::Storage, tracked: MyTracked<'db>) -> u32 {
     let incr = tracked.field(db);
     let a = memoized_a(db, tracked);
     if a > 8 { a } else { a + incr }
@@ -42,7 +42,7 @@ struct MyTracked<'db> {
 
 #[test]
 fn cycle_memoized() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 2);
     assert_eq!(memoized(&db, input), 10);
     input.set_field(&mut db).to(3);

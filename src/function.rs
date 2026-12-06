@@ -5,7 +5,6 @@ pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner,
 use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
@@ -19,7 +18,6 @@ use crate::salsa_struct::SalsaStructInDb;
 use crate::sync::Arc;
 use crate::table::Table;
 use crate::table::memo::{MemoSlot, MemoTableTypes};
-use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
@@ -57,7 +55,7 @@ pub unsafe trait Configuration: Any {
     const PERSIST: bool;
 
     /// The database that this function is associated with.
-    type DbView: ?Sized + crate::Database;
+    type DbView: crate::InheritsDb;
 
     /// The "salsa struct type" that this function is associated with.
     /// This can be just `salsa::Id` for functions that intern their arguments
@@ -247,14 +245,6 @@ pub struct IngredientImpl<C: Configuration> {
     /// Used to find memos to throw out when we have too many memoized values.
     eviction: C::Eviction,
 
-    /// An downcaster to `C::DbView`.
-    ///
-    /// # Safety
-    ///
-    /// The supplied database must be be the same as the database used to construct the [`Views`]
-    /// instances that this downcaster was derived from.
-    view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
-
     sync_table: SyncTable,
 
     /// When `fetch` and friends execute, they return a reference to the
@@ -285,22 +275,8 @@ where
             memo_ingredient_indices,
             eviction: C::Eviction::new(eviction_capacity),
             deleted_entries: Default::default(),
-            view_caster: OnceLock::new(),
             sync_table: SyncTable::new(index),
         }
-    }
-
-    /// Set the view-caster for this tracked function ingredient, if it has
-    /// not already been initialized.
-    #[inline]
-    pub fn get_or_init(
-        &self,
-        view_caster: impl FnOnce() -> DatabaseDownCaster<C::DbView>,
-    ) -> &Self {
-        // Note that we must set this lazily as we don't have access to the database
-        // type when ingredients are registered into the `Zalsa`.
-        self.view_caster.get_or_init(view_caster);
-        self
     }
 
     #[inline]
@@ -350,12 +326,6 @@ where
     #[inline]
     fn memo_ingredient_index(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex {
         self.memo_ingredient_indices.get_zalsa_id(zalsa, id)
-    }
-
-    fn view_caster(&self) -> &DatabaseDownCaster<C::DbView> {
-        self.view_caster
-            .get()
-            .expect("tracked function ingredients cannot be accessed before calling `init`")
     }
 }
 
@@ -418,13 +388,12 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &Zalsa,
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
     ) -> VerifyResult {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        let db = unsafe { db.downcast_unchecked() };
         self.maybe_changed_after(db, input, revision)
     }
 
@@ -532,7 +501,7 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        let db = unsafe { db.downcast_unchecked() };
         self.accumulated_map(db, key_index)
     }
 

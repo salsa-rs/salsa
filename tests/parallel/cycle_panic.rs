@@ -2,24 +2,24 @@
 #![cfg(not(feature = "shuttle"))]
 
 //! Test for panic in cycle recovery function, in cross-thread cycle.
-use crate::setup::{Knobs, KnobsDatabase};
+use crate::setup::KnobsDatabase;
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=initial)]
-fn query_a(db: &dyn KnobsDatabase) -> u32 {
+fn query_a(db: &KnobsDatabase) -> u32 {
     db.signal(1);
     db.wait_for(2);
     query_b(db)
 }
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=initial)]
-fn query_b(db: &dyn KnobsDatabase) -> u32 {
+fn query_b(db: &KnobsDatabase) -> u32 {
     db.wait_for(1);
     db.signal(2);
     query_a(db) + 1
 }
 
 fn cycle_fn(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _cycle: &salsa::Cycle,
     _last_provisional_value: &u32,
     _value: u32,
@@ -27,13 +27,13 @@ fn cycle_fn(
     panic!("cancel!")
 }
 
-fn initial(_db: &dyn KnobsDatabase, _id: salsa::Id, _last_provisional_value: Option<&u32>) -> u32 {
+fn initial(_db: &KnobsDatabase, _id: salsa::Id, _last_provisional_value: Option<&u32>) -> u32 {
     0
 }
 
 #[test]
 fn execute() {
-    let db = Knobs::default();
+    let db = KnobsDatabase::default();
 
     let db_t1 = db.clone();
     let t1 = std::thread::spawn(move || query_a(&db_t1));

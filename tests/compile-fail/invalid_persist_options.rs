@@ -39,17 +39,17 @@ struct InvalidInput3 {
 }
 
 #[salsa::tracked(persist)]
-fn tracked_fn(db: &dyn salsa::Database, input: Input) -> String {
+fn tracked_fn(db: &salsa::Storage, input: Input) -> String {
     input.text(db).clone()
 }
 
 #[salsa::tracked(persist())]
-fn tracked_fn2(db: &dyn salsa::Database, input: Input) -> String {
+fn tracked_fn2(db: &salsa::Storage, input: Input) -> String {
     input.text(db).clone()
 }
 
 #[salsa::tracked(persist(serialize = serde::Serialize::serialize, deserialize = serde::Deserialize::deserialize))]
-fn invalid_tracked_fn(db: &dyn salsa::Database, input: Input) -> String {
+fn invalid_tracked_fn(db: &salsa::Storage, input: Input) -> String {
     input.text(db).clone()
 }
 

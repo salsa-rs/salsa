@@ -4,7 +4,6 @@
 //! compiles and executes successfully.
 #![allow(warnings)]
 
-use common::LogDatabase as _;
 use expect_test::expect;
 
 mod common;
@@ -12,7 +11,7 @@ mod common;
 trait TrackedTrait<'db> {
     type Output;
 
-    fn tracked_trait_fn(db: &'db dyn salsa::Database, input: MyInput) -> Self::Output;
+    fn tracked_trait_fn(db: &'db salsa::Storage, input: MyInput) -> Self::Output;
 }
 
 #[salsa::input]
@@ -30,12 +29,12 @@ struct MyOutput<'db> {
 #[salsa::tracked]
 impl MyInput {
     #[salsa::tracked(returns(copy))]
-    fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> Self {
+    fn tracked_fn(db: &salsa::Storage, input: MyInput) -> Self {
         Self::new(db, 2 * input.field(db))
     }
 
     #[salsa::tracked(returns(ref))]
-    fn tracked_fn_ref(db: &dyn salsa::Database, input: MyInput) -> Self {
+    fn tracked_fn_ref(db: &salsa::Storage, input: MyInput) -> Self {
         Self::new(db, 3 * input.field(db))
     }
 }
@@ -45,7 +44,7 @@ impl<'db> TrackedTrait<'db> for MyOutput<'db> {
     type Output = Self;
 
     #[salsa::tracked(returns(copy))]
-    fn tracked_trait_fn(db: &'db dyn salsa::Database, input: MyInput) -> Self::Output {
+    fn tracked_trait_fn(db: &'db salsa::Storage, input: MyInput) -> Self::Output {
         Self::new(db, 4 * input.field(db))
     }
 }
@@ -58,14 +57,14 @@ impl<'db> TrackedTrait<'db> for UntrackedHelper {
     type Output = MyOutput<'db>;
 
     #[salsa::tracked(returns(copy))]
-    fn tracked_trait_fn(db: &'db dyn salsa::Database, input: MyInput) -> Self::Output {
+    fn tracked_trait_fn(db: &'db salsa::Storage, input: MyInput) -> Self::Output {
         MyOutput::tracked_trait_fn(db, input)
     }
 }
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let input = MyInput::new(&db, 22);
     let output = MyOutput::tracked_trait_fn(&db, input);
     let helper_output = UntrackedHelper::tracked_trait_fn(&db, input);

@@ -1,6 +1,6 @@
 use std::hint::black_box;
 
-use salsa::Accumulator;
+use salsa::{Accumulator, Storage};
 
 const INPUTS: usize = 128;
 
@@ -26,7 +26,7 @@ struct Expression<'db> {
 
 #[salsa::tracked(returns(deref))]
 #[inline(never)]
-fn root(db: &dyn salsa::Database, input: Input) -> Vec<usize> {
+fn root(db: &Storage, input: Input) -> Vec<usize> {
     (0..input.expressions(db))
         .map(|i| infer_expression(db, Expression::new(db, i)))
         .collect()
@@ -34,7 +34,7 @@ fn root(db: &dyn salsa::Database, input: Input) -> Vec<usize> {
 
 #[salsa::tracked(returns(copy))]
 #[inline(never)]
-fn infer_expression<'db>(db: &'db dyn salsa::Database, expression: Expression<'db>) -> usize {
+fn infer_expression<'db>(db: &'db Storage, expression: Expression<'db>) -> usize {
     let number = expression.number(db);
 
     if number.is_multiple_of(10) {
@@ -54,7 +54,7 @@ fn infer_expression<'db>(db: &'db dyn salsa::Database, expression: Expression<'d
 fn accumulator(bencher: divan::Bencher) {
     bencher
         .with_inputs(|| {
-            let db = salsa::DatabaseImpl::new();
+            let db = Storage::default();
             let expressions = 1_000;
             let expected_diagnostics = expressions / 10;
             let inputs = (0..INPUTS)

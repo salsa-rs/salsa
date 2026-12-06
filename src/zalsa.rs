@@ -1,4 +1,4 @@
-use std::any::{Any, TypeId};
+use std::any::TypeId;
 use std::hash::BuildHasherDefault;
 use std::panic::RefUnwindSafe;
 
@@ -11,49 +11,9 @@ use crate::plumbing::SalsaStructInDb;
 use crate::runtime::Runtime;
 use crate::table::Table;
 use crate::table::memo::MemoTableWithTypes;
-use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Database, Durability, Id, Revision};
+use crate::{Durability, Id, Revision};
 
-/// Internal plumbing trait.
-///
-/// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
-/// is attached to a database struct. it Contains methods that give access
-/// to the internal data from the `storage` field.
-///
-/// # Safety
-///
-/// The system assumes this is implemented by a salsa procedural macro
-/// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
-/// Do not implement this yourself, instead, apply the [`#[salsa::db]`](`crate::db`) macro
-/// to your database.
-pub unsafe trait ZalsaDatabase: Any {
-    /// Plumbing method: access both zalsa and zalsa-local at once.
-    /// More efficient if you need both as it does only a single vtable dispatch.
-    #[doc(hidden)]
-    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
-        (self.zalsa(), self.zalsa_local())
-    }
-
-    /// Plumbing method: Access the internal salsa methods.
-    #[doc(hidden)]
-    fn zalsa(&self) -> &Zalsa;
-
-    /// Plumbing method: Access the internal salsa methods for mutating the database.
-    ///
-    /// **WARNING:** Triggers cancellation to other database handles.
-    /// This can lead to deadlock!
-    #[doc(hidden)]
-    fn zalsa_mut(&mut self) -> &mut Zalsa;
-
-    /// Access the thread-local state associated with this database
-    #[doc(hidden)]
-    fn zalsa_local(&self) -> &ZalsaLocal;
-}
-
-pub fn views<Db: ?Sized + Database>(db: &Db) -> &Views {
-    db.zalsa().views()
-}
 /// Nonce type representing the underlying database storage.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg(not(feature = "inventory"))]
@@ -142,8 +102,6 @@ impl MemoIngredientIndex {
 ///
 /// **NOT SEMVER STABLE.**
 pub struct Zalsa {
-    views_of: Views,
-
     #[cfg(not(feature = "inventory"))]
     nonce: crate::nonce::Nonce<StorageNonce>,
 
@@ -181,12 +139,11 @@ pub struct Zalsa {
 impl RefUnwindSafe for Zalsa {}
 
 impl Zalsa {
-    pub(crate) fn new<Db: Database>(
+    pub(crate) fn new(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
         jars: Vec<ErasedJar>,
     ) -> Self {
         let mut zalsa = Self {
-            views_of: Views::new::<Db>(),
             jar_map: HashMap::default(),
             ingredient_to_id_struct_type_id_map: Default::default(),
             ingredients_vec: Vec::new(),
@@ -331,11 +288,6 @@ impl Zalsa {
 
 /// Semver unstable APIs used by the macro expansions
 impl Zalsa {
-    /// **NOT SEMVER STABLE**
-    pub fn views(&self) -> &Views {
-        &self.views_of
-    }
-
     /// **NOT SEMVER STABLE**
     #[inline]
     pub fn lookup_page_type_id(&self, id: Id) -> TypeId {

@@ -90,19 +90,14 @@ pub fn accumulator(args: TokenStream, input: TokenStream) -> TokenStream {
     accumulator::accumulator(args, input)
 }
 
-/// Defines a Salsa database struct or database trait.
+/// Defines a Salsa database struct.
 ///
 /// A database is the state container passed to Salsa operations. Its storage holds inputs, tracked
 /// and interned values, and memoized query results.
 ///
-/// This macro accepts no options. Its effect depends on the annotated item:
-///
-/// - On a struct, it implements Salsa's storage plumbing. The struct must have named fields and
-///   one of them must be named `storage`, conventionally with type [`salsa::Storage<Self>`].
-/// - On a trait, it adds the hidden methods Salsa uses to view a database as that trait. Database
-///   traits conventionally extend [`salsa::Database`].
-/// - On a trait implementation, it implements those hidden view methods. Every implementation of
-///   a trait annotated with `#[salsa::db]` must also carry `#[salsa::db]`.
+/// This macro accepts no options. It implements Salsa's storage plumbing. The struct must have named fields and
+/// the first field must be a database itself (which this struct will inherit). The root of all databases
+/// is [`salsa::Storage`].
 ///
 /// # Example
 ///
@@ -110,21 +105,12 @@ pub fn accumulator(args: TokenStream, input: TokenStream) -> TokenStream {
 /// #[salsa::db]
 /// #[derive(Clone, Default)]
 /// struct MyDatabase {
-///     storage: salsa::Storage<Self>,
+///     storage: salsa::Storage,
 /// }
-///
-/// #[salsa::db]
-/// trait MyDatabaseView: salsa::Database {}
-///
-/// #[salsa::db]
-/// impl MyDatabaseView for MyDatabase {}
-///
-/// #[salsa::db]
-/// impl salsa::Database for MyDatabase {}
 /// ```
 ///
 /// [`salsa::Database`]: https://docs.rs/salsa/latest/salsa/trait.Database.html
-/// [`salsa::Storage<Self>`]: https://docs.rs/salsa/latest/salsa/struct.Storage.html
+/// [`salsa::Storage`]: https://docs.rs/salsa/latest/salsa/struct.Storage.html
 #[proc_macro_attribute]
 pub fn db(args: TokenStream, input: TokenStream) -> TokenStream {
     db::db(args, input)
@@ -416,7 +402,7 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 /// A tracked function memoizes its result and records the Salsa values read by its body. Salsa
 /// reuses the memoized result while those dependencies remain unchanged.
 ///
-/// The first parameter must be an immutable `&dyn DatabaseTrait`; the remaining parameters form
+/// The first parameter must be an immutable `&Database`; the remaining parameters form
 /// the query key. The function may declare one database lifetime but no type or const parameters.
 /// Every key parameter and the output must implement [`Send`] + [`Sync`]. With no key parameters,
 /// the function has one memoized query per database. A single key parameter must be a Salsa struct
@@ -501,14 +487,14 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 /// }
 ///
 /// #[salsa::tracked(returns(copy))]
-/// fn word_count(db: &dyn salsa::Database, file: File) -> usize {
+/// fn word_count(db: &salsa::Storage, file: File) -> usize {
 ///     file.text(db).split_whitespace().count()
 /// }
 ///
 /// #[salsa::tracked]
 /// impl File {
 ///     #[salsa::tracked(returns(copy))]
-///     fn line_count(self, db: &dyn salsa::Database) -> usize {
+///     fn line_count(self, db: &salsa::Storage) -> usize {
 ///         self.text(db).lines().count()
 ///     }
 /// }

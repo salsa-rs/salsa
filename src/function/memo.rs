@@ -617,7 +617,7 @@ mod _memory_usage {
     use crate::plumbing::{self, IngredientIndices, MemoIngredientSingletonIndex, SalsaStructInDb};
     use crate::table::memo::MemoTableWithTypes;
     use crate::zalsa::Zalsa;
-    use crate::{Database, Id, Revision};
+    use crate::{Id, Revision};
 
     use std::any::TypeId;
     use std::num::NonZeroUsize;
@@ -669,7 +669,7 @@ mod _memory_usage {
         const PERSIST: bool = false;
         const CYCLE_STRATEGY: CycleRecoveryStrategy = CycleRecoveryStrategy::Panic;
 
-        type DbView = dyn Database;
+        type DbView = crate::Storage;
         type SalsaStruct<'db> = DummyStruct;
         type Input<'db> = ();
         type Output<'db> = NonZeroUsize;

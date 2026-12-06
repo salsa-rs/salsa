@@ -20,11 +20,12 @@
 
 #![cfg(not(feature = "shuttle"))]
 
-use salsa::Database;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Barrier};
 use std::thread;
+
+use salsa::Storage;
 
 const NUM_SCOPES: u32 = 3;
 const NUM_EXPRESSIONS: u32 = 16;
@@ -41,7 +42,7 @@ impl<'db> StaticClassLiteral<'db> {
         cycle_fn = |_, _, previous: &u32, _, _, _, _| (previous + 1).min(FIXPOINT_LIMIT),
         cycle_initial = |_, _, _, _, _, _| 0
     )]
-    fn implicit_attribute_inner(db: &'db dyn Database, scope: u32, index: u32, infer: bool) -> u32 {
+    fn implicit_attribute_inner(db: &'db Storage, scope: u32, index: u32, infer: bool) -> u32 {
         if infer {
             for chunk in 0..index / CHUNK_SIZE {
                 analyze_non_terminal_call_range(db, scope, chunk);
@@ -66,14 +67,14 @@ impl<'db> StaticClassLiteral<'db> {
     cycle_fn = |_, _, _, _, _, _| panic!("range cycle"),
     cycle_initial = |_, _, _, _, _| ()
 )]
-fn analyze_non_terminal_call_range(db: &dyn Database, scope: u32, chunk: u32) {
+fn analyze_non_terminal_call_range(db: &Storage, scope: u32, chunk: u32) {
     for expression in chunk * CHUNK_SIZE..(chunk + 1) * CHUNK_SIZE {
         StaticClassLiteral::implicit_attribute_inner(db, scope, expression, true);
     }
 }
 
 fn attempt() {
-    let db = salsa::DatabaseImpl::default();
+    let db = Storage::default();
     let barrier = Arc::new(Barrier::new(NUM_WORKERS));
     let mut threads = Vec::with_capacity(NUM_WORKERS);
 

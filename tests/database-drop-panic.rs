@@ -20,18 +20,18 @@ impl Drop for Value {
 }
 
 #[salsa::tracked(returns(ref))]
-fn first(_db: &dyn salsa::Database, _key: Key) -> Value {
+fn first(_db: &salsa::Storage, _key: Key) -> Value {
     Value
 }
 
 #[salsa::tracked(returns(ref))]
-fn second(_db: &dyn salsa::Database, _key: Key) -> Value {
+fn second(_db: &salsa::Storage, _key: Key) -> Value {
     Value
 }
 
 #[test]
 fn database_drop_cleans_up_memos_on_unwind() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let key = Key::new(&db);
     first(&db, key);
     second(&db, key);

@@ -5,7 +5,7 @@
 
 use expect_test::expect;
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 use salsa::Setter;
 use test_log::test;
 
@@ -16,7 +16,7 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn final_result(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn final_result(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("final_result({input:?})"));
     intermediate_result(db, input).field(db) * 2
 }
@@ -28,7 +28,7 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn intermediate_result(db: &dyn LogDatabase, input: MyInput) -> MyTracked<'_> {
+fn intermediate_result(db: &HasLogger, input: MyInput) -> MyTracked<'_> {
     db.push_log(format!("intermediate_result({input:?})"));
     let tracked = MyTracked::new(db, input.field(db) / 2);
     let _ = tracked.field(db); // read the field of an entity we created

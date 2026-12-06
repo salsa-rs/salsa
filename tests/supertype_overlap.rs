@@ -1,8 +1,6 @@
 //! Tests that overlapping variant types in supertype enums are detected.
 #![cfg(feature = "inventory")]
 
-use salsa::plumbing::ZalsaDatabase;
-
 #[salsa::interned(unsafe(no_lifetime), revisions = usize::MAX, debug)]
 struct Name {
     text: String,
@@ -31,7 +29,7 @@ enum DirectOverlap {
 #[test]
 #[should_panic(expected = "overlapping variants")]
 fn direct_overlap_detected() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let _name = Name::new(&db, "hello".to_string());
     let _ =
         <DirectOverlap as salsa::plumbing::SalsaStructInDb>::lookup_ingredient_index(db.zalsa());
@@ -54,7 +52,7 @@ enum TransitiveOverlap {
 #[test]
 #[should_panic(expected = "overlapping variants")]
 fn transitive_overlap_detected() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let _name = Name::new(&db, "hello".to_string());
     let _ = <TransitiveOverlap as salsa::plumbing::SalsaStructInDb>::lookup_ingredient_index(
         db.zalsa(),
@@ -71,7 +69,7 @@ enum NoOverlap {
 
 #[test]
 fn no_overlap_is_fine() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let _name = Name::new(&db, "hello".to_string());
     // This should NOT panic
     let _ = <NoOverlap as salsa::plumbing::SalsaStructInDb>::lookup_ingredient_index(db.zalsa());
@@ -93,7 +91,7 @@ enum DisjointOuter {
 
 #[test]
 fn disjoint_nesting_is_fine() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let _name = Name::new(&db, "hello".to_string());
     // This should NOT panic
     let _ =

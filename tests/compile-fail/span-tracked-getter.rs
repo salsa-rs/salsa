@@ -4,12 +4,12 @@ pub struct MyTracked<'db> {
 }
 
 #[salsa::tracked]
-fn my_fn(db: &dyn salsa::Database) {
+fn my_fn(db: &salsa::Storage) {
     let x = MyTracked::new(db, 22);
     x.field(22);
 }
 
 fn main() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     my_fn(&db);
 }

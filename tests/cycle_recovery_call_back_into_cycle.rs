@@ -4,21 +4,22 @@
 //! the overall cycle still converges.
 
 mod common;
-use common::{DatabaseWithValue, ValueDatabase};
+
+use crate::common::DatabaseWithValue;
 
 #[salsa::tracked(returns(copy))]
-fn fallback_value(db: &dyn ValueDatabase) -> u32 {
+fn fallback_value(db: &DatabaseWithValue) -> u32 {
     query(db) + db.get_value()
 }
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=cycle_initial)]
-fn query(db: &dyn ValueDatabase) -> u32 {
+fn query(db: &DatabaseWithValue) -> u32 {
     let val = query(db);
     if val < 5 { val + 1 } else { val }
 }
 
 fn cycle_initial(
-    _db: &dyn ValueDatabase,
+    _db: &DatabaseWithValue,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
 ) -> u32 {
@@ -26,7 +27,7 @@ fn cycle_initial(
 }
 
 fn cycle_fn(
-    db: &dyn ValueDatabase,
+    db: &DatabaseWithValue,
     _cycle: &salsa::Cycle,
     last_provisional_value: &u32,
     value: u32,

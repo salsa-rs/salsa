@@ -3,9 +3,9 @@
 
 use std::panic::catch_unwind;
 
-use salsa::{Cancelled, Database};
+use salsa::Cancelled;
 
-use crate::setup::{Knobs, KnobsDatabase};
+use crate::setup::KnobsDatabase;
 use crate::sync::thread;
 
 #[salsa::input]
@@ -18,7 +18,7 @@ struct Input {
 /// This uses `cycle_initial` which gives it `FallbackImmediate` cycle recovery strategy,
 /// meaning it goes through `execute_maybe_iterate` and has `PoisonProvisionalIfPanicking`.
 #[salsa::tracked(returns(copy), cycle_initial = cycle_initial)]
-fn cycle_query(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn cycle_query(db: &KnobsDatabase, input: Input) -> u32 {
     // Signal that we've started the cycle query
     db.signal(1);
     // Wait for signal that the cancellation flag has been set
@@ -28,12 +28,12 @@ fn cycle_query(db: &dyn KnobsDatabase, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy))]
-fn inner_query(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn inner_query(db: &KnobsDatabase, input: Input) -> u32 {
     input.value(db)
 }
 
 fn cycle_initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
     _input: Input,
@@ -44,7 +44,7 @@ fn cycle_initial(
 /// Test that `trigger_lru_eviction` during cycle iteration causes the query to recompute.
 #[test]
 fn lru_eviction_recomputes_cycle_query() {
-    let db = Knobs::default();
+    let db = KnobsDatabase::default();
 
     // Create clones BEFORE setting up signal handlers
     let db_writer = db.clone();
@@ -105,7 +105,7 @@ fn lru_eviction_recomputes_cycle_query() {
 /// cycle iteration.
 #[test]
 fn local_cancellation_does_not_poison_cycle_query() {
-    let db = Knobs::default();
+    let db = KnobsDatabase::default();
 
     // Create clones BEFORE setting up signal handlers
     let db_t1 = db.clone();
@@ -150,7 +150,7 @@ fn local_cancellation_does_not_poison_cycle_query() {
 /// Test that the recomputed query remains valid after a revision bump.
 #[test]
 fn revision_bump_after_cancellation_recomputes_cycle_query() {
-    let db = Knobs::default();
+    let db = KnobsDatabase::default();
 
     // Create clones BEFORE setting up signal handlers
     let db_writer = db.clone();

@@ -9,6 +9,6 @@ struct NotPersistable<'db> {
 }
 
 #[salsa::tracked(persist)]
-fn query(_db: &dyn salsa::Database, _input: NotPersistable<'_>) {}
+fn query(_db: &salsa::Storage, _input: NotPersistable<'_>) {}
 
 fn main() {}

@@ -3,8 +3,8 @@
 
 use salsa::Setter;
 
+use crate::KnobsDatabase;
 use crate::sync::thread;
-use crate::{Knobs, KnobsDatabase};
 
 #[salsa::input]
 struct Input {
@@ -32,7 +32,7 @@ impl PartialEq for Value {
 }
 
 #[salsa::tracked(returns(clone), cycle_initial = initial_owner)]
-fn owner(db: &dyn KnobsDatabase, input: Input) -> Value {
+fn owner(db: &KnobsDatabase, input: Input) -> Value {
     Value {
         epoch: input.epoch(db),
         value: participant(db, input),
@@ -40,7 +40,7 @@ fn owner(db: &dyn KnobsDatabase, input: Input) -> Value {
 }
 
 fn initial_owner(
-    db: &dyn KnobsDatabase,
+    db: &KnobsDatabase,
     _: salsa::Id,
     _last_provisional_value: Option<&Value>,
     input: Input,
@@ -52,7 +52,7 @@ fn initial_owner(
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
-fn participant(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn participant(db: &KnobsDatabase, input: Input) -> u32 {
     if input.epoch(db) == 1 {
         db.signal(1);
         db.wait_for(2);
@@ -65,7 +65,7 @@ fn participant(db: &dyn KnobsDatabase, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
-fn inner(db: &dyn KnobsDatabase, input: Input) -> u32 {
+fn inner(db: &KnobsDatabase, input: Input) -> u32 {
     participant(db, input)
 }
 
@@ -93,7 +93,7 @@ fn nested_transfer_wait_propagates_panic_after_convergence() {
 }
 
 fn check_transfer_wait_propagates_panic(nested: bool) {
-    let mut db = Knobs::default();
+    let mut db = KnobsDatabase::default();
     let input = Input::new(&db, 0, nested);
     assert_eq!(owner(&db, input).value, 3);
 

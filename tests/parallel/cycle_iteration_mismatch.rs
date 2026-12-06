@@ -5,8 +5,8 @@
 //! 2. When validating, iteration counts mismatch causes re-execution
 //! 3. After re-execution, the memo still has the same mismatched iteration counts
 
+use crate::KnobsDatabase;
 use crate::sync::thread;
-use crate::{Knobs, KnobsDatabase};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -16,14 +16,14 @@ const MAX: CycleValue = CycleValue(5);
 
 // Query A: First cycle head - will iterate multiple times
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_a(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_a(db: &KnobsDatabase) -> CycleValue {
     let b = query_b(db);
     CycleValue(b.0 + 1).min(MAX)
 }
 
 // Query B: Depends on C and D, creating complex dependencies
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_b(db: &KnobsDatabase) -> CycleValue {
     let c = query_c(db);
     let d = query_d(db);
     CycleValue(c.0.max(d.0) + 1).min(MAX)
@@ -31,7 +31,7 @@ fn query_b(db: &dyn KnobsDatabase) -> CycleValue {
 
 // Query C: Creates a cycle back to A
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_c(db: &KnobsDatabase) -> CycleValue {
     let a = query_a(db);
     // Also depends on E to create more complex cycle structure
     let e = query_e(db);
@@ -40,14 +40,14 @@ fn query_c(db: &dyn KnobsDatabase) -> CycleValue {
 
 // Query D: Part of a separate cycle with E
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_d(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_d(db: &KnobsDatabase) -> CycleValue {
     let e = query_e(db);
     CycleValue(e.0 + 1).min(MAX)
 }
 
 // Query E: Depends back on D and F
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_e(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_e(db: &KnobsDatabase) -> CycleValue {
     let d = query_d(db);
     let f = query_f(db);
     CycleValue(d.0.max(f.0) + 1).min(MAX)
@@ -55,7 +55,7 @@ fn query_e(db: &dyn KnobsDatabase) -> CycleValue {
 
 // Query F: Creates another cycle that might have different iteration count
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_f(db: &dyn KnobsDatabase) -> CycleValue {
+fn query_f(db: &KnobsDatabase) -> CycleValue {
     // Create a cycle that depends on earlier queries
     let b = query_b(db);
     let e = query_e(db);
@@ -63,7 +63,7 @@ fn query_f(db: &dyn KnobsDatabase) -> CycleValue {
 }
 
 fn initial(
-    _db: &dyn KnobsDatabase,
+    _db: &KnobsDatabase,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {
@@ -74,7 +74,7 @@ fn initial(
 fn test_iteration_mismatch() {
     crate::sync::check(|| {
         tracing::debug!("Starting new run");
-        let db_t1 = Knobs::default();
+        let db_t1 = KnobsDatabase::default();
         let db_t2 = db_t1.clone();
         let db_t3 = db_t1.clone();
         let db_t4 = db_t1.clone();

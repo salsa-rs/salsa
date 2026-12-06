@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::LogDatabase;
+use common::HasLogger;
 use salsa::Setter;
 
 #[salsa::input]
@@ -16,7 +16,7 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, input: Input| input.initial(db))]
-fn choose(db: &dyn LogDatabase, input: Input) -> u32 {
+fn choose(db: &HasLogger, input: Input) -> u32 {
     if choose(db, input) == 0 {
         value(db, input);
     }
@@ -24,7 +24,7 @@ fn choose(db: &dyn LogDatabase, input: Input) -> u32 {
 }
 
 #[salsa::tracked(returns(copy), cycle_result = |_, _, _: Input| 0)]
-fn value(db: &dyn LogDatabase, input: Input) -> u32 {
+fn value(db: &HasLogger, input: Input) -> u32 {
     db.push_log("value".to_owned());
     if choose(db, input) == 0 {
         input.payload(db)

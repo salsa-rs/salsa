@@ -8,8 +8,7 @@ struct MyInput {
     field: u32,
 }
 
-#[salsa::db]
-trait Db: salsa::Database {
+trait Db {
     /// Untracked database state. Reading this inside a tracked query is a footgun.
     fn extra(&self) -> u32;
 }
@@ -17,14 +16,10 @@ trait Db: salsa::Database {
 #[salsa::db]
 #[derive(Default, Clone)]
 struct ExtraFieldDatabase {
-    storage: salsa::Storage<Self>,
+    storage: salsa::Storage,
     extra: u32,
 }
 
-#[salsa::db]
-impl salsa::Database for ExtraFieldDatabase {}
-
-#[salsa::db]
 impl Db for ExtraFieldDatabase {
     fn extra(&self) -> u32 {
         self.extra
@@ -38,17 +33,17 @@ impl ExtraFieldDatabase {
 }
 
 #[salsa::tracked(returns(copy))]
-fn dep_a_db(db: &dyn Db, input: MyInput) -> u32 {
+fn dep_a_db(db: &ExtraFieldDatabase, input: MyInput) -> u32 {
     input.field(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn dep_b_db(db: &dyn Db, input: MyInput) -> u32 {
+fn dep_b_db(db: &ExtraFieldDatabase, input: MyInput) -> u32 {
     input.field(db)
 }
 
 #[salsa::tracked(returns(copy))]
-fn db_field_branch_query(db: &dyn Db, a: MyInput, b: MyInput) -> u32 {
+fn db_field_branch_query(db: &ExtraFieldDatabase, a: MyInput, b: MyInput) -> u32 {
     if db.extra() == 0 {
         dep_a_db(db, a)
     } else {

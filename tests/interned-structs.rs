@@ -105,7 +105,7 @@ struct InternedOverGeneric {
 }
 
 #[salsa::tracked(returns(clone))]
-fn intern_stuff(db: &dyn salsa::Database) -> String {
+fn intern_stuff(db: &salsa::Storage) -> String {
     let s1 = InternedString::new(db, "Hello, ".to_string());
     let s2 = InternedString::new(db, "World, ");
     let s3 = InternedPair::new(db, (s1, s2));
@@ -115,7 +115,7 @@ fn intern_stuff(db: &dyn salsa::Database) -> String {
 
 #[test]
 fn execute() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     expect![[r#"
         "InternedPair { data: (InternedString { data: \"Hello, \" }, InternedString { data: \"World, \" }) }"
     "#]].assert_debug_eq(&intern_stuff(&db));
@@ -123,7 +123,7 @@ fn execute() {
 
 #[test]
 fn interning_returns_equal_keys_for_equal_data() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let s1 = InternedString::new(&db, "Hello, ".to_string());
     let s2 = InternedString::new(&db, "World, ".to_string());
     let s1_2 = InternedString::new(&db, "Hello, ");
@@ -133,7 +133,7 @@ fn interning_returns_equal_keys_for_equal_data() {
 }
 #[test]
 fn interning_returns_equal_keys_for_equal_data_multi_field() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let s1 = InternedTwoFields::new(&db, "Hello, ".to_string(), "World");
     let s2 = InternedTwoFields::new(&db, "World, ", "Hello".to_string());
     let s1_2 = InternedTwoFields::new(&db, "Hello, ", "World");
@@ -148,7 +148,7 @@ fn interning_returns_equal_keys_for_equal_data_multi_field() {
 
 #[test]
 fn interning_boxed() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     assert_eq!(
         InternedBoxed::new(&db, "Hello"),
@@ -158,9 +158,9 @@ fn interning_boxed() {
 
 #[test]
 fn interned_structs_have_public_ingredients() {
-    use salsa::plumbing::{AsId, ZalsaDatabase};
+    use salsa::plumbing::AsId;
 
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let s = InternedString::new(&db, String::from("Hello, world!"));
     let underlying_id = s.0;
 
@@ -170,7 +170,7 @@ fn interned_structs_have_public_ingredients() {
 
 #[test]
 fn interning_vec() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let s1 = InternedVec::new(&db, ["Hello, ".to_string(), "World".to_string()].as_slice());
     let s2 = InternedVec::new(&db, ["Hello, ", "World"].as_slice());
     let s3 = InternedVec::new(&db, vec!["Hello, ".to_string(), "World".to_string()]);
@@ -189,7 +189,7 @@ fn interning_vec() {
 
 #[test]
 fn interning_path_buf() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let s1 = InternedPathBuf::new(&db, PathBuf::from("test_path".to_string()));
     let s2 = InternedPathBuf::new(&db, Path::new("test_path"));
     let s3 = InternedPathBuf::new(&db, Path::new("test_path/"));
@@ -201,7 +201,7 @@ fn interning_path_buf() {
 
 #[test]
 fn interning_without_lifetimes() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let s1 = InternedStringNoLifetime::new(&db, "Hello, ".to_string());
     let s2 = InternedStringNoLifetime::new(&db, "World, ".to_string());
@@ -213,7 +213,7 @@ fn interning_without_lifetimes() {
 
 #[test]
 fn interning_with_custom_ids() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let s1 = InternedStringWithCustomId::new(&db, "Hello, ".to_string());
     let s2 = InternedStringWithCustomId::new(&db, "World, ".to_string());
@@ -232,7 +232,7 @@ fn interning_with_packed_handles() {
     assert_eq!(align_of::<PackedString<'_>>(), 1);
     assert_eq!(std::mem::offset_of!(Tagged<'_>, 1), 1);
 
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let tagged = Tagged(0, PackedString::new(&db, "hello"));
     assert_eq!(tagged.1, PackedString::new(&db, "hello"));
     assert_eq!(tagged.1.data(&db), "hello");
@@ -243,7 +243,7 @@ fn interning_with_packed_handles() {
 
 #[test]
 fn interning_with_custom_ids_and_no_lifetime() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let s1 = InternedStringWithCustomIdAndNoLifetime::new(&db, "Hello, ".to_string());
     let s2 = InternedStringWithCustomIdAndNoLifetime::new(&db, "World, ".to_string());
@@ -255,7 +255,7 @@ fn interning_with_custom_ids_and_no_lifetime() {
 
 #[test]
 fn interning_reference() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let s1 = InternedFoo::new(&db, Foo);
     let s2 = InternedFoo::new(&db, &Foo);
@@ -264,7 +264,7 @@ fn interning_reference() {
 
 #[test]
 fn interned_generic() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let s1 = InternedOverGeneric::new(&db, Generic("test".to_string()));
     let s2 = InternedOverGeneric::new(&db, Generic("test".to_string()));
@@ -273,7 +273,7 @@ fn interned_generic() {
 
 #[test]
 fn interning_boxed_slice_with_cow() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     // Create an interned boxed slice using a boxed slice directly.
     let boxed: Box<[String]> = vec!["Hello".to_string(), "World".to_string()].into();
@@ -299,7 +299,7 @@ fn interning_boxed_slice_with_cow() {
 
 #[test]
 fn interning_string_with_cow() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     // Create an interned string using a String directly.
     let s1 = InternedString::new(&db, "Hello".to_string());
@@ -322,7 +322,7 @@ fn interning_string_with_cow() {
 
 #[test]
 fn interning_pathbuf_with_cow() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     // Create an interned path using a PathBuf directly.
     let s1 = InternedPathBuf::new(&db, PathBuf::from("test_path"));
@@ -345,7 +345,7 @@ fn interning_pathbuf_with_cow() {
 
 #[test]
 fn interning_vec_with_cow() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     // Create an interned vec using a Vec directly.
     let s1 = InternedVec::new(&db, vec!["Hello".to_string(), "World".to_string()]);
@@ -376,7 +376,7 @@ struct InternedCompactString<'db> {
 #[cfg(feature = "compact_str")]
 #[test]
 fn interning_compact_string_with_cow() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     // Create an interned compact string using a CompactString directly.
     let s1 = InternedCompactString::new(&db, compact_str::CompactString::new("Hello"));
@@ -406,7 +406,7 @@ struct InternedTriompheArc<'db> {
 #[cfg(feature = "triomphe")]
 #[test]
 fn interning_triomphe_arc_with_str() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
 
     let borrowed = InternedTriompheArc::new(&db, "Hello");
     let owned = InternedTriompheArc::new(&db, triomphe::Arc::<str>::from("Hello"));

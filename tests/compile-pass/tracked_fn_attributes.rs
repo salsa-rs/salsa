@@ -16,7 +16,7 @@ pub use input::Input;
 #[deprecated(note = "old query")]
 #[salsa::tracked(returns(copy))]
 #[allow(unused_variables)]
-pub fn before(_db: &dyn salsa::Database) -> u32 {
+pub fn before(_db: &salsa::Storage) -> u32 {
     let unused = 0;
     1
 }
@@ -25,7 +25,7 @@ pub fn before(_db: &dyn salsa::Database) -> u32 {
 #[salsa::tracked(returns(copy))]
 #[must_use = "use the query result"]
 #[deprecated(note = "old query")]
-pub fn after(_db: &dyn salsa::Database) -> u32 {
+pub fn after(_db: &salsa::Storage) -> u32 {
     2
 }
 
@@ -35,7 +35,7 @@ impl Input {
     #[must_use = "use the method result"]
     #[deprecated(note = "old method")]
     #[salsa::tracked(returns(copy))]
-    pub fn before(self, _db: &dyn salsa::Database) -> u32 {
+    pub fn before(self, _db: &salsa::Storage) -> u32 {
         3
     }
 
@@ -43,7 +43,7 @@ impl Input {
     #[salsa::tracked(returns(copy))]
     #[must_use = "use the method result"]
     #[deprecated(note = "old method")]
-    pub fn after(self, _db: &dyn salsa::Database) -> u32 {
+    pub fn after(self, _db: &salsa::Storage) -> u32 {
         4
     }
 
@@ -55,7 +55,7 @@ impl Input {
         cfg_attr(all(), deprecated(note = "old associated function")),
         allow(unused_variables)
     )]
-    pub fn associated(_db: &dyn salsa::Database) -> u32 {
+    pub fn associated(_db: &salsa::Storage) -> u32 {
         let unused = 0;
         5
     }
@@ -63,7 +63,7 @@ impl Input {
 
 #[allow(deprecated)]
 fn main() {
-    let db = salsa::DatabaseImpl::new();
+    let db = salsa::Storage::default();
     let input = Input::new(&db);
     assert_eq!(before(&db), 1);
     assert_eq!(after(&db), 2);

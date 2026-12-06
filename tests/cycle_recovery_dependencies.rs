@@ -7,8 +7,6 @@
 use expect_test::expect;
 use salsa::Setter as _;
 
-use crate::common::LogDatabase;
-
 mod common;
 
 #[salsa::input]
@@ -18,18 +16,18 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy))]
-fn entry(db: &dyn salsa::Database, input: Input) -> u32 {
+fn entry(db: &salsa::Storage, input: Input) -> u32 {
     query(db, input)
 }
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=cycle_initial)]
-fn query(db: &dyn salsa::Database, input: Input) -> u32 {
+fn query(db: &salsa::Storage, input: Input) -> u32 {
     let val = query(db, input);
     if val < 5 { val + 1 } else { val }
 }
 
 fn cycle_initial(
-    _db: &dyn salsa::Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&u32>,
     _input: Input,
@@ -38,7 +36,7 @@ fn cycle_initial(
 }
 
 fn cycle_fn(
-    db: &dyn salsa::Database,
+    db: &salsa::Storage,
     _cycle: &salsa::Cycle,
     _last_provisional_value: &u32,
     value: u32,

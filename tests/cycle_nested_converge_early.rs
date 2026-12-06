@@ -2,7 +2,7 @@
 
 //! A nested cycle where the inner cycle (`query_b`) stops depending on the outer cycle (`query_a`) after one iteration.
 
-use crate::common::{ExecuteValidateLoggerDatabase, LogDatabase};
+use crate::common::ExecuteValidateLoggerDatabase;
 use expect_test::expect;
 
 mod common;
@@ -22,7 +22,7 @@ const MIN: CycleValue = CycleValue(0);
 const MAX: CycleValue = CycleValue(3);
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_a(db: &dyn salsa::Database) -> CycleValue {
+fn query_a(db: &salsa::Storage) -> CycleValue {
     let b = query_b(db);
     let c = query_d(db);
 
@@ -30,7 +30,7 @@ fn query_a(db: &dyn salsa::Database) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_b(db: &dyn salsa::Database) -> CycleValue {
+fn query_b(db: &salsa::Storage) -> CycleValue {
     let c_value = query_c(db);
 
     if c_value == CycleValue(0) {
@@ -41,7 +41,7 @@ fn query_b(db: &dyn salsa::Database) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_c(db: &dyn salsa::Database) -> CycleValue {
+fn query_c(db: &salsa::Storage) -> CycleValue {
     let b_value = query_b(db);
 
     if b_value == CycleValue(0) {
@@ -52,7 +52,7 @@ fn query_c(db: &dyn salsa::Database) -> CycleValue {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
-fn query_d(db: &dyn salsa::Database) -> CycleValue {
+fn query_d(db: &salsa::Storage) -> CycleValue {
     let a_value = query_a(db);
 
     if a_value == CycleValue(0) {
@@ -63,7 +63,7 @@ fn query_d(db: &dyn salsa::Database) -> CycleValue {
 }
 
 fn initial(
-    _db: &dyn salsa::Database,
+    _db: &salsa::Storage,
     _id: salsa::Id,
     _last_provisional_value: Option<&CycleValue>,
 ) -> CycleValue {

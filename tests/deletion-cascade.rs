@@ -5,7 +5,7 @@
 //! * when we delete memoized data, also delete outputs from that data
 
 mod common;
-use common::LogDatabase;
+use common::HasLogger;
 use expect_test::expect;
 use salsa::Setter;
 use test_log::test;
@@ -17,7 +17,7 @@ struct MyInput {
 }
 
 #[salsa::tracked(returns(copy))]
-fn final_result(db: &dyn LogDatabase, input: MyInput) -> u32 {
+fn final_result(db: &HasLogger, input: MyInput) -> u32 {
     db.push_log(format!("final_result({input:?})"));
     let mut sum = 0;
     for tracked_struct in create_tracked_structs(db, input) {
@@ -33,7 +33,7 @@ struct MyTracked<'db> {
 }
 
 #[salsa::tracked(returns(clone))]
-fn create_tracked_structs(db: &dyn LogDatabase, input: MyInput) -> Vec<MyTracked<'_>> {
+fn create_tracked_structs(db: &HasLogger, input: MyInput) -> Vec<MyTracked<'_>> {
     db.push_log(format!("intermediate_result({input:?})"));
     (0..input.field(db))
         .map(|i| MyTracked::new(db, i))
@@ -41,13 +41,13 @@ fn create_tracked_structs(db: &dyn LogDatabase, input: MyInput) -> Vec<MyTracked
 }
 
 #[salsa::tracked(returns(copy))]
-fn contribution_from_struct<'db>(db: &'db dyn LogDatabase, tracked: MyTracked<'db>) -> u32 {
+fn contribution_from_struct<'db>(db: &'db HasLogger, tracked: MyTracked<'db>) -> u32 {
     let m = MyTracked::new(db, tracked.field(db));
     copy_field(db, m) * 2
 }
 
 #[salsa::tracked(returns(copy))]
-fn copy_field<'db>(db: &'db dyn LogDatabase, tracked: MyTracked<'db>) -> u32 {
+fn copy_field<'db>(db: &'db HasLogger, tracked: MyTracked<'db>) -> u32 {
     tracked.field(db)
 }
 

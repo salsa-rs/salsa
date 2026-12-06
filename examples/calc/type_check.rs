@@ -4,13 +4,14 @@ use salsa::Accumulator;
 #[cfg(test)]
 use test_log::test;
 
-use crate::ir::{
-    Diagnostic, Expression, Function, FunctionId, Program, Span, StatementData, VariableId,
+use crate::{
+    CalcStorage,
+    ir::{Diagnostic, Expression, Function, FunctionId, Program, Span, StatementData, VariableId},
 };
 
 // ANCHOR: parse_statements
 #[salsa::tracked(returns(copy))]
-pub fn type_check_program<'db>(db: &'db dyn crate::Db, program: Program<'db>) {
+pub fn type_check_program<'db>(db: &'db CalcStorage, program: Program<'db>) {
     for statement in program.statements(db) {
         match &statement.data {
             StatementData::Function(f) => type_check_function(db, *f, program),
@@ -21,7 +22,7 @@ pub fn type_check_program<'db>(db: &'db dyn crate::Db, program: Program<'db>) {
 
 #[salsa::tracked(returns(copy))]
 pub fn type_check_function<'db>(
-    db: &'db dyn crate::Db,
+    db: &'db CalcStorage,
     function: Function<'db>,
     program: Program<'db>,
 ) {
@@ -30,7 +31,7 @@ pub fn type_check_function<'db>(
 
 #[salsa::tracked(returns(copy))]
 pub fn find_function<'db>(
-    db: &'db dyn crate::Db,
+    db: &'db CalcStorage,
     program: Program<'db>,
     name: FunctionId<'db>,
 ) -> Option<Function<'db>> {
@@ -45,14 +46,14 @@ pub fn find_function<'db>(
 }
 
 struct CheckExpression<'input, 'db> {
-    db: &'db dyn crate::Db,
+    db: &'db CalcStorage,
     program: Program<'db>,
     names_in_scope: &'input [VariableId<'db>],
 }
 
 impl<'input, 'db> CheckExpression<'input, 'db> {
     pub fn new(
-        db: &'db dyn crate::Db,
+        db: &'db CalcStorage,
         program: Program<'db>,
         names_in_scope: &'input [VariableId<'db>],
     ) -> Self {
@@ -111,14 +112,13 @@ fn check_string(
     expected_diagnostics: expect_test::Expect,
     edits: &[(&str, expect_test::Expect)],
 ) {
-    use salsa::{Database, Setter};
+    use salsa::Setter;
 
-    use crate::db::CalcDatabaseImpl;
     use crate::ir::SourceProgram;
     use crate::parser::parse_statements;
 
     // Create the database
-    let mut db = CalcDatabaseImpl::default();
+    let mut db = &mut CalcStorage::default();
     db.enable_logging();
 
     // Create the source program
@@ -128,7 +128,7 @@ fn check_string(
     let program = parse_statements(&db, source_program);
 
     // Read out any diagnostics
-    db.attach(|db| {
+    db.attach(|_| {
         let rendered_diagnostics: String =
             type_check_program::accumulated::<Diagnostic>(db, program)
                 .into_iter()
@@ -144,7 +144,7 @@ fn check_string(
             .set_text(&mut db)
             .to(new_source_text.to_string());
 
-        db.attach(|db| {
+        db.attach(|_| {
             let program = parse_statements(db, source_program);
             expected_diagnostics
                 .assert_debug_eq(&type_check_program::accumulated::<Diagnostic>(db, program));

@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::LogDatabase;
+use common::HasLogger;
 use expect_test::expect;
 use salsa::Setter as _;
 
@@ -13,7 +13,7 @@ struct Input {
 }
 
 #[salsa::tracked(returns(copy), no_eq)]
-fn abs_float(db: &dyn LogDatabase, input: Input) -> f32 {
+fn abs_float(db: &HasLogger, input: Input) -> f32 {
     let number = input.number(db);
 
     db.push_log(format!("abs_float({number})"));
@@ -21,7 +21,7 @@ fn abs_float(db: &dyn LogDatabase, input: Input) -> f32 {
 }
 
 #[salsa::tracked(returns(copy))]
-fn derived(db: &dyn LogDatabase, input: Input) -> u32 {
+fn derived(db: &HasLogger, input: Input) -> u32 {
     let x = abs_float(db, input);
     db.push_log("derived".to_string());
 

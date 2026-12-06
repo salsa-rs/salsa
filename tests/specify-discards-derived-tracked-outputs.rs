@@ -3,11 +3,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use salsa::{Database, EventKind, Setter, Storage};
+use salsa::{EventKind, Setter, Storage};
 
 #[salsa::db]
 struct EventDatabase {
-    storage: Storage<Self>,
+    storage: Storage,
     will_discard: Arc<AtomicUsize>,
     did_discard: Arc<AtomicUsize>,
 }
@@ -36,9 +36,6 @@ impl Default for EventDatabase {
     }
 }
 
-#[salsa::db]
-impl Database for EventDatabase {}
-
 #[salsa::tracked]
 struct Owner<'db> {
     #[returns(copy)]
@@ -58,12 +55,12 @@ struct Child<'db> {
 }
 
 #[salsa::tracked(returns(copy), specify)]
-fn overridable<'db>(db: &'db dyn Database, owner: Owner<'db>) -> Child<'db> {
+fn overridable<'db>(db: &'db salsa::Storage, owner: Owner<'db>) -> Child<'db> {
     Child::new(db, owner.value(db) + 10)
 }
 
 #[salsa::tracked(returns(copy))]
-fn specify_over_derived_memo(db: &dyn Database, input: Input) -> Child<'_> {
+fn specify_over_derived_memo(db: &salsa::Storage, input: Input) -> Child<'_> {
     let owner = Owner::new(db, 1);
     if input.specify(db) {
         let replacement = Child::new(db, 99);

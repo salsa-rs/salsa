@@ -1,13 +1,13 @@
 error[E0277]: `NotSalsaValue<'db>` doesn't implement `SalsaValue`
-  --> tests/compile-fail/tracked_fn_return_not_salsa_value.rs:14:58
+  --> tests/compile-fail/tracked_fn_return_not_salsa_value.rs:12:66
    |
-14 | fn tracked_fn<'db>(_db: &'db dyn Db, _input: MyInput) -> NotSalsaValue<'db> {
-   |                                                          ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
+12 | fn tracked_fn<'db>(_db: &'db salsa::Storage, _input: MyInput) -> NotSalsaValue<'db> {
+   |                                                                  ^^^^^^^^^^^^^^^^^^ unsatisfied trait bound
    |
 help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
-  --> tests/compile-fail/tracked_fn_return_not_salsa_value.rs:11:1
+  --> tests/compile-fail/tracked_fn_return_not_salsa_value.rs:9:1
    |
-11 | struct NotSalsaValue<'db>(PhantomData<fn() -> &'db ()>);
+ 9 | struct NotSalsaValue<'db>(PhantomData<fn() -> &'db ()>);
    | ^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: add `#[derive(salsa::SalsaValue)]` to `NotSalsaValue<'db>`
    = help: the following other types implement trait `SalsaValue`:

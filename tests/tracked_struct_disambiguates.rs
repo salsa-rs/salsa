@@ -51,10 +51,7 @@ impl Hash for DumbHashable {
     }
 }
 
-fn alternate(
-    db: &dyn salsa::Database,
-    input: MyInput,
-) -> Either<TrackedStruct<'_>, TrackedStruct2<'_>> {
+fn alternate(db: &salsa::Storage, input: MyInput) -> Either<TrackedStruct<'_>, TrackedStruct2<'_>> {
     if input.field(db) % 2 == 0 {
         Either::Left(TrackedStruct::new(
             db,
@@ -74,7 +71,7 @@ fn alternate(
 
 #[salsa::tracked(returns(clone))]
 fn batch(
-    db: &dyn salsa::Database,
+    db: &salsa::Storage,
     inputs: MyInputs,
 ) -> Vec<Either<TrackedStruct<'_>, TrackedStruct2<'_>>> {
     inputs
@@ -86,7 +83,7 @@ fn batch(
 
 #[test]
 fn execute() {
-    let mut db = salsa::DatabaseImpl::new();
+    let mut db = salsa::Storage::default();
     let inputs = MyInputs::new(
         &db,
         (0..64).into_iter().map(|i| MyInput::new(&db, i)).collect(),

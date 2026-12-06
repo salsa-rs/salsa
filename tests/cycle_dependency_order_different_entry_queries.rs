@@ -1,18 +1,18 @@
 #![cfg(all(feature = "inventory", feature = "accumulator"))]
 
-use crate::common::{ExecuteValidateLoggerDatabase, LogDatabase};
+use crate::common::ExecuteValidateLoggerDatabase;
 use expect_test::expect;
-use salsa::{Database, Durability};
+use salsa::Durability;
 
 mod common;
 
 #[salsa::tracked(returns(copy), cycle_initial=a_cycle_initial)]
-fn query_a(db: &dyn Database) {
+fn query_a(db: &salsa::Storage) {
     let b = query_b(db);
     query_d(db, b);
 }
 
-fn a_cycle_initial(_db: &dyn Database, _id: salsa::Id, _last_provisional_value: Option<&()>) {}
+fn a_cycle_initial(_db: &salsa::Storage, _id: salsa::Id, _last_provisional_value: Option<&()>) {}
 
 #[salsa::interned]
 struct Interned {
@@ -27,7 +27,7 @@ struct StableInput {
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=|db, _, _| Interned::new(db, 0))]
-fn query_b(db: &dyn Database) -> Interned<'_> {
+fn query_b(db: &salsa::Storage) -> Interned<'_> {
     query_c(db);
     // Keep this value reusable so the test still covers validation ordering.
     db.report_untracked_read();
@@ -35,12 +35,12 @@ fn query_b(db: &dyn Database) -> Interned<'_> {
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_c(db: &dyn Database) {
+fn query_c(db: &salsa::Storage) {
     query_a(db);
 }
 
 #[salsa::tracked(returns(copy))]
-fn query_d<'db>(db: &'db dyn Database, _i: Interned<'db>) {
+fn query_d<'db>(db: &'db salsa::Storage, _i: Interned<'db>) {
     StableInput::get(db).value(db);
 }
 
