@@ -434,18 +434,29 @@ impl ZalsaLocal {
     pub(crate) fn identify_tracked_struct(
         &self,
         key: IdentityHash,
+        field_count: usize,
+        current_revision: Revision,
     ) -> (Stamp, Identity, Option<Id>) {
         self.with_active_query_mut(|query| {
+            let stamp = if field_count == 0 {
+                query.stamp()
+            } else {
+                query.tracked_output_stamp(current_revision)
+            };
             let identity = Identity::new(key, query.disambiguate(key));
             let existing_id = query.tracked_struct_ids_mut().reuse(&identity);
-            (query.stamp(), identity, existing_id)
+            if let Some(id) = existing_id {
+                query.record_local_fields(identity, id, field_count);
+            }
+            (stamp, identity, existing_id)
         })
         .expect("cannot create a tracked struct disambiguator outside of a tracked function")
     }
 
     #[track_caller]
-    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id) {
+    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id, field_count: usize) {
         self.with_active_query_mut(|query| {
+            query.record_local_fields(identity, id, field_count);
             query.tracked_struct_ids_mut().insert(identity, id);
         })
         .expect("cannot store a tracked struct ID outside of a tracked function");
@@ -2166,12 +2177,17 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Initialize the tracked struct ids with the values from the prior execution.
-    pub(crate) fn seed_tracked_struct_ids(&self, tracked_struct_ids: &[(Identity, Id)]) {
+    pub(crate) fn seed_tracked_struct_ids(
+        &self,
+        tracked_struct_ids: &[(Identity, Id)],
+        from_cycle: bool,
+    ) {
         if tracked_struct_ids.is_empty() {
             return;
         }
 
         self.with_frame_mut(|frame| {
+            frame.reusing_cycle_outputs |= from_cycle;
             frame.tracked_struct_ids_mut().seed(tracked_struct_ids);
         })
     }

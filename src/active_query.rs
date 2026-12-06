@@ -1,4 +1,4 @@
-use crate::cycle::step::{ReadKind, Reads, Step};
+use crate::cycle::step::{FieldReads, ReadKind, Reads, Step};
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -38,6 +38,8 @@ pub(crate) struct ActiveQuery {
     /// * accumulators pushed to
     input_outputs: FxIndexSet<QueryEdge>,
     reads: Reads,
+    fields: ProvisionalFields,
+    pub(crate) reusing_cycle_outputs: bool,
 
     /// True if there was an untracked read.
     untracked_read: bool,
@@ -69,6 +71,36 @@ pub(crate) struct ActiveQuery {
     cycle_heads: CycleHeads,
 }
 
+#[derive(Debug, Default)]
+struct ProvisionalFields {
+    reads: FieldReads,
+    local_fields: Option<(Id, ops::Range<crate::IngredientIndex>)>,
+}
+impl ProvisionalFields {
+    fn local_field(&self, key: DatabaseKeyIndex) -> bool {
+        self.local_fields.as_ref().is_some_and(|(id, fields)| {
+            key.key_index() == *id && fields.contains(&key.ingredient_index())
+        })
+    }
+
+    /// A projection of our own output has no independent inputs. Its
+    /// value follows from the reads that produced the fields. Checking
+    /// this here costs at most one comparison per field of the struct,
+    /// since inputs are distinct and the first nonlocal input stops us.
+    fn is_local_projection(&self, revisions: &crate::zalsa_local::QueryRevisions) -> bool {
+        let crate::zalsa_local::QueryOriginRef::Derived(edges) = revisions.origin() else {
+            return false;
+        };
+        self.local_fields.is_some()
+            && revisions.executions().is_none()
+            && revisions.tracked_struct_ids().is_empty()
+            && edges.iter().all(|edge| {
+                edge.kind() == crate::zalsa_local::QueryEdgeKind::Input
+                    && self.local_field(edge.key())
+            })
+    }
+}
+
 impl ActiveQuery {
     pub(super) fn seed_iteration(
         &mut self,
@@ -93,6 +125,33 @@ impl ActiveQuery {
             .mark_all_active(active_tracked_ids.iter().copied());
         self.disambiguator_map
             .seed(active_tracked_ids.iter().map(|(id, _)| id));
+    }
+
+    pub(crate) fn tracked_output_stamp(&mut self, now: Revision) -> Stamp {
+        let mut stamp = self.stamp();
+        if !self.cycle_heads.is_empty() {
+            // A different entry can supply a different provisional value at
+            // this point. Replaying a later query keyed by the output would
+            // read-lock its old slot before its creator can update the fields.
+            self.fields.reads = self.fields.reads.max(FieldReads::Exposed);
+            // The seed can omit reads that lower durability in later rounds.
+            stamp.durability = Durability::MIN;
+            stamp.changed_at = now;
+        } else if self.reusing_cycle_outputs {
+            // A previous round can have stored a different field value for
+            // this identity even when the new inputs were all backdated.
+            // update_fields stamps only the fields that actually change.
+            stamp.changed_at = now;
+        }
+        stamp
+    }
+
+    pub(crate) fn record_local_fields(&mut self, identity: Identity, id: Id, count: usize) {
+        if count > 0 && self.fields.reads != FieldReads::None {
+            let ingredient = identity.ingredient_index();
+            self.fields.local_fields =
+                Some((id, ingredient.successor(0)..ingredient.successor(count)));
+        }
     }
 
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -127,7 +186,15 @@ impl ActiveQuery {
         if !cycle_heads.is_empty() {
             self.add_step_read(revisions, kind);
         } else if record_input {
-            self.input_outputs.insert(QueryEdge::input(input));
+            if self.fields.reads != FieldReads::None {
+                // Replaying a more complex call could read-lock the
+                // provisional output before its creator runs again.
+                if !self.fields.is_local_projection(revisions) {
+                    self.fields.reads = FieldReads::RequiresExecution;
+                }
+            } else {
+                self.input_outputs.insert(QueryEdge::input(input));
+            }
         }
 
         self.cycle_heads.extend(cycle_heads);
@@ -146,6 +213,9 @@ impl ActiveQuery {
         self.durability = self.durability.min(durability);
         self.add_changed_at(revision);
 
+        if self.fields.local_field(input) {
+            return;
+        }
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
             self.input_outputs.insert(QueryEdge::input(input));
         }
@@ -171,6 +241,7 @@ impl ActiveQuery {
     fn add_step_read(&mut self, revisions: &QueryRevisions, kind: ReadKind) {
         if let Some(run) = revisions.executions() {
             let step = &run.step;
+            self.fields.reads = self.fields.reads.max(step.field_reads);
             self.reads.push(self.input_outputs.len(), step, kind);
             self.untracked_read |= step.untracked();
         } else {
@@ -220,6 +291,8 @@ impl ActiveQuery {
             changed_at: Revision::start(),
             input_outputs: FxIndexSet::default(),
             reads: Reads::default(),
+            fields: ProvisionalFields::default(),
+            reusing_cycle_outputs: false,
             untracked_read: false,
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
@@ -243,6 +316,8 @@ impl ActiveQuery {
             changed_at,
             ref mut input_outputs,
             ref mut reads,
+            ref fields,
+            reusing_cycle_outputs: _,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
@@ -279,7 +354,13 @@ impl ActiveQuery {
                 OriginAndExtra::derived(edges, Default::default())
             };
             let panic_only = !cycle_query && !verified_final;
-            let step = Step::new(direct, std::mem::take(reads), durability, panic_only);
+            let step = Step::new(
+                direct,
+                std::mem::take(reads),
+                durability,
+                panic_only,
+                fields.reads,
+            );
             OriginAndExtra::from_step(step, extra)
         } else if untracked_read {
             OriginAndExtra::derived_untracked(edges, extra)
@@ -307,6 +388,8 @@ impl ActiveQuery {
             changed_at: _,
             input_outputs,
             reads,
+            fields: _,
+            reusing_cycle_outputs: _,
             untracked_read: _,
             disambiguator_map,
             tracked_struct_ids,
@@ -332,6 +415,8 @@ impl ActiveQuery {
             changed_at,
             input_outputs,
             reads,
+            fields: _,
+            reusing_cycle_outputs: _,
             untracked_read,
             disambiguator_map,
             tracked_struct_ids,
@@ -345,6 +430,8 @@ impl ActiveQuery {
         *durability = Durability::MAX;
         *changed_at = Revision::start();
         *untracked_read = false;
+        self.fields = ProvisionalFields::default();
+        self.reusing_cycle_outputs = false;
         debug_assert!(reads.is_empty());
         debug_assert!(
             input_outputs.is_empty(),

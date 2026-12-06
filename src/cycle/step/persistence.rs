@@ -71,6 +71,8 @@ struct SavedStep {
     links: Vec<(u32, Id)>,
     durability: Durability,
     panic_only_member: bool,
+    #[serde(default)]
+    field_reads: super::FieldReads,
 }
 
 impl Registry {
@@ -114,6 +116,7 @@ impl Registry {
                 links,
                 durability: step.durability,
                 panic_only_member: step.panic_only_member,
+                field_reads: step.field_reads,
             });
         }
         self.saved[&Arc::as_ptr(start)]
@@ -151,6 +154,7 @@ impl Registry {
                 reads,
                 saved.durability,
                 saved.panic_only_member,
+                saved.field_reads,
             ));
         }
         Ok(())
