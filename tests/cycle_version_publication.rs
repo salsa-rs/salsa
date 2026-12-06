@@ -338,3 +338,53 @@ mod reentered_head {
         assert!(outer(&db, input));
     }
 }
+
+mod tracked_output {
+    use salsa::{Database, DatabaseImpl, Setter};
+
+    #[salsa::input]
+    struct Node {
+        #[returns(copy)]
+        seed: bool,
+        #[returns(ref)]
+        edges: Vec<Node>,
+    }
+
+    #[salsa::tracked]
+    struct Report<'db> {
+        #[tracked]
+        #[returns(copy)]
+        reachable: bool,
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn read(db: &dyn Database, report: Report<'_>) -> bool {
+        report.reachable(db)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn reaches_seed(db: &dyn Database, node: Node) -> bool {
+        let mut reachable = node.seed(db);
+        for &next in node.edges(db) {
+            reachable |= reaches_seed(db, next);
+        }
+        read(db, Report::new(db, reachable))
+    }
+
+    #[test]
+    fn changes_first_round_output_after_removing_back_edge() {
+        let mut db = DatabaseImpl::new();
+        let [a, b, c, d] = [true, false, false, false].map(|seed| Node::new(&db, seed, vec![]));
+        a.set_edges(&mut db).to(vec![b, d]);
+        b.set_edges(&mut db).to(vec![d]);
+        c.set_edges(&mut db).to(vec![b, d]);
+        d.set_edges(&mut db).to(vec![a, c]);
+
+        assert!(reaches_seed(&db, a));
+        d.set_edges(&mut db).to(vec![a]);
+        // C still reaches A via D. On the first round before the edit, C
+        // reported false from provisional reads. Reusing that report's ID
+        // with backdated neighbors must not reuse its cached field read.
+        assert!(reaches_seed(&db, c));
+    }
+}

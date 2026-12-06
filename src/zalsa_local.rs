@@ -1894,6 +1894,10 @@ impl<'me> ActiveQueryGuard<'me> {
         })
     }
 
+    pub(crate) fn seed_changed_at(&self, revision: Revision) {
+        self.with_frame_mut(|frame| frame.add_changed_at(revision));
+    }
+
     /// Initialize the tracked struct ids with the values from the prior execution.
     pub(crate) fn seed_tracked_struct_ids(&self, tracked_struct_ids: &[(Identity, Id)]) {
         if tracked_struct_ids.is_empty() {

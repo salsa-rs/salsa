@@ -104,9 +104,6 @@ where
             // "backdate" its `changed_at` revision to be the same as the
             // old value.
             if !versioned {
-                if old_memo.header.revisions.publication().is_some() {
-                    completed_query.revisions.changed_at = zalsa.current_revision();
-                }
                 self.backdate_if_appropriate(
                     old_memo,
                     database_key_index,
@@ -342,6 +339,13 @@ where
         active_query.zalsa = Some(zalsa);
         if let Some((old_header, private)) = opt_old_header {
             old_header.seed_active_query(&active_query, private);
+            // A committed member may have read a private execution rather
+            // than the public value its dependency backdates against. Start
+            // with the current revision *before* creating tracked outputs:
+            // their fields can change even if all public inputs backdate.
+            if old_header.revisions.publication().is_some() {
+                active_query.seed_changed_at(zalsa.current_revision());
+            }
         }
 
         // Query was not previously executed, or value is potentially
