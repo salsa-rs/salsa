@@ -380,6 +380,12 @@ impl Member {
             if key == executor {
                 return true;
             }
+            let ingredient = zalsa.lookup_ingredient(key.ingredient_index());
+            // Input slots stay live for the entire database lifetime. A field
+            // has no producer to validate before comparing its write revision.
+            if let Some(changed_at) = ingredient.input_field_changed_at(zalsa, key.key_index()) {
+                return changed_at <= previous;
+            }
             if !ready(key, zalsa) {
                 return false;
             }
@@ -388,8 +394,7 @@ impl Member {
             // published history, it will check that history's suffix too.
             // Claiming the key again here can create a validation cycle.
             if visited.records.len() > 1
-                && let Some(memo) = zalsa
-                    .lookup_ingredient(key.ingredient_index())
+                && let Some(memo) = ingredient
                     .as_function()
                     .and_then(|f| f.memo(zalsa, key.key_index()))
                 && let Some(member) = memo.header().revisions.cycle_member()
