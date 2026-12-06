@@ -1,0 +1,444 @@
+//! Direct dependencies of the members of a fixpoint computation.
+//!
+//! Each member owns its own reads, including the ones seen on the way to
+//! convergence. Reading another provisional member links to that member's
+//! history. This lets a reader that returns before the head finishes see the
+//! reads that established the fixed point, too.
+//!
+//! A query's current memo owns the member. Links are weak because the graph
+//! is cyclic. If an execution has been replaced and its history dropped,
+//! verification fails conservatively. Histories can be extended only in
+//! their creation revision; deep verification reads them in a later revision.
+
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+
+use thin_vec::ThinVec;
+
+use crate::database::RawDatabase;
+use crate::hash::{FxIndexMap, FxIndexSet};
+use crate::revision::AtomicRevision;
+use crate::sync::Mutex;
+use crate::zalsa::Zalsa;
+use crate::zalsa_local::{QueryEdge, QueryEdgeKind};
+use crate::{DatabaseKeyIndex, Revision};
+
+#[derive(Default, Debug)]
+pub(crate) struct Pending {
+    member: Option<Member>,
+    links: Vec<(usize, Read, u32)>,
+    active: bool,
+    panic_member: bool,
+}
+
+impl Pending {
+    pub(crate) fn activate(&mut self) {
+        self.active = true;
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        self.active
+    }
+
+    pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
+        self.activate();
+        self.panic_member |= member.is_some_and(Member::has_panic_member);
+        let seq = if current {
+            member.map_or(0, |m| m.2)
+        } else {
+            0
+        };
+        let read = match member {
+            Some(member) => {
+                if let Some((_, Read::Member(last, n), seen)) = self.links.last()
+                    && *seen == seq
+                    && last.as_ptr() == Arc::as_ptr(&member.0)
+                    && *n == member.1
+                {
+                    return;
+                }
+                Read::Member(Arc::downgrade(&member.0), member.1)
+            }
+            None => Read::Untracked,
+        };
+        self.links.push((index, read, seq));
+    }
+
+    pub(crate) fn reuse(&mut self, member: &Member) {
+        self.activate();
+        if self
+            .member
+            .as_ref()
+            .is_none_or(|prev| !Arc::ptr_eq(&prev.0, &member.0))
+        {
+            self.member = Some(member.clone());
+        }
+    }
+
+    pub(crate) fn finish(&mut self, edges: &mut FxIndexSet<QueryEdge>, untracked: bool) -> Member {
+        self.active = false;
+        let mut member = self.member.take().unwrap_or_default();
+        if std::mem::take(&mut self.panic_member) {
+            member.mark_panic_member();
+        }
+        let mut state = member.0.pending.lock();
+        state.seq = state
+            .seq
+            .checked_add(1)
+            .expect("too many member executions");
+        member.2 = state.seq;
+        state.children.clear();
+        for (_, read, seq) in &self.links {
+            if *seq != 0
+                && let Read::Member(child, _) = read
+                && child.as_ptr() != Arc::as_ptr(&member.0)
+            {
+                state.children.push((child.clone(), *seq));
+            }
+        }
+        let reads = &mut state.reads;
+        debug_assert!(member.0.frozen.get().is_none());
+        let previous_len = reads.len();
+        let mut index = None;
+        let mut expected = 0;
+        if previous_len == 0 {
+            reads.reserve(edges.len() + self.links.len());
+        }
+        let mut record = |read: Read| {
+            if let Read::Member(target, _) = &read
+                && target.as_ptr() == Arc::as_ptr(&member.0)
+            {
+                return;
+            }
+
+            if previous_len == 0 {
+                reads.push(read);
+            } else if reads.get(expected) == Some(&read) {
+                expected += 1;
+            } else if reads.len() < 16 {
+                if let Some(i) = reads.iter().position(|v| *v == read) {
+                    expected = i + 1;
+                } else {
+                    reads.push(read);
+                }
+            } else {
+                let index = index.get_or_insert_with(|| {
+                    let mut table = hashbrown::HashTable::with_capacity(reads.len());
+                    for (i, current) in reads.iter().enumerate() {
+                        table.insert_unique(crate::hash::hash(current), i, |&j| {
+                            crate::hash::hash(&reads[j])
+                        });
+                    }
+                    table
+                });
+                let hash = crate::hash::hash(&read);
+                if let Some(&i) = index.find(hash, |&i| reads[i] == read) {
+                    expected = i + 1;
+                } else {
+                    let i = reads.len();
+                    reads.push(read);
+                    index.insert_unique(hash, i, |&j| crate::hash::hash(&reads[j]));
+                }
+            }
+        };
+        if untracked {
+            record(Read::Untracked);
+        }
+        let mut links = self.links.drain(..).peekable();
+        let mut has_output = false;
+        for (index, edge) in edges.iter().enumerate() {
+            while let Some((_, link, _)) = links.next_if(|(at, _, _)| *at == index) {
+                record(link);
+            }
+            record(Read::External(*edge));
+            has_output |= edge.kind() == QueryEdgeKind::Output;
+        }
+        for (_, link, _) in links {
+            record(link);
+        }
+        if !has_output {
+            crate::active_query::clear_input_outputs(edges);
+        }
+        member.1 = u32::try_from(reads.len()).expect("too many direct inputs");
+        drop(state);
+        member
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Read {
+    Member(Weak<Record>, u32),
+    External(QueryEdge),
+    Untracked,
+}
+
+impl PartialEq for Read {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Member(a, n), Self::Member(b, m)) => a.ptr_eq(b) && m == n,
+            (Self::External(a), Self::External(b)) => a == b,
+            (Self::Untracked, Self::Untracked) => true,
+            _ => false,
+        }
+    }
+}
+impl Eq for Read {}
+impl Hash for Read {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match self {
+            Self::Member(link, n) => (link.as_ptr(), n).hash(h),
+            Self::External(key) => key.hash(h),
+            Self::Untracked => 0u8.hash(h),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    seq: u32,
+    children: ThinVec<(Weak<Record>, u32)>,
+    reads: Vec<Read>,
+}
+#[derive(Debug)]
+struct Record {
+    pending: Mutex<State>,
+    published: AtomicU32,
+    panic_member: AtomicBool,
+    frozen: OnceLock<Box<[Read]>>,
+    verified_at: AtomicRevision,
+    failed_at: AtomicRevision,
+}
+
+impl Record {
+    fn reads(&self) -> &[Read] {
+        self.frozen.get_or_init(|| {
+            std::mem::take(&mut self.pending.lock().reads)
+                .into_iter()
+                .collect()
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Member(Arc<Record>, u32, u32);
+
+impl Default for Member {
+    fn default() -> Self {
+        Self(
+            Arc::new(Record {
+                pending: Mutex::default(),
+                published: AtomicU32::new(0),
+                panic_member: AtomicBool::new(false),
+                frozen: OnceLock::default(),
+                verified_at: AtomicRevision::from(Revision::start()),
+                failed_at: AtomicRevision::from(Revision::start()),
+            }),
+            0,
+            0,
+        )
+    }
+}
+
+impl Member {
+    pub(crate) fn mark_panic_member(&self) {
+        self.0.panic_member.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_panic_member(&self) -> bool {
+        self.0.panic_member.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn published(&self) -> bool {
+        self.0.published.load(Ordering::Acquire) == self.2
+    }
+    /// Select the participants read by the converged execution. A branch
+    /// can leave an earlier value in a memo slot. Its iteration number can
+    /// coincide with a completed head that never read it. Compare the exact
+    /// generation observed by the producer before marking a member final.
+    pub(crate) fn publish(&self) {
+        let children = {
+            let mut state = self.0.pending.lock();
+            if state.seq != self.2 || self.published() {
+                return;
+            }
+            self.0.published.store(self.2, Ordering::Release);
+            std::mem::take(&mut state.children)
+        };
+        if children.is_empty() {
+            return;
+        }
+        let root = Arc::downgrade(&self.0);
+        let mut queue = children;
+        while let Some((target, seq)) = queue.pop() {
+            let Some(record) = target.upgrade() else {
+                continue;
+            };
+            let mut state = record.pending.lock();
+            if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
+                continue;
+            }
+            // The reader can finish before the head observes a new input.
+            // Include that input when verifying from the reader's memo.
+            if !state
+                .reads
+                .iter()
+                .any(|r| matches!(r, Read::Member(link, _) if link.ptr_eq(&root)))
+            {
+                state.reads.push(Read::Member(root.clone(), 0));
+            }
+            queue.extend(std::mem::take(&mut state.children));
+            if self.has_panic_member() {
+                record.panic_member.store(true, Ordering::Relaxed);
+            }
+            record.published.store(seq, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn verify(
+        &self,
+        db: RawDatabase<'_>,
+        zalsa: &Zalsa,
+        previous: Revision,
+        executor: DatabaseKeyIndex,
+    ) -> bool {
+        self.visit(zalsa.current_revision(), |edge| {
+            let key = edge.key();
+            if edge.kind() == QueryEdgeKind::Output {
+                key.mark_validated_output(zalsa, executor);
+                return true;
+            }
+            // A later member can read this finalized value through its
+            // ordinary key. Its reads are already covered by the root
+            // of this traversal, including the seed and the final suffix.
+            key == executor
+                || ready(key, zalsa) && key.maybe_changed_after(db, zalsa, previous).is_unchanged()
+        })
+    }
+
+    /// The on-disk format has no representation for a link to a member
+    /// history. Store direct edges, including outputs, and tell the caller
+    /// whether to require re-execution on the next relevant write.
+    pub(crate) fn visit_for_serialization(&self, mut visit: impl FnMut(QueryEdge)) -> bool {
+        let mut complete = true;
+        // A same-revision execution can append to the pending history after
+        // serialization. Read a snapshot so the callback can visit other
+        // non-persistent queries without holding this member's lock.
+        let pending;
+        let reads = match self.0.frozen.get() {
+            Some(reads) => reads.as_ref(),
+            None => {
+                pending = self.0.pending.lock().reads.clone();
+                &pending
+            }
+        };
+        for read in reads {
+            match read {
+                Read::External(edge) => visit(*edge),
+                Read::Member(..) | Read::Untracked => complete = false,
+            }
+        }
+        complete
+    }
+
+    fn visit(&self, now: Revision, visit: impl FnMut(QueryEdge) -> bool) -> bool {
+        if self.0.verified_at.load() == now {
+            return true;
+        }
+        if self.0.failed_at.load() == now {
+            return false;
+        }
+
+        // Each worker keeps its tentative results private until the complete
+        // graph succeeds. No locks are held while following an edge.
+        let mut visited = FxIndexMap::default();
+        visited.insert(Arc::as_ptr(&self.0), (self.0.clone(), 0usize));
+        let mut stack = Vec::new();
+        let result = Self::visit_graph(&mut visited, &mut stack, now, visit);
+        if result {
+            for (record, _) in visited.into_values() {
+                record.verified_at.store(now);
+            }
+        } else {
+            // Remember failures on the path to the changed read. This
+            // avoids repeatedly retracing it when entering other members.
+            for (index, _) in stack {
+                visited[index].0.failed_at.store(now);
+            }
+            self.0.failed_at.store(now);
+        }
+        result
+    }
+
+    fn visit_graph(
+        visited: &mut FxIndexMap<*const Record, (Arc<Record>, usize)>,
+        stack: &mut Vec<(usize, usize)>,
+        now: Revision,
+        mut visit: impl FnMut(QueryEdge) -> bool,
+    ) -> bool {
+        let mut next = 0;
+        // Replay only the direct reads that had happened at a member when
+        // its provisional result was observed. Traversing its whole suffix
+        // here might visit an interned key before its creator is validated.
+        // Once the observed prefixes have passed, check the remaining reads
+        // of all visited members, including the ones after the back edge.
+        while next < visited.len() {
+            stack.push((next, visited[next].0.reads().len()));
+            next += 1;
+            while let Some(&(index, limit)) = stack.last() {
+                let (record, cursor) = &mut visited[index];
+                if *cursor >= limit {
+                    stack.pop();
+                    continue;
+                }
+                let read = &record.reads()[*cursor];
+                *cursor += 1;
+                match read {
+                    Read::Member(link, limit) => {
+                        let limit = *limit as usize;
+                        let Some(child) = link.upgrade() else {
+                            return false;
+                        };
+                        if child.verified_at.load() == now {
+                            continue;
+                        }
+                        if child.failed_at.load() == now {
+                            return false;
+                        }
+                        let entry = visited.entry(Arc::as_ptr(&child));
+                        let index = entry.index();
+                        let (_, cursor) = entry.or_insert_with(|| (child, 0));
+                        if *cursor < limit {
+                            stack.push((index, limit));
+                        }
+                    }
+                    Read::External(edge) => {
+                        // Output validation is the responsibility of the owner.
+                        if (index == 0 || edge.kind() == QueryEdgeKind::Input) && !visit(*edge) {
+                            return false;
+                        }
+                    }
+                    Read::Untracked => return false,
+                }
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn allocation_size(&self) -> usize {
+        std::mem::size_of::<Record>()
+            + self.0.frozen.get().map_or_else(
+                || self.0.pending.lock().reads.capacity() * std::mem::size_of::<Read>(),
+                |reads| std::mem::size_of_val(&**reads),
+            )
+    }
+}
+
+fn ready(key: DatabaseKeyIndex, zalsa: &Zalsa) -> bool {
+    let slot = zalsa.ingredient_index(key.key_index());
+    slot == key.ingredient_index()
+        || zalsa
+            .lookup_ingredient(slot)
+            .ready_for_validation(zalsa, key.key_index())
+}
