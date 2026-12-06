@@ -221,7 +221,7 @@ where
             // If the memo is not provisional, the generic continuation can check whether it has
             // an old value and re-execute. The result may equal the old value and be backdated, in
             // which case the new memo has not logically changed.
-            if !zalsa_local.verifying_run() && !old_header.may_be_provisional() {
+            if !zalsa_local.execution_deferred() && !old_header.may_be_provisional() {
                 ColdResult::Reexecute {
                     claim_guard,
                     old_memo,
@@ -231,6 +231,11 @@ where
             }
         }
 
+        // A historical dependency can be visited before the member
+        // that originally called it has a claim. A new backedge would
+        // then select this dependency as its head. If this query has
+        // no recovery, let the actual caller execute dirty inputs.
+        let _defer = zalsa_local.defer_under_claim(C::CYCLE_STRATEGY);
         match inner(
             &self.sync_table,
             zalsa,
@@ -495,12 +500,9 @@ impl MemoHeader {
                     // select a participant as the head of an artificial cycle.
                     // If some member lacks recovery, force execution from
                     // the real entry point whenever a dependency is dirty.
-                    let verify = || member.verify(db, zalsa, verified_at, database_key_index);
-                    let valid = if member.has_panic_member() {
-                        claim_guard.zalsa_local().verify_run(verify)
-                    } else {
-                        verify()
-                    };
+                    let local = claim_guard.zalsa_local();
+                    let _history = local.verify_history(member.has_panic_member());
+                    let valid = member.verify(db, zalsa, verified_at, database_key_index);
                     if valid {
                         self.mark_outputs_as_verified(zalsa, database_key_index);
                         self.mark_as_verified(zalsa, database_key_index);
