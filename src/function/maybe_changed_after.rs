@@ -495,10 +495,12 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // A query without cycle handling can be reached during
-                // execution of a new cycle. It must join that iteration.
+                // A former participant without cycle recovery can validate its
+                // recorded step through the converged root below. Without a step,
+                // it must execute again to join any new cycle.
                 if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
                     && self.was_cycle_participant()
+                    && self.revisions.step().is_none()
                 {
                     return VerifyResult::changed();
                 }
