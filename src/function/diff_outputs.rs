@@ -27,6 +27,8 @@ impl MemoHeader {
             report_stale_output(zalsa, key, output);
         }
 
+        // Even collecting an empty `FxIndexSet` initializes the set on the stack.
+        // Peek first to skip that work for queries with no previous direct outputs.
         let mut old_outputs = output_edges(edges).peekable();
         if old_outputs.peek().is_none() {
             return;
