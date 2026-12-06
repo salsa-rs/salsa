@@ -464,7 +464,7 @@ pub(crate) struct IterationLink {
     pub(crate) header: crate::function::IterationMemo,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ExecutionOrigin {
     links: ThinVec<IterationLink>,
 }
@@ -475,8 +475,10 @@ impl ExecutionOrigin {
         self.links.iter().map(|link| &link.header)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.links.is_empty()
+    pub(crate) fn new() -> Self {
+        Self {
+            links: ThinVec::with_capacity(1),
+        }
     }
 
     pub(crate) fn push(&mut self, position: usize, header: &crate::function::IterationMemo) {
@@ -484,9 +486,6 @@ impl ExecutionOrigin {
             && std::sync::Arc::ptr_eq(header, &last.header)
         {
             return;
-        }
-        if self.links.is_empty() {
-            self.links = ThinVec::with_capacity(1);
         }
         self.links.push(IterationLink {
             position,
@@ -596,10 +595,6 @@ impl QueryRevisions {
         Some(self.origin_and_extra.extra_mut()?.source.take()?.links)
     }
 
-    pub(crate) fn set_execution_origin(&mut self, origin: ExecutionOrigin) {
-        self.origin_and_extra.get_or_insert_extra().source = Some(origin);
-    }
-
     #[inline]
     pub(crate) const fn is_derived_untracked(&self) -> bool {
         self.origin_and_extra.is_derived_untracked()
@@ -668,16 +663,13 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        force_extra: bool,
+        source: Option<ExecutionOrigin>,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
         #[cfg(not(feature = "accumulator"))]
         let accumulated_is_empty = true;
-        // `cycle_heads` may be empty because cycle completion moved its entries out before
-        // constructing the revisions. Preserve extra storage so those heads can be restored
-        // without rebuilding the origin allocation.
-        let inner = if !force_extra
+        let inner = if source.is_none()
             && accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
@@ -688,7 +680,7 @@ impl QueryRevisionsExtra {
             tracked_struct_ids.shrink_to_fit();
 
             Some(QueryRevisionsExtraInner {
-                source: None,
+                source,
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
                 cycle_heads: std::mem::take(cycle_heads),
