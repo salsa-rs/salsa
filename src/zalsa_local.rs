@@ -478,7 +478,7 @@ pub(crate) enum ExecutionInput {
 }
 
 pub(crate) struct ExecutionOrigin {
-    inputs: Box<[ExecutionInput]>,
+    inputs: ThinVec<ExecutionInput>,
 }
 
 impl ExecutionOrigin {
@@ -548,17 +548,15 @@ impl QueryRevisions {
     }
 
     pub(crate) fn execution_origin(&self) -> Option<&ExecutionOrigin> {
-        self.extra()?.source.as_deref()
+        self.extra()?.source.as_ref()
     }
 
-    pub(crate) fn take_execution_inputs(&mut self) -> Option<Box<[ExecutionInput]>> {
+    pub(crate) fn take_execution_inputs(&mut self) -> Option<ThinVec<ExecutionInput>> {
         Some(self.origin_and_extra.extra_mut()?.source.take()?.inputs)
     }
 
-    pub(crate) fn set_execution_origin(&mut self, inputs: Vec<ExecutionInput>) {
-        self.origin_and_extra.get_or_insert_extra().source = Some(Box::new(ExecutionOrigin {
-            inputs: inputs.into_boxed_slice(),
-        }));
+    pub(crate) fn set_execution_origin(&mut self, inputs: ThinVec<ExecutionInput>) {
+        self.origin_and_extra.get_or_insert_extra().source = Some(ExecutionOrigin { inputs });
     }
 
     #[inline]
@@ -666,7 +664,7 @@ impl QueryRevisionsExtra {
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
     #[cfg_attr(feature = "persistence", serde(skip))]
-    source: Option<Box<ExecutionOrigin>>,
+    source: Option<ExecutionOrigin>,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -743,7 +741,7 @@ impl QueryRevisionsExtraInner {
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
         let history = source.as_ref().map_or(0, |origin| {
-            size_of::<ExecutionOrigin>() + size_of_val(&*origin.inputs)
+            2 * size_of::<usize>() + origin.inputs.capacity() * size_of::<ExecutionInput>()
         });
         history
             + b

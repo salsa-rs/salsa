@@ -228,7 +228,7 @@ impl Drop for IterationHeader {
         let Some(inputs) = self.header.revisions.take_execution_inputs() else {
             return;
         };
-        let mut pending = inputs.into_vec();
+        let mut pending = inputs;
         while let Some(input) = pending.pop() {
             if let crate::zalsa_local::ExecutionInput::Historical(child) = input
                 && let Some(mut child) = std::sync::Arc::into_inner(child)

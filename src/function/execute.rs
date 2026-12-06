@@ -963,7 +963,8 @@ pub(super) fn complete_cycle_query(
                     crate::zalsa_local::QueryOriginRef::Derived(_)
                 )
             });
-    let mut history = retain.then(Vec::new);
+    let mut history =
+        retain.then(|| thin_vec::ThinVec::with_capacity(detached_query.input_outputs().len()));
     collect_cycle_dependencies(
         zalsa,
         detached_query.input_outputs(),
@@ -999,7 +1000,7 @@ fn collect_cycle_dependencies(
     reads: &[crate::active_query::IterationRead],
     flattened: &mut FxIndexSet<QueryEdge>,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
-    mut history: Option<&mut Vec<crate::zalsa_local::ExecutionInput>>,
+    mut history: Option<&mut thin_vec::ThinVec<crate::zalsa_local::ExecutionInput>>,
 ) {
     // Don't insert the key of `head` here. This is important to ensure that we copy over the
     // dependencies from this memo in the previous iteration.
