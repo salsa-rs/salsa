@@ -19,8 +19,16 @@ use crate::zalsa_local::QueryEdge;
 pub(crate) struct VersionId(pub(crate) u32);
 
 pub(crate) enum Selection {
-    Private(VersionId),
+    Private(Working),
     Published(Publication),
+}
+
+#[derive(Default, Debug)]
+pub(crate) struct Working {
+    pub(crate) id: Option<VersionId>,
+    pub(crate) cycle_heads: crate::cycle::CycleHeads,
+    pub(crate) iteration: crate::cycle::AtomicIterationStamp,
+    pub(crate) cycle_converged: bool,
 }
 
 pub(crate) struct Publication {
@@ -40,7 +48,7 @@ impl Publication {
     }
 
     pub(super) fn value<C: Configuration>(&self) -> Option<&C::Output<'_>> {
-        self.value.as_ref()?.typed::<C>().value()
+        self.value.as_ref()?.typed::<C>().own_value()
     }
 
     pub(crate) fn evict(&mut self) {
@@ -54,6 +62,7 @@ impl Publication {
 
 pub(super) trait Execution: Any + Send + Sync {
     fn header(&self) -> &MemoHeader;
+    fn set_version(&mut self, id: VersionId);
     fn evict(&mut self);
     #[cfg(test)]
     fn has_payload(&self) -> bool;
@@ -91,6 +100,9 @@ impl<C: Configuration> Install for Memo<C> {
 }
 
 impl<C: Configuration> Execution for Memo<C> {
+    fn set_version(&mut self, id: VersionId) {
+        self.header.revisions.set_version(id);
+    }
     fn header(&self) -> &MemoHeader {
         &self.header
     }
@@ -139,6 +151,10 @@ pub(crate) struct VersionStore {
 #[derive(Default)]
 struct State {
     next: u32,
+    // Outputs transferred from a committed memo or created in a private
+    // execution. On success ownership passes to the new committed memo.
+    // On unwind they stay here until the read lock expires.
+    outputs: FxHashMap<u32, (DatabaseKeyIndex, DatabaseKeyIndex)>,
     entries: FxHashMap<VersionId, Entry>,
     private: FxHashMap<DatabaseKeyIndex, VersionId>,
     seeds: FxHashMap<DatabaseKeyIndex, VersionId>,
@@ -154,10 +170,10 @@ struct Entry {
 
 impl State {
     fn detach(&mut self, key: DatabaseKeyIndex) {
-        if let Some(owner) = self.owners.remove(&key) {
-            if let Some(children) = self.children.get_mut(&owner) {
-                children.remove(&key);
-            }
+        if let Some(owner) = self.owners.remove(&key)
+            && let Some(children) = self.children.get_mut(&owner)
+        {
+            children.remove(&key);
         }
     }
 
@@ -178,21 +194,78 @@ impl State {
 }
 
 impl VersionStore {
+    pub(crate) fn own_outputs(
+        &self,
+        zalsa: &Zalsa,
+        key: DatabaseKeyIndex,
+        active: &[(crate::tracked_struct::Identity, crate::Id)],
+        stale: &[(crate::tracked_struct::Identity, crate::Id)],
+    ) {
+        if active.is_empty() && stale.is_empty() {
+            return;
+        }
+        if let Some(old) = zalsa
+            .lookup_ingredient(key.ingredient_index())
+            .as_function()
+            .unwrap()
+            .memo(zalsa, key.key_index())
+        {
+            old.header().revisions.transfer_outputs();
+        }
+        let mut state = self.state.lock();
+        for &(identity, id) in active.iter().chain(stale) {
+            state.outputs.insert(
+                id.index(),
+                (DatabaseKeyIndex::new(identity.ingredient_index(), id), key),
+            );
+        }
+    }
+
+    pub(super) fn disown(&self, id: crate::Id) {
+        self.state.lock().outputs.remove(&id.index());
+    }
+
+    pub(crate) fn expired_outputs(&mut self) -> Vec<(DatabaseKeyIndex, DatabaseKeyIndex)> {
+        let state = self.state.get_mut();
+        if state.outputs.is_empty() {
+            return Vec::new();
+        }
+        let mut live = FxHashSet::default();
+        for e in state.entries.values() {
+            for (_, id) in e.memo.header().revisions.tracked_struct_ids() {
+                live.insert(*id);
+            }
+        }
+        state
+            .outputs
+            .extract_if(|_, (key, _)| !live.contains(&key.key_index()))
+            .map(|(_, output)| output)
+            .collect()
+    }
+
     pub(super) fn stage<C: Configuration>(
         &self,
         key: DatabaseKeyIndex,
-        mut memo: Memo<C>,
+        memo: Memo<C>,
         owner: Option<DatabaseKeyIndex>,
     ) -> &Memo<C> {
+        let id = self.insert(key, Arc::new(memo), owner);
+        self.get(id).unwrap().1.typed::<C>()
+    }
+
+    fn insert(
+        &self,
+        key: DatabaseKeyIndex,
+        mut memo: Arc<dyn Execution>,
+        owner: Option<DatabaseKeyIndex>,
+    ) -> VersionId {
         let mut state = self.state.lock();
         state.next = state
             .next
             .checked_add(1)
             .expect("exhausted cycle version IDs");
         let id = VersionId(state.next);
-        memo.header.revisions.set_selection(Selection::Private(id));
-        let memo = Arc::new(memo);
-        let ptr = Arc::as_ptr(&memo);
+        Arc::get_mut(&mut memo).unwrap().set_version(id);
         state.entries.insert(
             id,
             Entry {
@@ -209,8 +282,7 @@ impl VersionStore {
             state.owners.insert(key, owner);
         }
         self.active.store(true, Ordering::Release);
-        // SAFETY: As in get, entries can only be freed with exclusive access.
-        unsafe { &*ptr }
+        id
     }
 
     pub(super) fn get(&self, id: VersionId) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
@@ -262,24 +334,35 @@ impl VersionStore {
             .header()
             .revisions
             .cycle_converged();
-        let mut seeds = Vec::new();
-        let mut prepared = Vec::with_capacity(members.len());
-        for (&member, &id) in &members {
-            let (_, memo) = self.get(id).unwrap();
-            // A conditional participant can disappear before convergence.
-            // Its last version may still be an input, but isn't a final result.
-            if !converged && member != key {
+        // Select exactly the members reached from the converged body
+        // through the last execution of each key. Crossing a back edge to
+        // an older execution is necessary for verification, but would also
+        // publish members dropped by the final round.
+        let mut selected = FxHashSet::default();
+        let mut todo = vec![decision];
+        while let Some(id) = todo.pop() {
+            let (member, memo) = self.get(id).unwrap();
+            if members.get(&member) != Some(&id) || !selected.insert(id) {
                 continue;
             }
-            if member != key
-                && !memo.header().cycle_heads().iter().all(|head| {
-                    members.get(&head.database_key_index).is_some_and(|&h| {
-                        self.get(h).unwrap().1.header().revisions.iteration()
-                            == head.iteration.load()
-                    })
-                })
-            {
-                seeds.push((member, id));
+            for edge in memo.header().origin().edges() {
+                if let Some(id) = edge.version() {
+                    todo.push(id);
+                } else if edge.kind() == crate::zalsa_local::QueryEdgeKind::Output
+                    && let Some(&id) = members.get(&edge.key())
+                {
+                    todo.push(id);
+                }
+            }
+        }
+        let mut seeds = Vec::new();
+        let mut prepared = Vec::with_capacity(selected.len());
+        for (&member, &id) in &members {
+            let (_, memo) = self.get(id).unwrap();
+            if !selected.contains(&id) {
+                if converged {
+                    seeds.push((member, id));
+                }
                 continue;
             }
             let roots = Arc::new(Roots {
@@ -298,9 +381,12 @@ impl VersionStore {
                 value,
                 visible: visible.clone(),
             };
-            prepared.push((member, memo.prepare(zalsa, member, publication)));
+            prepared.push((member, memo, memo.prepare(zalsa, member, publication)));
         }
-        for (member, selection) in prepared {
+        for (member, memo, selection) in prepared {
+            for (_, id) in memo.header().revisions.tracked_struct_ids() {
+                self.disown(*id);
+            }
             selection.install(zalsa, member);
         }
         self.state.lock().seeds.extend(seeds);
@@ -340,8 +426,7 @@ impl VersionStore {
             live.contains(id)
         });
     }
-}
-impl VersionStore {
+
     /// Exact edges form a DAG in execution order. Finish children before
     /// updating their parent, so any participant can reuse a successful walk.
     pub(super) fn verify(

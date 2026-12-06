@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use crate::Id;
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
@@ -8,7 +9,6 @@ use crate::table::memo::MemoTableTypes;
 use crate::tracked_struct::{Configuration, Value};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
-use crate::{DatabaseKeyIndex, Id};
 
 /// Created for each tracked struct.
 ///
@@ -42,7 +42,6 @@ where
             phantom: PhantomData,
         }
     }
-
 }
 
 impl<C> Ingredient for FieldIngredientImpl<C>

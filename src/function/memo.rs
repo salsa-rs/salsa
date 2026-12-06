@@ -331,14 +331,17 @@ impl<C: Configuration> Memo<C> {
         }
     }
 
+    pub(super) fn own_value(&self) -> Option<&C::Output<'_>> {
+        self.value.as_ref().map(|value| {
+            // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
+            // bounded by the borrow of this memo.
+            unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) }
+        })
+    }
+
+    #[inline]
     pub(super) fn value(&self) -> Option<&C::Output<'_>> {
-        self.value
-            .as_ref()
-            .map(|value| {
-                // SAFETY: Guaranteed by `Configuration`; the restored lifetime is
-                // bounded by the borrow of this memo.
-                unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) }
-            })
+        self.own_value()
             .or_else(|| self.header.revisions.publication()?.value::<C>())
     }
 

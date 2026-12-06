@@ -203,14 +203,6 @@ where
                 });
             }
 
-            if zalsa.versions.private(database_key_index).is_some() {
-                // Execution reached this key while verifying its old graph.
-                // Drive the new solve before releasing the head claim.
-                return ColdResult::Reexecute {
-                    claim_guard,
-                    old_memo,
-                };
-            }
             ColdResult::Reexecute {
                 claim_guard,
                 old_memo,
@@ -290,7 +282,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
@@ -405,7 +396,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
         let zalsa = claim_guard.zalsa();
@@ -419,15 +409,14 @@ impl MemoHeader {
                     old_memo = self.tracing_debug(has_value)
                 );
 
-                if let Some(publication) = self.revisions.publication() {
-                    if !publication.visible()
+                if let Some(publication) = self.revisions.publication()
+                    && (!publication.visible()
                         || !publication
                             .roots()
                             .into_iter()
-                            .all(|id| zalsa.versions.verify(db, zalsa, id))
-                    {
-                        return VerifyResult::changed();
-                    }
+                            .all(|id| zalsa.versions.verify(db, zalsa, id)))
+                {
+                    return VerifyResult::changed();
                 }
                 let verified_at = self.verified_at.load();
 

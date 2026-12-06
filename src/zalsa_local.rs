@@ -18,7 +18,7 @@ use crate::accumulator::{
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
 use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
-use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
+use crate::cycle::{CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
@@ -184,6 +184,7 @@ impl ZalsaLocal {
             stack.push_new_query(database_key_index);
 
             ActiveQueryGuard {
+                zalsa: None,
                 local_state: self,
                 database_key_index,
                 #[cfg(debug_assertions)]
@@ -449,14 +450,11 @@ pub(crate) struct QueryRevisions {
     pub(super) invalidated: AtomicBool,
 }
 
-use crate::function::versions::{Publication, Selection, VersionId};
+use crate::function::versions::{Publication, Selection, VersionId, Working};
 
 impl QueryRevisions {
     pub(crate) fn version(&self) -> Option<VersionId> {
-        match self.extra()?.selection.as_deref()? {
-            Selection::Private(id) => Some(*id),
-            Selection::Published(_) => None,
-        }
+        self.extra()?.working()?.id
     }
 
     pub(crate) fn publication(&self) -> Option<&Publication> {
@@ -476,8 +474,8 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) fn set_selection(&mut self, selection: Selection) {
-        self.origin_and_extra.get_or_insert_extra().selection = Some(Box::new(selection));
+    pub(crate) fn set_version(&mut self, id: VersionId) {
+        self.origin_and_extra.get_or_insert_extra().working_mut().id = Some(id);
     }
 
     pub(crate) fn for_publication(&self, decision: &Self, publication: Publication) -> Self {
@@ -599,11 +597,15 @@ impl QueryRevisionsExtra {
             Some(QueryRevisionsExtraInner {
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
-                cycle_heads: std::mem::take(cycle_heads),
                 tracked_struct_ids,
-                iteration: iteration.into(),
-                cycle_converged: false,
-                selection: None,
+                selection: (!cycle_heads.is_empty() || !iteration.is_default()).then(|| {
+                    Box::new(Selection::Private(Working {
+                        cycle_heads: std::mem::take(cycle_heads),
+                        iteration: iteration.into(),
+                        ..Working::default()
+                    }))
+                }),
+                transferred: AtomicBool::new(false),
             })
         };
 
@@ -614,7 +616,7 @@ impl QueryRevisionsExtra {
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 struct QueryRevisionsExtraInner {
     #[cfg_attr(feature = "persistence", serde(skip))]
-    selection: Option<Box<Selection>>,
+    transferred: AtomicBool,
     #[cfg(feature = "accumulator")]
     #[cfg_attr(feature = "persistence", serde(skip))] // TODO: Support serializing accumulators
     accumulated: AccumulatedMap,
@@ -641,36 +643,52 @@ struct QueryRevisionsExtraInner {
     // are actually going to be serialized. Those that are not will
     // be created with new IDs anyways.
     tracked_struct_ids: ThinVec<(Identity, Id)>,
+    // Preserve the snapshot field used by older readers. Published
+    // selections are exported as ordinary dependencies.
+    #[cfg_attr(
+        feature = "persistence",
+        serde(
+            rename = "cycle_heads",
+            skip_deserializing,
+            serialize_with = "serialize_no_heads"
+        )
+    )]
+    selection: Option<Box<Selection>>,
+}
 
-    /// This result was computed based on provisional values from
-    /// these cycle heads. The "cycle head" is the query responsible
-    /// for managing a fixpoint iteration. In a cycle like
-    /// `--> A --> B --> C --> A`, the cycle head is query `A`: it is
-    /// the query whose value is requested while it is executing,
-    /// which must provide the initial provisional value and decide,
-    /// after each iteration, whether the cycle has converged or must
-    /// iterate again.
-    cycle_heads: CycleHeads,
-
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    iteration: AtomicIterationStamp,
-
-    /// Stores for nested cycle heads whether they've converged in the last iteration.
-    /// This value is always `false` for other queries.
-    #[cfg_attr(feature = "persistence", serde(skip))]
-    cycle_converged: bool,
+#[cfg(feature = "persistence")]
+fn serialize_no_heads<S: serde::Serializer>(
+    _: &Option<Box<Selection>>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(empty_cycle_heads(), s)
 }
 
 impl QueryRevisionsExtraInner {
+    fn working(&self) -> Option<&Working> {
+        match self.selection.as_deref()? {
+            Selection::Private(w) => Some(w),
+            Selection::Published(_) => None,
+        }
+    }
+
+    fn working_mut(&mut self) -> &mut Working {
+        match &mut **self
+            .selection
+            .get_or_insert_with(|| Box::new(Selection::Private(Working::default())))
+        {
+            Selection::Private(w) => w,
+            Selection::Published(_) => unreachable!("published a working state"),
+        }
+    }
+
     fn empty() -> Self {
         QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
-            cycle_heads: empty_cycle_heads().clone(),
-            iteration: IterationStamp::default().into(),
-            cycle_converged: false,
             selection: None,
+            transferred: AtomicBool::new(false),
         }
     }
 
@@ -680,17 +698,21 @@ impl QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated,
             tracked_struct_ids,
-            cycle_heads,
-            iteration: _,
-            cycle_converged: _,
-            selection: _,
+            selection,
+            transferred: _,
         } = self;
 
         #[cfg(feature = "accumulator")]
         let b = accumulated.allocation_size();
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
-        b + cycle_heads.allocation_size() + std::mem::size_of_val(tracked_struct_ids.as_slice())
+        b + self
+            .working()
+            .map_or(0, |w| w.cycle_heads.allocation_size())
+            + selection
+                .as_ref()
+                .map_or(0, |_| std::mem::size_of::<Selection>())
+            + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
 
@@ -714,9 +736,7 @@ impl fmt::Debug for QueryRevisionsExtraInner {
 
         let mut f = f.debug_struct("QueryRevisionsExtraInner");
 
-        f.field("cycle_heads", &self.cycle_heads)
-            .field("iteration", &self.iteration)
-            .field("cycle_converged", &self.cycle_converged);
+        f.field("working", &self.working());
 
         #[cfg(feature = "accumulator")]
         {
@@ -739,7 +759,7 @@ const _: [(); std::mem::size_of::<QueryRevisions>()] = [(); std::mem::size_of::<
 #[cfg(not(feature = "shuttle"))]
 #[cfg(target_pointer_width = "64")]
 const _: [(); std::mem::size_of::<QueryRevisionsExtraInner>()] =
-    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 8 } else { 4 }]>()];
+    [(); std::mem::size_of::<[usize; if cfg!(feature = "accumulator") { 7 } else { 3 }]>()];
 
 impl QueryRevisions {
     /// Revisions for a computation that has read no inputs or created any outputs.
@@ -763,7 +783,7 @@ impl QueryRevisions {
         query: DatabaseKeyIndex,
         iteration: IterationStamp,
     ) -> Self {
-        let extra = self.origin_and_extra.get_or_insert_extra();
+        let extra = self.origin_and_extra.get_or_insert_extra().working_mut();
         extra.cycle_heads.insert(query, iteration);
         extra.iteration = iteration.into();
         extra.cycle_converged = false;
@@ -791,7 +811,7 @@ impl QueryRevisions {
 
     /// Returns a reference to the `CycleHeads` for this query.
     pub(crate) fn cycle_heads(&self) -> &CycleHeads {
-        match self.origin_and_extra.extra() {
+        match self.extra().and_then(|e| e.working()) {
             Some(extra) => &extra.cycle_heads,
             None => empty_cycle_heads(),
         }
@@ -799,24 +819,27 @@ impl QueryRevisions {
 
     /// Sets the `CycleHeads` for this query.
     pub(crate) fn set_cycle_heads(&mut self, cycle_heads: CycleHeads, iteration: IterationStamp) {
-        let extra = self.origin_and_extra.get_or_insert_extra();
+        let extra = self.origin_and_extra.get_or_insert_extra().working_mut();
         extra.cycle_heads = cycle_heads;
         extra.iteration = iteration.into();
     }
 
-    pub(crate) const fn cycle_converged(&self) -> bool {
-        match self.origin_and_extra.extra() {
+    pub(crate) fn cycle_converged(&self) -> bool {
+        match self.extra().and_then(|e| e.working()) {
             Some(extra) => extra.cycle_converged,
             None => false,
         }
     }
 
     pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
-        self.origin_and_extra.get_or_insert_extra().cycle_converged = cycle_converged;
+        self.origin_and_extra
+            .get_or_insert_extra()
+            .working_mut()
+            .cycle_converged = cycle_converged;
     }
 
     pub(crate) fn iteration(&self) -> IterationStamp {
-        match self.origin_and_extra.extra() {
+        match self.extra().and_then(|e| e.working()) {
             Some(extra) => extra.iteration.load(),
             None => IterationStamp::default(),
         }
@@ -827,7 +850,7 @@ impl QueryRevisions {
         database_key_index: DatabaseKeyIndex,
         iteration: IterationStamp,
     ) {
-        let Some(extra) = self.origin_and_extra.extra() else {
+        let Some(extra) = self.extra().and_then(|e| e.working()) else {
             return;
         };
         debug_assert!(extra.iteration.load() <= iteration);
@@ -843,9 +866,16 @@ impl QueryRevisions {
         self.origin_and_extra.extra()
     }
 
+    pub(crate) fn transfer_outputs(&self) {
+        if let Some(extra) = self.extra() {
+            extra.transferred.store(true, Ordering::Release);
+        }
+    }
+
     /// Returns the ids of the tracked structs created when running this query.
     pub fn tracked_struct_ids(&self) -> &[(Identity, Id)] {
         self.extra()
+            .filter(|extra| !extra.transferred.load(Ordering::Acquire))
             .map(|extra| &*extra.tracked_struct_ids)
             .unwrap_or_default()
     }
@@ -883,6 +913,7 @@ pub enum QueryOriginRef<'a> {
 impl<'a> QueryOriginRef<'a> {
     /// Indices for queries *read* by this query
     #[inline]
+    #[cfg(feature = "accumulator")]
     pub(crate) fn inputs(self) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'a> {
         self.edges().iter().filter_map(|edge| match edge.kind() {
             QueryEdgeKind::Input => Some(edge.key()),
@@ -1808,7 +1839,7 @@ impl<'a> QueryEdges<'a> {
         }
     }
 
-    const fn wide(edges: &'a [QueryEdge]) -> Self {
+    pub(crate) const fn wide(edges: &'a [QueryEdge]) -> Self {
         QueryEdges {
             data: QueryEdgesData::Wide(edges),
         }
@@ -1939,6 +1970,7 @@ pub(crate) fn output_edges(
 /// the query from the stack -- in the case of unwinding, the guard's
 /// destructor will also remove the query.
 pub(crate) struct ActiveQueryGuard<'me> {
+    pub(crate) zalsa: Option<&'me crate::zalsa::Zalsa>,
     local_state: &'me ZalsaLocal,
     #[cfg(debug_assertions)]
     push_len: usize,
@@ -2023,6 +2055,13 @@ impl<'me> ActiveQueryGuard<'me> {
 
 impl Drop for ActiveQueryGuard<'_> {
     fn drop(&mut self) {
+        if let Some(zalsa) = self.zalsa {
+            let (active, stale) =
+                self.with_frame_mut(|frame| frame.tracked_struct_ids_mut().drain());
+            zalsa
+                .versions
+                .own_outputs(zalsa, self.database_key_index, &active, &stale);
+        }
         // Drop user values after releasing the stack borrow.
         #[cfg(feature = "accumulator")]
         let mut discarded = AccumulatedMap::default();
@@ -2381,7 +2420,7 @@ mod tests {
 
         for edge in [packed, wide] {
             let mut extra = QueryRevisionsExtraInner::empty();
-            extra.cycle_converged = true;
+            extra.transferred = crate::sync::atomic::AtomicBool::new(true);
             let mut origin = OriginAndExtra::derived_untracked(
                 [edge].into_iter(),
                 QueryRevisionsExtra(Some(extra)),
@@ -2389,7 +2428,13 @@ mod tests {
 
             origin.clear_edges();
 
-            assert!(origin.extra().unwrap().cycle_converged);
+            assert!(
+                origin
+                    .extra()
+                    .unwrap()
+                    .transferred
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            );
             let QueryOriginRef::DerivedUntracked(edges) = origin.origin() else {
                 panic!("expected untracked derived origin");
             };
@@ -2412,7 +2457,7 @@ mod tests {
         let mut origin =
             OriginAndExtra::derived([input, other_input].into_iter(), Default::default());
 
-        origin.get_or_insert_extra().cycle_converged = true;
+        origin.get_or_insert_extra().transferred = crate::sync::atomic::AtomicBool::new(true);
 
         assert_eq!(
             origin.allocation_size(),
@@ -2420,7 +2465,13 @@ mod tests {
                 .0
                 .size()
         );
-        assert!(origin.extra().unwrap().cycle_converged);
+        assert!(
+            origin
+                .extra()
+                .unwrap()
+                .transferred
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
         assert_eq!(
             origin.origin().edges().iter().collect::<Vec<_>>(),
             vec![input, other_input]
@@ -2432,11 +2483,17 @@ mod tests {
     fn stored_derived_origin_builds_directly_with_extra() {
         let input = QueryEdge::input(key(231, 10_842_122, 41));
         let mut extra = QueryRevisionsExtraInner::empty();
-        extra.cycle_converged = true;
+        extra.transferred = crate::sync::atomic::AtomicBool::new(true);
 
         let origin = OriginAndExtra::derived([input].into_iter(), QueryRevisionsExtra(Some(extra)));
 
-        assert!(origin.extra().unwrap().cycle_converged);
+        assert!(
+            origin
+                .extra()
+                .unwrap()
+                .transferred
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
         assert_eq!(
             origin.origin().edges().iter().collect::<Vec<_>>(),
             vec![input]
@@ -2475,13 +2532,19 @@ mod tests {
     fn assigned_origin_with_extra_keeps_the_key() {
         let key = key(231, 10_842_122, 41);
         let mut origin = OriginAndExtra::assigned(key);
-        origin.get_or_insert_extra().cycle_converged = true;
+        origin.get_or_insert_extra().transferred = crate::sync::atomic::AtomicBool::new(true);
 
         assert_eq!(
             origin.allocation_size(),
             size_of::<AssignedOriginAndExtra>()
         );
-        assert!(origin.extra().unwrap().cycle_converged);
+        assert!(
+            origin
+                .extra()
+                .unwrap()
+                .transferred
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
         let QueryOriginRef::Assigned(stored_key) = origin.origin() else {
             panic!("expected assigned origin");
         };

@@ -91,6 +91,14 @@ where
             claim_guard.set_release_mode(ReleaseMode::TransferTo(owner));
         }
         let versioned = provisional || zalsa.versions.private(database_key_index).is_some();
+        if versioned {
+            zalsa.versions.own_outputs(
+                zalsa,
+                database_key_index,
+                completed_query.revisions.tracked_struct_ids(),
+                &completed_query.stale_tracked_structs,
+            );
+        }
         if let Some(old_memo) = opt_old_memo {
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
@@ -115,7 +123,9 @@ where
         }
 
         #[cfg(not(feature = "persistence"))]
-        completed_query.revisions.discard_edges_if_never_change();
+        if !versioned {
+            completed_query.revisions.discard_edges_if_never_change();
+        }
 
         let memo = Memo::new(
             Some(new_value),
@@ -339,6 +349,8 @@ where
         active_query: ActiveQueryGuard<'db>,
         opt_old_header: Option<&MemoHeader>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
+        let mut active_query = active_query;
+        active_query.zalsa = Some(zalsa);
         if let Some(old_header) = opt_old_header {
             old_header.seed_active_query(zalsa, &active_query);
         }
@@ -790,11 +802,18 @@ fn assert_no_new_cycle_heads(
 }
 
 pub(super) fn complete_cycle_query(
-    _zalsa: &Zalsa,
+    zalsa: &Zalsa,
     active_query: ActiveQueryGuard<'_>,
     iteration: IterationStamp,
 ) -> CompletedQuery {
+    let key = active_query.database_key_index;
     let completed_query = active_query.pop(iteration);
+    zalsa.versions.own_outputs(
+        zalsa,
+        key,
+        completed_query.revisions.tracked_struct_ids(),
+        &completed_query.stale_tracked_structs,
+    );
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query

@@ -463,6 +463,9 @@ impl Zalsa {
                 .reset_for_new_revision(self.runtime.table_mut());
         }
         self.versions.collect();
+        for (output, owner) in self.versions.expired_outputs() {
+            output.remove_stale_output(self, owner);
+        }
 
         new_revision
     }
