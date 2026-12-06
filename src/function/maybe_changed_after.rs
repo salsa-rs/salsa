@@ -6,6 +6,7 @@ use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
+use crate::zalsa_local::{ExecutionRead, ExecutionReads};
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
@@ -587,39 +588,6 @@ fn maybe_changed_after_cold_cycle(
 // A historical edge points to an already completed execution. Traverse that
 // acyclic history at its original read position. End the walk immediately if
 // an earlier read invalidates the path to a later one.
-enum Reads<'a> {
-    Local(crate::zalsa_local::QueryEdgeIter<'a>),
-    Mixed(std::slice::Iter<'a, crate::zalsa_local::ExecutionInput>),
-}
-
-enum Read<'a> {
-    Input(DatabaseKeyIndex),
-    Memo(&'a super::IterationMemo),
-}
-
-impl<'a> Reads<'a> {
-    fn new(revisions: &'a QueryRevisions) -> Self {
-        match revisions.execution_origin() {
-            Some(origin) => Self::Mixed(origin.inputs().iter()),
-            None => Self::Local(revisions.local_origin().edges().iter()),
-        }
-    }
-
-    fn next(&mut self) -> Option<Read<'a>> {
-        use crate::zalsa_local::ExecutionInput;
-        match self {
-            // Outputs belong to the historical execution, not its reader.
-            Self::Local(edges) => edges
-                .find(|e| e.kind() == QueryEdgeKind::Input)
-                .map(|e| Read::Input(e.key())),
-            Self::Mixed(inputs) => inputs.next().map(|input| match input {
-                ExecutionInput::Historical(memo) => Read::Memo(memo),
-                ExecutionInput::Logical(edge) => Read::Input(edge.key()),
-            }),
-        }
-    }
-}
-
 fn verify_execution(
     db: RawDatabase,
     zalsa: &Zalsa,
@@ -646,19 +614,20 @@ fn verify_execution(
         Some(first) => first != key && seen_inputs.insert(key),
     };
     let mut local_only = crate::hash::FxHashSet::default();
-    let mut stack: smallvec::SmallVec<[_; 4]> = smallvec::smallvec![(None, Reads::new(revisions))];
+    let mut stack: smallvec::SmallVec<[_; 4]> =
+        smallvec::smallvec![(None, ExecutionReads::new(revisions))];
     #[cfg(feature = "accumulator")]
     let mut inputs = InputAccumulatedValues::Empty;
     while let Some((_, frame)) = stack.last_mut() {
         match frame.next() {
-            Some(Read::Memo(header)) => {
+            Some(ExecutionRead::Memo(header)) => {
                 if *header.checked.lock() != Some(interval)
                     && !local_only.contains(&std::sync::Arc::as_ptr(header))
                 {
-                    stack.push((Some(header), Reads::new(&header.revisions)));
+                    stack.push((Some(header), ExecutionReads::new(&header.revisions)));
                 }
             }
-            Some(Read::Input(key))
+            Some(ExecutionRead::Input(key))
                 if !zalsa
                     .lookup_ingredient(key.ingredient_index())
                     .is_input_field()
@@ -666,7 +635,7 @@ fn verify_execution(
             {
                 continue;
             }
-            Some(Read::Input(key)) => match key.maybe_changed_after(db, zalsa, since) {
+            Some(ExecutionRead::Input(key)) => match key.maybe_changed_after(db, zalsa, since) {
                 VerifyResult::Changed => return VerifyResult::changed(),
                 #[cfg(feature = "accumulator")]
                 VerifyResult::Unchanged { accumulated } => inputs |= accumulated,

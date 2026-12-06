@@ -470,66 +470,96 @@ pub(crate) struct QueryRevisions {
     pub(super) verified_final: AtomicBool,
 }
 
-/// A memo's ordered direct inputs. Historical edges borrow a published memo
-/// header, so looking up a logical slot cannot redirect an earlier observation.
-pub(crate) enum ExecutionInput {
-    Logical(QueryEdge),
-    Historical(crate::function::IterationMemo),
+/// Position of an exact execution among this memo's ordinary local edges.
+pub(crate) struct IterationLink {
+    position: usize,
+    pub(crate) header: crate::function::IterationMemo,
 }
 
 pub(crate) struct ExecutionOrigin {
-    inputs: ThinVec<ExecutionInput>,
+    links: ThinVec<IterationLink>,
 }
 
 impl ExecutionOrigin {
     #[cfg(feature = "salsa_unstable")]
     pub(crate) fn sources(&self) -> impl Iterator<Item = &crate::function::IterationMemo> {
-        self.inputs.iter().filter_map(|edge| match edge {
-            ExecutionInput::Historical(header) => Some(header),
-            ExecutionInput::Logical(_) => None,
-        })
+        self.links.iter().map(|link| &link.header)
     }
 
-    pub(crate) fn inputs(&self) -> &[ExecutionInput] {
-        &self.inputs
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            links: ThinVec::with_capacity(cap),
+        }
     }
+    pub(crate) fn push(&mut self, position: usize, header: crate::function::IterationMemo) {
+        self.links.push(IterationLink { position, header });
+    }
+}
 
-    // Compatibility for consumers requiring conventional keys (serialization,
-    // accumulator enumeration, and cycle paths with owned outputs).
+pub(crate) enum ExecutionRead<'a> {
+    Input(DatabaseKeyIndex),
+    Memo(&'a crate::function::IterationMemo),
+}
+
+/// Merge ordinary inputs with the executions observed between them.
+/// Multiple links at the same position retain their observation order.
+pub(crate) struct ExecutionReads<'a> {
+    edges: QueryEdgeIter<'a>,
+    links: &'a [IterationLink],
+    position: usize,
+}
+
+impl<'a> ExecutionReads<'a> {
+    pub(crate) fn new(revisions: &'a QueryRevisions) -> Self {
+        Self {
+            edges: revisions.local_origin().edges().iter(),
+            links: revisions.execution_origin().map_or(&[], |o| &o.links),
+            position: 0,
+        }
+    }
+}
+
+impl<'a> Iterator for ExecutionReads<'a> {
+    type Item = ExecutionRead<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some((first, rest)) = self.links.split_first()
+            && first.position == self.position
+        {
+            self.links = rest;
+            return Some(ExecutionRead::Memo(&first.header));
+        }
+        // Outputs stay with the execution that owns them.
+        let edge = self.edges.find(|e| e.kind() == QueryEdgeKind::Input)?;
+        self.position += 1;
+        Some(ExecutionRead::Input(edge.key()))
+    }
+}
+
+impl QueryRevisions {
+    // Compatibility for serialization, accumulator enumeration, and cycles with outputs.
     fn projected(&self) -> Vec<QueryEdge> {
         let mut result = crate::hash::FxIndexSet::default();
         let mut visited = crate::hash::FxHashSet::default();
-        let mut stack = vec![self.inputs.iter()];
+        let mut stack = vec![ExecutionReads::new(self)];
         while let Some(cursor) = stack.last_mut() {
             match cursor.next() {
                 None => {
                     stack.pop();
                 }
-                Some(ExecutionInput::Logical(edge)) => {
-                    result.insert(*edge);
+                Some(ExecutionRead::Input(key)) => {
+                    result.insert(QueryEdge::input(key));
                 }
-                Some(ExecutionInput::Historical(header)) => {
+                Some(ExecutionRead::Memo(header)) => {
                     if visited.insert(std::sync::Arc::as_ptr(header)) {
-                        if let Some(child) = header.revisions.execution_origin() {
-                            stack.push(child.inputs.iter());
-                        } else {
-                            result.extend(
-                                header
-                                    .revisions
-                                    .local_origin()
-                                    .inputs()
-                                    .map(QueryEdge::input),
-                            );
-                        }
+                        stack.push(ExecutionReads::new(&header.revisions));
                     }
                 }
             }
         }
         result.into_iter().collect()
     }
-}
 
-impl QueryRevisions {
     pub(crate) fn local_origin(&self) -> QueryOriginRef<'_> {
         self.origin_and_extra.origin()
     }
@@ -539,8 +569,8 @@ impl QueryRevisions {
         temp: &'a mut Vec<QueryEdge>,
     ) -> QueryOriginRef<'a> {
         match self.execution_origin() {
-            Some(origin) => {
-                *temp = origin.projected();
+            Some(_) => {
+                *temp = self.projected();
                 QueryOriginRef::Derived(QueryEdges::wide(temp))
             }
             None => self.local_origin(),
@@ -551,12 +581,12 @@ impl QueryRevisions {
         self.extra()?.source.as_ref()
     }
 
-    pub(crate) fn take_execution_inputs(&mut self) -> Option<ThinVec<ExecutionInput>> {
-        Some(self.origin_and_extra.extra_mut()?.source.take()?.inputs)
+    pub(crate) fn take_iteration_links(&mut self) -> Option<ThinVec<IterationLink>> {
+        Some(self.origin_and_extra.extra_mut()?.source.take()?.links)
     }
 
-    pub(crate) fn set_execution_origin(&mut self, inputs: ThinVec<ExecutionInput>) {
-        self.origin_and_extra.get_or_insert_extra().source = Some(ExecutionOrigin { inputs });
+    pub(crate) fn set_execution_origin(&mut self, origin: ExecutionOrigin) {
+        self.origin_and_extra.get_or_insert_extra().source = Some(origin);
     }
 
     #[inline]
@@ -741,7 +771,7 @@ impl QueryRevisionsExtraInner {
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
         let history = source.as_ref().map_or(0, |origin| {
-            2 * size_of::<usize>() + origin.inputs.capacity() * size_of::<ExecutionInput>()
+            2 * size_of::<usize>() + origin.links.capacity() * size_of::<IterationLink>()
         });
         history
             + b

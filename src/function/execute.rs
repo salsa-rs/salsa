@@ -964,7 +964,7 @@ pub(super) fn complete_cycle_query(
                 )
             });
     let mut history =
-        retain.then(|| thin_vec::ThinVec::with_capacity(detached_query.input_outputs().len()));
+        retain.then(|| crate::zalsa_local::ExecutionOrigin::with_capacity(reads.len()));
     collect_cycle_dependencies(
         zalsa,
         detached_query.input_outputs(),
@@ -992,15 +992,15 @@ pub(super) fn complete_cycle_query(
     completed_query
 }
 
-/// Collect dependencies in first-read order. With history enabled, flush the
-/// ordinary inputs at each observed execution and retain a link to its header.
+/// Collect ordinary edges in first-read order. Record each observed execution
+/// at its position between these edges, even for repeated reads of one key.
 fn collect_cycle_dependencies(
     zalsa: &Zalsa,
     direct_input_outputs: &FxIndexSet<QueryEdge>,
     reads: &[crate::active_query::IterationRead],
     flattened: &mut FxIndexSet<QueryEdge>,
     seen: &mut FxHashSet<DatabaseKeyIndex>,
-    mut history: Option<&mut thin_vec::ThinVec<crate::zalsa_local::ExecutionInput>>,
+    mut history: Option<&mut crate::zalsa_local::ExecutionOrigin>,
 ) {
     // Don't insert the key of `head` here. This is important to ensure that we copy over the
     // dependencies from this memo in the previous iteration.
@@ -1012,14 +1012,7 @@ fn collect_cycle_dependencies(
             replaced |= read.new_edge;
             if let Some(source) = &read.source {
                 if let Some(parts) = &mut history {
-                    parts.extend(
-                        flattened
-                            .drain(..)
-                            .map(crate::zalsa_local::ExecutionInput::Logical),
-                    );
-                    parts.push(crate::zalsa_local::ExecutionInput::Historical(
-                        source.clone(),
-                    ));
+                    parts.push(flattened.len(), source.clone());
                 } else {
                     super::extend_flattened_inputs(
                         flattened,
@@ -1033,13 +1026,6 @@ fn collect_cycle_dependencies(
         if !replaced && let Some(&edge) = direct_input_outputs.get_index(position) {
             flatten_edge(zalsa, edge, flattened, seen);
         }
-    }
-    if let Some(parts) = history {
-        parts.extend(
-            flattened
-                .drain(..)
-                .map(crate::zalsa_local::ExecutionInput::Logical),
-        );
     }
 }
 

@@ -225,14 +225,13 @@ impl Drop for IterationHeader {
     fn drop(&mut self) {
         // Bound stack use when the final reader releases a chain spanning
         // many participants and iterations. Only drain uniquely owned headers.
-        let Some(inputs) = self.header.revisions.take_execution_inputs() else {
+        let Some(inputs) = self.header.revisions.take_iteration_links() else {
             return;
         };
         let mut pending = inputs;
         while let Some(input) = pending.pop() {
-            if let crate::zalsa_local::ExecutionInput::Historical(child) = input
-                && let Some(mut child) = std::sync::Arc::into_inner(child)
-                && let Some(inputs) = child.header.revisions.take_execution_inputs()
+            if let Some(mut child) = std::sync::Arc::into_inner(input.header)
+                && let Some(inputs) = child.header.revisions.take_iteration_links()
             {
                 pending.extend(inputs);
             }
