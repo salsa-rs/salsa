@@ -111,8 +111,8 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// The backing memory for those values can only be freed once an `&mut`-reference to the
     /// database is created.
     ///
-    /// **Important:** to actually receive resets, the ingredient must set
-    /// [`IngredientRequiresReset::RESET_ON_NEW_REVISION`] to true.
+    /// **Important:** to actually receive resets, the ingredient must return
+    /// true from `requires_reset_for_new_revision`.
     fn reset_for_new_revision(&mut self, table: &mut Table) {
         _ = table;
         panic!(

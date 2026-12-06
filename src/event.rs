@@ -77,7 +77,7 @@ pub enum EventKind {
     /// the current revision has been cancelled.
     WillCheckCancellation,
 
-    /// Indicates that one [`Handle`](`crate::Handle`) has set the cancellation flag.
+    /// Indicates that a database handle has set the cancellation flag.
     /// When other active handles execute salsa methods, they will observe this flag
     /// and panic with a sentinel value of type [`Cancelled`](`crate::Cancelled`).
     DidSetCancellationFlag,

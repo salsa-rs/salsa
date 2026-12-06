@@ -175,7 +175,7 @@ pub struct Zalsa {
 
 /// All fields on Zalsa are locked behind [`Mutex`]es and [`RwLock`]s and cannot enter
 /// inconsistent states. The contents of said fields are largely ID mappings, with the exception
-/// of [`Runtime::dependency_graph`]. However, [`Runtime::dependency_graph`] does not
+/// of `Runtime::dependency_graph`. However, `Runtime::dependency_graph` does not
 /// invoke any queries and as such there will be no panic from code downstream of Salsa. It can only
 /// panic if an assertion inside of Salsa fails.
 impl RefUnwindSafe for Zalsa {}
