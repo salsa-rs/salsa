@@ -522,10 +522,23 @@ impl MemoHeader {
                             return changed_at <= verified_at;
                         }
                         // Other ingredients can execute queries or emit validation events.
-                        !seen.insert(edge)
-                            || key
-                                .maybe_changed_after(db, zalsa, verified_at)
-                                .is_unchanged()
+                        if !seen.insert(edge) {
+                            return true;
+                        }
+                        // Entering through another participant can reach a historical
+                        // query before the caller that interned its argument. Its memo
+                        // table is in a reusable slot. Re-execute from this entry to
+                        // establish the key's lifetime before accessing that table.
+                        let slot = zalsa.ingredient_index(key.key_index());
+                        if slot != key.ingredient_index()
+                            && !zalsa
+                                .lookup_ingredient(slot)
+                                .ready_for_validation(zalsa, key.key_index())
+                        {
+                            return false;
+                        }
+                        key.maybe_changed_after(db, zalsa, verified_at)
+                            .is_unchanged()
                     };
                     let own = self.revisions.step().unwrap();
                     let verify = || root.verify(own, zalsa.current_revision(), check);

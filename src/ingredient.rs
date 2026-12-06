@@ -38,6 +38,13 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
 
+    /// Whether a historical query keyed by this slot can access its memo table
+    /// without first replaying the computation that supplied the key.
+    #[doc(hidden)]
+    fn ready_for_validation(&self, _zalsa: &Zalsa, _id: Id) -> bool {
+        true
+    }
+
     /// For an input field, the revision of its last write. Checking it is
     /// side-effect free, even for repeated reads within a cycle history.
     #[doc(hidden)]
