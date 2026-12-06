@@ -136,7 +136,9 @@ where
             }
         };
 
-        if let Some((private, reuse)) = zalsa.versions.claimed(database_key_index) {
+        if claim_guard.reclaimed()
+            && let Some((private, reuse)) = zalsa.versions.transferred(database_key_index)
+        {
             return if reuse {
                 Some(private)
             } else {

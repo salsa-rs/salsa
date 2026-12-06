@@ -10,7 +10,7 @@ use crate::DatabaseKeyIndex;
 use crate::hash::{FxHashMap, FxHashSet};
 use crate::revision::AtomicRevision;
 use crate::sync::{
-    Mutex,
+    Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
 use crate::zalsa::Zalsa;
@@ -356,7 +356,7 @@ impl VersionStore {
     ) -> Fetched<'_, C> {
         let mut state = self.state.lock();
         let active = self.insert(&mut state, key, Arc::new(memo), working, owner);
-        self.fetched(&state, active)
+        Self::fetched(&state, active)
     }
 
     fn insert(
@@ -386,15 +386,13 @@ impl VersionStore {
         if let Some(entry) = self.retained.get(&id) {
             return Some((entry.key, entry.version()));
         }
-        self.get_locked(&self.state.lock(), id)
-            .map(|(key, memo)| (key, Version::Full(memo)))
+        Self::get_locked(&self.state.lock(), id).map(|(key, memo)| (key, Version::Full(memo)))
     }
 
-    fn get_locked(
-        &self,
-        state: &State,
+    fn get_locked<'db>(
+        state: &MutexGuard<'db, State>,
         id: VersionId,
-    ) -> Option<(DatabaseKeyIndex, &dyn Execution)> {
+    ) -> Option<(DatabaseKeyIndex, &'db dyn Execution)> {
         let entry = state.entries.get(id.0.checked_sub(state.base)? as usize)?;
         // SAFETY: The store owns a strong reference to the allocation until
         // collect(&mut self) or drop. IDs are never reused.
@@ -409,26 +407,23 @@ impl VersionStore {
         self.state.lock().private.get(&key).cloned()
     }
 
-    /// With a claim, only reuse a participant whose heads are in the same
-    /// round. A self-only head needs a body execution.
-    pub(super) fn claimed<C: Configuration>(
+    /// Only a transferred claim can already have a private member. Initializers
+    /// and iterating outer heads still hold their original claim.
+    pub(super) fn transferred<C: Configuration>(
         &self,
         key: DatabaseKeyIndex,
     ) -> Option<(Fetched<'_, C>, bool)> {
-        if !self.active.load(Ordering::Acquire) {
-            return None;
-        }
         let state = self.state.lock();
         let active = state.private.get(&key)?;
         let heads = &active.working.cycle_heads;
-        let reuse = heads.iter_not_eq(key).next().is_some()
-            && heads.iter().all(|head| {
-                state
-                    .private
-                    .get(&head.database_key_index)
-                    .is_some_and(|current| current.working.iteration == head.iteration)
-            });
-        Some((self.fetched(&state, active.clone()), reuse))
+        debug_assert!(heads.iter_not_eq(key).next().is_some());
+        let reuse = heads.iter().all(|head| {
+            state
+                .private
+                .get(&head.database_key_index)
+                .is_some_and(|current| current.working.iteration == head.iteration)
+        });
+        Some((Self::fetched(&state, active.clone()), reuse))
     }
 
     /// A recursive read starts a fresh head set. Earlier readers keep their
@@ -442,7 +437,7 @@ impl VersionStore {
                     Arc::make_mut(active).working.cycle_heads.retain_head(key);
                 }
                 let active = active.clone();
-                return Recursive::Head(self.fetched(&state, active));
+                return Recursive::Head(Self::fetched(&state, active));
             }
             (Some(active.id), active.working.iteration)
         } else {
@@ -450,7 +445,7 @@ impl VersionStore {
             (state.seeds.get(&key).copied(), Default::default())
         };
         Recursive::Initialize {
-            previous: id.map(|id| (id, self.get_locked(&state, id).unwrap().1.typed())),
+            previous: id.map(|id| (id, Self::get_locked(&state, id).unwrap().1.typed())),
             iteration,
         }
     }
@@ -463,15 +458,14 @@ impl VersionStore {
             return None;
         }
         let state = self.state.lock();
-        Some(self.fetched(&state, state.private.get(&key)?.clone()))
+        Some(Self::fetched(&state, state.private.get(&key)?.clone()))
     }
 
-    fn fetched<C: Configuration>(
-        &self,
-        state: &State,
+    fn fetched<'db, C: Configuration>(
+        state: &MutexGuard<'db, State>,
         active: Arc<ActiveVersion>,
-    ) -> Fetched<'_, C> {
-        let memo = self.get_locked(state, active.id).unwrap().1;
+    ) -> Fetched<'db, C> {
+        let memo = Self::get_locked(state, active.id).unwrap().1;
         Fetched {
             memo: memo.typed(),
             active: Some(active),
@@ -557,7 +551,7 @@ impl VersionStore {
                 };
                 selected.push((
                     entry.key,
-                    self.get_locked(&state, id).unwrap().1,
+                    Self::get_locked(&state, id).unwrap().1,
                     publication,
                 ));
             }
@@ -566,7 +560,7 @@ impl VersionStore {
             }
             (
                 commit,
-                self.get_locked(&state, decision).unwrap().1,
+                Self::get_locked(&state, decision).unwrap().1,
                 selected,
                 members,
             )
@@ -610,6 +604,7 @@ impl VersionStore {
         state.seeds.clear();
         let base = state.base;
         state.base = state.next();
+        self.retained.reserve(state.entries.len());
         for (i, entry) in std::mem::take(&mut state.entries).into_iter().enumerate() {
             self.retained.insert(
                 VersionId(base + i as u32),

@@ -370,6 +370,10 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
+    pub(super) fn reclaimed(&self) -> bool {
+        matches!(self.mode, ReleaseMode::SelfOnly)
+    }
+
     pub(super) fn owner(&self) -> Option<DatabaseKeyIndex> {
         if let ReleaseMode::TransferTo(owner) = self.mode {
             Some(owner)

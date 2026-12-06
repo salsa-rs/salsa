@@ -289,26 +289,25 @@ impl MemoHeader {
         let zalsa = claim_guard.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
-        if self.invalid() {
-            return false;
-        }
-        let can_shallow_update = self.shallow_verify_memo(
+        match self.shallow_verify_memo(
             zalsa,
             database_key_index,
             #[cfg(feature = "detailed-trace")]
             has_value,
-        );
-        if can_shallow_update.yes() {
-            self.update_shallow(zalsa, database_key_index, can_shallow_update);
-            true
-        } else {
-            self.deep_verify_memo(
-                db,
-                claim_guard,
-                #[cfg(feature = "detailed-trace")]
-                has_value,
-            )
-            .is_unchanged()
+        ) {
+            ShallowUpdate::Invalid => false,
+            ShallowUpdate::No => self
+                .deep_verify_memo(
+                    db,
+                    claim_guard,
+                    #[cfg(feature = "detailed-trace")]
+                    has_value,
+                )
+                .is_unchanged(),
+            update => {
+                self.update_shallow(zalsa, database_key_index, update);
+                true
+            }
         }
     }
 
@@ -328,7 +327,7 @@ impl MemoHeader {
             memo = self.tracing_debug(has_value)
         );
         if self.invalid() {
-            return ShallowUpdate::No;
+            return ShallowUpdate::Invalid;
         }
         let verified_at = self.verified_at.load();
         let revision_now = zalsa.current_revision();
@@ -527,6 +526,9 @@ pub(super) enum ShallowUpdate {
     /// The revision for the memo's durability hasn't changed. It can be marked as verified
     /// in this revision.
     HigherDurability,
+
+    /// A replacement started or the selection is awaiting publication.
+    Invalid,
 
     /// The memo requires a deep verification.
     No,
