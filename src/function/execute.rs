@@ -94,19 +94,17 @@ where
         {
             member.mark_panic_member();
         }
-        if let Some(old) = opt_old_memo
-            && (completed_query.revisions.cycle_member().is_some()
-                || old.header.revisions.cycle_member().is_some())
-        {
-            // A different entry point can skip a previous read. Keep the stamp
-            // monotonic without forcing a change at the current revision.
-            completed_query.revisions.changed_at = completed_query
-                .revisions
-                .changed_at
-                .max(old.header.revisions.changed_at);
-        }
-
         if let Some(old_memo) = opt_old_memo {
+            // A different entry or a cycle exit can change the result while
+            // all reads on the new path are older than the last verification.
+            // Report the change now unless equality and durability allow the
+            // usual cutoff below.
+            if completed_query.revisions.cycle_member().is_some()
+                || old_memo.header.revisions.cycle_member().is_some()
+            {
+                completed_query.revisions.changed_at = zalsa.current_revision();
+            }
+
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
             // "backdate" its `changed_at` revision to be the same as the
