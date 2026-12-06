@@ -462,9 +462,11 @@ impl Zalsa {
             self.ingredients_vec[ingredient.as_u32() as usize]
                 .reset_for_new_revision(self.runtime.table_mut());
         }
-        self.versions.collect();
-        for (output, owner) in self.versions.expired_outputs() {
-            output.remove_stale_output(self, owner);
+        if !self.versions.is_empty() {
+            self.versions.collect();
+            for (output, owner) in self.versions.expired_outputs() {
+                output.remove_stale_output(self, owner);
+            }
         }
 
         new_revision

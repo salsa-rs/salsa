@@ -297,14 +297,12 @@ impl MemoHeader {
             has_value,
         ) {
             ShallowUpdate::Invalid => false,
-            ShallowUpdate::No => self
-                .deep_verify_memo(
-                    db,
-                    claim_guard,
-                    #[cfg(feature = "detailed-trace")]
-                    has_value,
-                )
-                .is_unchanged(),
+            ShallowUpdate::No => self.deep_verify_memo(
+                db,
+                claim_guard,
+                #[cfg(feature = "detailed-trace")]
+                has_value,
+            ),
             update => {
                 self.update_shallow(zalsa, database_key_index, update);
                 true
@@ -327,7 +325,7 @@ impl MemoHeader {
             "{database_key_index:?}: shallow_verify_memo(memo = {memo:#?})",
             memo = self.tracing_debug(has_value)
         );
-        if self.invalid() {
+        if self.revisions.invalid() {
             return ShallowUpdate::Invalid;
         }
         let verified_at = self.verified_at.load();
@@ -377,9 +375,7 @@ impl MemoHeader {
         }
     }
 
-    /// VerifyResult::Unchanged if the memo's value and `changed_at` time is up-to-date in the
-    /// current revision. When this returns Unchanged with no cycle heads, it also updates the
-    /// memo's `verified_at` field if needed to make future calls cheaper.
+    /// Verify the memo under its claim and stamp it if all reads are current.
     ///
     /// Takes a [`ClaimGuard`] argument because this function recursively
     /// walks dependencies of `old_memo` and may even execute them to see if their
@@ -389,7 +385,7 @@ impl MemoHeader {
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
         #[cfg(feature = "detailed-trace")] has_value: bool,
-    ) -> VerifyResult {
+    ) -> bool {
         let zalsa = claim_guard.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
@@ -402,10 +398,7 @@ impl MemoHeader {
                 );
 
                 let result = if let Some(publication) = self.revisions.publication() {
-                    if !publication.verify(db, zalsa) {
-                        return VerifyResult::changed();
-                    }
-                    VerifyResult::unchanged_for_memo(&self.revisions)
+                    publication.verify(db, zalsa)
                 } else {
                     deep_verify_edges(
                         db,
@@ -417,14 +410,12 @@ impl MemoHeader {
                     )
                 };
 
-                if zalsa.versions.has_private(database_key_index) {
-                    return VerifyResult::changed();
+                // A recursive fetch during verification may have started a replacement.
+                if !result || zalsa.versions.has_private(database_key_index) {
+                    return false;
                 }
-                if result.is_unchanged() {
-                    self.mark_as_verified(zalsa, database_key_index);
-                }
-
-                result
+                self.mark_as_verified(zalsa, database_key_index);
+                true
             }
 
             QueryOriginRef::Assigned(_) => {
@@ -439,11 +430,11 @@ impl MemoHeader {
                 // Conditionally specified queries
                 // where the value is specified
                 // in rev 1 but not in rev 2.
-                VerifyResult::changed()
+                false
             }
             QueryOriginRef::DerivedUntracked(_) => {
                 // Untracked inputs? Have to assume that it changed.
-                VerifyResult::changed()
+                false
             }
         }
     }
@@ -456,7 +447,7 @@ fn deep_verify_edges(
     old_verified_at: Revision,
     edges: QueryEdges<'_>,
     database_key_index: DatabaseKeyIndex,
-) -> VerifyResult {
+) -> bool {
     #[cfg(feature = "accumulator")]
     let mut inputs = InputAccumulatedValues::Empty;
 
@@ -474,7 +465,7 @@ fn deep_verify_edges(
 
                 match input_result {
                     VerifyResult::Changed => {
-                        return VerifyResult::changed();
+                        return false;
                     }
                     #[cfg(feature = "accumulator")]
                     VerifyResult::Unchanged { accumulated } => {
@@ -506,17 +497,12 @@ fn deep_verify_edges(
             }
         }
     }
-    let result = VerifyResult::unchanged_with_accumulated(
-        #[cfg(feature = "accumulator")]
-        inputs,
-    );
-
     // This value is only read once the memo is verified. It's therefore safe
     // to write a non-final value here.
     #[cfg(feature = "accumulator")]
     old_revisions.accumulated_inputs.store(inputs);
 
-    result
+    true
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

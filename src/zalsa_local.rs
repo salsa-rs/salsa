@@ -20,6 +20,7 @@ use crate::accumulator::{
 use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::CycleHeads;
 use crate::durability::Durability;
+use crate::function::versions::{ActiveVersion, Publication, VersionId};
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
@@ -445,15 +446,40 @@ pub(crate) struct QueryRevisions {
     #[cfg(feature = "accumulator")]
     pub(super) accumulated_inputs: AtomicInputAccumulatedValues,
 
-    /// A failed verification started a replacement. Retain the old value
-    /// for equality and output reconciliation, including across an unwind.
-    pub(super) invalidated: AtomicBool,
+    /// Zero for an ordinary, reusable slot. Group members must also
+    /// observe the shared publication barrier. Invalidation is sticky.
+    pub(crate) state: crate::sync::atomic::AtomicU8,
 }
 
-use crate::function::versions::{ActiveVersion, Publication, VersionId};
+const GROUP: u8 = 1;
+const INVALID: u8 = 2;
 
 impl QueryRevisions {
+    pub(crate) fn invalidate(&self) {
+        self.state.store(INVALID, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn invalid(&self) -> bool {
+        match self.state.load(Ordering::Acquire) {
+            0 => false,
+            GROUP => !self
+                .extra()
+                .unwrap()
+                .publication
+                .as_ref()
+                .unwrap()
+                .visible(),
+            _ => true,
+        }
+    }
+
+    #[inline]
     pub(crate) fn publication(&self) -> Option<&Publication> {
+        // Invalidated slots can still own a value for comparison during backdating.
+        if self.state.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.extra()?.publication.as_deref()
     }
 
@@ -485,6 +511,7 @@ impl QueryRevisions {
             _ => OriginAndExtra::derived(outputs.into_iter(), QueryRevisionsExtra(Some(extra))),
         };
         Self {
+            state: crate::sync::atomic::AtomicU8::new(GROUP),
             origin_and_extra,
             durability: self.durability.min(decision.durability),
             ..Self::empty()
@@ -531,7 +558,7 @@ impl QueryRevisions {
         let QueryRevisions {
             changed_at: _,
             durability: _,
-            invalidated: _,
+            state: _,
             origin_and_extra,
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
@@ -718,7 +745,7 @@ impl QueryRevisions {
             ),
             #[cfg(feature = "accumulator")]
             accumulated_inputs: Default::default(),
-            invalidated: AtomicBool::new(false),
+            state: Default::default(),
         }
     }
 
@@ -2078,7 +2105,7 @@ pub(crate) mod persistence {
             let QueryRevisions {
                 changed_at,
                 durability,
-                ref invalidated,
+                ref state,
                 #[cfg(feature = "accumulator")]
                     accumulated_inputs: _, // TODO: Support serializing accumulators
                 ref origin_and_extra,
@@ -2089,7 +2116,7 @@ pub(crate) mod persistence {
                 durability,
                 extra: origin_and_extra.extra(),
                 origin: serialized_origin,
-                verified_final: AtomicBool::new(!invalidated.load(Ordering::Relaxed)),
+                verified_final: AtomicBool::new(state.load(Ordering::Relaxed) != super::INVALID),
             }
         }
     }
@@ -2118,7 +2145,13 @@ pub(crate) mod persistence {
                 origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
-                invalidated: AtomicBool::new(!revisions.verified_final.load(Ordering::Relaxed)),
+                state: crate::sync::atomic::AtomicU8::new(
+                    if revisions.verified_final.load(Ordering::Relaxed) {
+                        0
+                    } else {
+                        super::INVALID
+                    },
+                ),
             })
         }
     }

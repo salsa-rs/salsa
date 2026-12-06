@@ -50,11 +50,7 @@ where
         });
 
         if let Some(old) = opt_old_memo.as_ref().filter(|m| m.active.is_none()) {
-            old.memo
-                .header
-                .revisions
-                .invalidated
-                .store(true, crate::sync::atomic::Ordering::Release);
+            old.memo.header.revisions.invalidate();
         }
         let (new_value, mut completed_query) = match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
@@ -79,6 +75,7 @@ where
 
         let provisional = !completed_query.working.cycle_heads.is_empty();
         if provisional && matches!(C::CYCLE_STRATEGY, CycleRecoveryStrategy::Panic) {
+            std::hint::cold_path();
             let owner = outer_cycle(
                 zalsa,
                 claim_guard.zalsa_local(),
@@ -90,6 +87,7 @@ where
         }
         let versioned = provisional || zalsa.versions.has_private(database_key_index);
         if versioned {
+            std::hint::cold_path();
             zalsa.versions.own_outputs(
                 zalsa,
                 database_key_index,
@@ -118,7 +116,7 @@ where
             // outputs and update the tracked struct IDs for seeding the next revision.
             old_memo
                 .header
-                .diff_outputs(zalsa, database_key_index, &completed_query);
+                .diff_outputs(zalsa, database_key_index, &completed_query, versioned);
         }
 
         #[cfg(not(feature = "persistence"))]
@@ -132,6 +130,7 @@ where
             completed_query.revisions,
         );
         let memo = if versioned {
+            std::hint::cold_path();
             let memo = zalsa
                 .versions
                 .stage(database_key_index, memo, completed_query.working);

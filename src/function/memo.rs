@@ -6,7 +6,6 @@ use std::ptr::NonNull;
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
-use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
@@ -215,12 +214,6 @@ impl MemoHeader {
         matches!(self.origin(), QueryOriginRef::Derived(_))
     }
 
-    #[inline]
-    pub(super) fn invalid(&self) -> bool {
-        self.revisions.invalidated.load(Ordering::Acquire)
-            || self.revisions.publication().is_some_and(|p| !p.visible())
-    }
-
     /// Mark memo as having been verified in the `revision_now`, which should
     /// be the current revision.
     /// The caller is responsible to update the memo's `accumulated` state if their accumulated
@@ -320,7 +313,7 @@ impl<C: Configuration> Memo<C> {
     pub(super) fn should_serialize(&self) -> bool {
         // TODO: Serialization is a good opportunity to prune old query results based on
         // the `verified_at` revision.
-        self.value().is_some() && !self.header.invalid()
+        self.value().is_some() && !self.header.revisions.invalid()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {

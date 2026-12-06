@@ -4,7 +4,6 @@ use crate::active_query::CompletedQuery;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
-use crate::sync::atomic::AtomicBool;
 use crate::table::memo::MemoSlot;
 use crate::tracked_struct::TrackedStructInDb;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
@@ -109,7 +108,7 @@ where
                 origin_and_extra: OriginAndExtra::assigned(active_query_key),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(),
-                invalidated: AtomicBool::new(false),
+                state: Default::default(),
             },
             stale_tracked_structs: Vec::new(),
         };
@@ -125,9 +124,12 @@ where
                     &value,
                 );
             }
-            old_memo
-                .header
-                .diff_outputs(zalsa, database_key_index, &completed_query);
+            old_memo.header.diff_outputs(
+                zalsa,
+                database_key_index,
+                &completed_query,
+                is_provisional,
+            );
         }
 
         let memo = Memo::new(Some(value), revision, completed_query.revisions);

@@ -101,7 +101,7 @@ impl Publication {
         self.value = None;
     }
 
-    pub(super) fn visible(&self) -> bool {
+    pub(crate) fn visible(&self) -> bool {
         self.commit.visible.load(Ordering::Acquire)
     }
 }
@@ -376,8 +376,14 @@ impl VersionStore {
         Some((entry.key, unsafe { &*Arc::as_ptr(&entry.memo) }))
     }
 
+    #[inline]
     pub(super) fn has_private(&self, key: DatabaseKeyIndex) -> bool {
-        self.active.load(Ordering::Acquire) && self.state.lock().private.contains_key(&key)
+        self.active.load(Ordering::Acquire) && self.contains_private(key)
+    }
+
+    #[cold]
+    fn contains_private(&self, key: DatabaseKeyIndex) -> bool {
+        self.state.lock().private.contains_key(&key)
     }
 
     /// A member can acquire another outer head after this query read it.
@@ -626,6 +632,11 @@ impl VersionStore {
             state.private.clear();
             *self.active.get_mut() = false;
         }
+    }
+
+    pub(crate) fn is_empty(&mut self) -> bool {
+        let state = self.state.get_mut();
+        self.retained.is_empty() && state.entries.is_empty() && state.outputs.is_empty()
     }
 
     pub(crate) fn collect(&mut self) {

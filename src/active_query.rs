@@ -10,7 +10,6 @@ use crate::accumulator::{
 use crate::hash::FxIndexSet;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
-use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
 use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
 use crate::{Id, cycle::CycleHeads};
@@ -451,7 +450,7 @@ impl QueryCompletion {
                 origin_and_extra,
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: self.accumulated_inputs,
-                invalidated: AtomicBool::new(false),
+                state: Default::default(),
             },
             stale_tracked_structs: self.stale_tracked_structs,
         }
