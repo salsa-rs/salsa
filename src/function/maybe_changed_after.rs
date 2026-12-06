@@ -1,6 +1,6 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
+use crate::cycle::{CycleHeads, ProvisionalStatus};
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
@@ -150,7 +150,6 @@ where
             },
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn inner<'db>(
             sync_table: &'db SyncTable,
             zalsa: &'db Zalsa,
@@ -159,7 +158,6 @@ where
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
-            cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let claim_guard = match sync_table.try_claim(
                 zalsa,
@@ -197,7 +195,6 @@ where
             if old_header.verify_memo(
                 db,
                 &claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
@@ -240,7 +237,6 @@ where
             memo_slot,
             database_key_index,
             revision,
-            C::CYCLE_STRATEGY,
         ) {
             ColdResult::Retry => None,
             ColdResult::Verified(result) => Some(result),
@@ -306,7 +302,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
@@ -336,7 +331,6 @@ impl MemoHeader {
             self.deep_verify_memo(
                 db,
                 claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
             )
@@ -445,7 +439,7 @@ impl MemoHeader {
         );
 
         let verified_at = self.verified_at.load();
-        (self.revisions.step().is_none()
+        (self.revisions.executions().is_none()
             && validate_assignment(
                 zalsa,
                 database_key_index,
@@ -473,7 +467,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
         let zalsa = claim_guard.zalsa();
@@ -495,78 +488,31 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // A former participant without cycle recovery can validate its
-                // recorded step through the converged root below. Without a step,
-                // it must execute again to join any new cycle.
-                if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
-                    && self.was_cycle_participant()
-                    && self.revisions.step().is_none()
-                {
-                    return VerifyResult::changed();
-                }
+                // Completing a derived query with provisional reads records an
+                // execution even if the query itself has no recovery callback.
+                debug_assert!(
+                    !self.was_cycle_participant() || self.revisions.executions().is_some()
+                );
 
                 let verified_at = self.verified_at.load();
 
-                if let Some(root) = self.revisions.root() {
-                    if root.untracked() {
-                        return VerifyResult::changed();
-                    }
-                    let mut seen = crate::hash::FxHashSet::default();
-                    let check = |edge: crate::zalsa_local::QueryEdge| {
-                        debug_assert!(matches!(edge.kind(), QueryEdgeKind::Input));
-                        let key = edge.key();
-                        let ingredient = zalsa.lookup_ingredient(key.ingredient_index());
-                        if let Some(changed_at) =
-                            ingredient.input_field_changed_at(zalsa, key.key_index())
-                        {
-                            return changed_at <= verified_at;
-                        }
-                        // Other ingredients can execute queries or emit validation events.
-                        if !seen.insert(edge) {
-                            return true;
-                        }
-                        // Entering through another participant can reach a historical
-                        // query before the caller that interned its argument. Its memo
-                        // table is in a reusable slot. Re-execute from this entry to
-                        // establish the key's lifetime before accessing that table.
-                        let slot = zalsa.ingredient_index(key.key_index());
-                        if slot != key.ingredient_index()
-                            && !zalsa
-                                .lookup_ingredient(slot)
-                                .ready_for_validation(zalsa, key.key_index())
-                        {
-                            return false;
-                        }
-                        key.maybe_changed_after(db, zalsa, verified_at)
-                            .is_unchanged()
-                    };
-                    let own = self.revisions.step().unwrap();
-                    let verify = || root.verify(own, zalsa.current_revision(), check);
-                    // While verifying a history that ran through a member
-                    // without cycle recovery, re-executing a dirty input
-                    // could encounter that member on the verification stack
-                    // and turn it into a head. Instead re-enter the run
-                    // through the actual caller when an input changes.
-                    let valid = if root.panic_only_member {
-                        claim_guard.zalsa_local().defer_execution(verify)
-                    } else {
-                        verify()
-                    };
-                    if !valid {
-                        return VerifyResult::changed();
-                    }
-                    self.mark_as_verified(zalsa, database_key_index);
-                    return VerifyResult::unchanged();
-                }
-
-                let result = deep_verify_edges(
-                    db,
-                    zalsa,
-                    &self.revisions,
-                    verified_at,
-                    edges,
-                    database_key_index,
-                );
+                let result = if let Some(run) = self.revisions.executions() {
+                    VerifyResult::changed_if(!run.verify(
+                        db,
+                        zalsa,
+                        claim_guard.zalsa_local(),
+                        verified_at,
+                    ))
+                } else {
+                    deep_verify_edges(
+                        db,
+                        zalsa,
+                        &self.revisions,
+                        verified_at,
+                        edges,
+                        database_key_index,
+                    )
+                };
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -718,7 +664,11 @@ fn validate_assignment(
         {
             return false;
         }
-        let Some(committed) = header.revisions.step().and_then(|step| step.root()) else {
+        let Some(committed) = header
+            .revisions
+            .executions()
+            .and_then(|run| run.step.published_root())
+        else {
             return false;
         };
         if root.as_ref().is_some_and(|r| !Arc::ptr_eq(r, &committed)) {

@@ -169,7 +169,8 @@ impl ActiveQuery {
     }
 
     fn add_step_read(&mut self, revisions: &QueryRevisions, kind: ReadKind) {
-        if let Some(step) = revisions.step() {
+        if let Some(run) = revisions.executions() {
+            let step = &run.step;
             self.reads.push(self.input_outputs.len(), step, kind);
             self.untracked_read |= step.untracked();
         } else {

@@ -214,9 +214,11 @@ impl MemoHeader {
         // converged round. A coincidentally matching iteration number is
         // insufficient if an earlier memo was replaced during verification.
         if self.may_be_provisional()
-            && let Some(root) = self.revisions.step().and_then(|s| s.root())
+            && self
+                .revisions
+                .executions()
+                .is_some_and(|run| run.promote_if_published())
         {
-            self.revisions.commit(&root);
             self.revisions.verified_final.store(true, Ordering::Release);
         }
     }
@@ -248,7 +250,9 @@ impl MemoHeader {
     /// True if this may be a provisional cycle-iteration result.
     #[inline]
     pub(super) fn may_be_provisional(&self) -> bool {
-        // Pairs with publishing the committed proof on this participant.
+        // Promotion installs the committed root before the Release store. A reader
+        // that sees true skips promotion, so it must already see that root. Verifying
+        // just the participant's step would miss any inputs the head read later.
         !self.revisions.verified_final.load(Ordering::Acquire)
     }
 

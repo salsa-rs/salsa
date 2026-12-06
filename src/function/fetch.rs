@@ -155,7 +155,6 @@ where
             && old_memo.header.verify_memo(
                 db.into(),
                 &claim_guard,
-                C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]
                 true,
             )

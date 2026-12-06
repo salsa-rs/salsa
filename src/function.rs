@@ -6,7 +6,6 @@ use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::database::RawDatabase;
@@ -606,7 +605,7 @@ impl memo::MemoHeader {
         let iteration = self.revisions.iteration();
         let verified_at = self.verified_at.load();
 
-        if self.revisions.verified_final.load(Ordering::Acquire) {
+        if !self.may_be_provisional() {
             ProvisionalStatus::Final {
                 iteration,
                 verified_at,
@@ -714,13 +713,9 @@ mod persistence {
                     // Versioned origins use snapshot-local links instead of
                     // substituting the transitive inputs for each member.
                     let revisions = &memo.header.revisions;
-                    let history = revisions.step().and_then(|own| {
-                        crate::cycle::step::persistence::History::save(
-                            zalsa,
-                            own,
-                            revisions.root()?,
-                        )
-                    });
+                    let history = revisions
+                        .executions()
+                        .and_then(|run| crate::cycle::step::persistence::History::save(zalsa, run));
                     let flattened_origin = if let Some(history) = history {
                         PersistentQueryOrigin::Executions(history)
                     } else {

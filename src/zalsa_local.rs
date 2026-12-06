@@ -1,4 +1,4 @@
-use crate::cycle::step::{ReadKind, Step};
+use crate::cycle::step::{Executions, ReadKind, Step};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
@@ -489,29 +489,19 @@ impl QueryRevisions {
 
     #[inline]
     pub(crate) fn effective_durability(&self) -> Durability {
-        self.root()
-            .map_or(self.durability, |s| self.durability.min(s.durability))
+        self.executions().map_or(self.durability, |run| {
+            self.durability.min(run.root().durability)
+        })
     }
 
-    pub(crate) fn step(&self) -> Option<&Arc<Step>> {
-        Some(&self.origin_and_extra.versioned()?.step)
+    pub(crate) fn executions(&self) -> Option<&Executions> {
+        Some(self.origin_and_extra.versioned()?.proof.executions())
     }
 
     /// Can the direct inputs represent this memo when substituting an
     /// ephemeral query or falling back from a non-persistable history?
     pub(crate) fn can_serialize_dependencies(&self) -> bool {
-        !self.is_derived_untracked() && self.step().is_none()
-    }
-
-    pub(crate) fn root(&self) -> Option<&Arc<Step>> {
-        let history = self.origin_and_extra.versioned()?;
-        Some(history.committed.get().unwrap_or(&history.step))
-    }
-
-    pub(crate) fn commit(&self, root: &Arc<Step>) {
-        if let Some(history) = self.origin_and_extra.versioned() {
-            history.committed.get_or_init(|| Arc::clone(root));
-        }
+        !self.is_derived_untracked() && self.executions().is_none()
     }
 
     /// Discard dependency and output edges that a never-changing query will
@@ -663,7 +653,7 @@ impl QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
-            cycle_heads: empty_cycle_heads().clone(),
+            cycle_heads: CycleHeads::default(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
             needs_iteration: None,
@@ -1053,10 +1043,7 @@ impl OriginAndExtra {
         } else {
             DerivedOriginKind::Derived
         };
-        let proof = VersionedProof::Ready(Executions {
-            step,
-            committed: std::sync::OnceLock::new(),
-        });
+        let proof = VersionedProof::Ready(Executions::new(step));
         Self::from_proof(kind, proof, extra)
     }
 
@@ -1299,7 +1286,7 @@ impl OriginAndExtra {
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
         if let Some(history) = self.versioned() {
-            return history.step.origin();
+            return history.proof.executions().step.origin();
         }
         let tag = self.tag.origin();
         match tag.kind() {
@@ -1373,7 +1360,7 @@ impl OriginAndExtra {
     pub(crate) fn allocation_size(&self) -> usize {
         #[cfg(feature = "salsa_unstable")]
         if let Some(history) = self.versioned() {
-            let root = history.committed.get().unwrap_or(&history.step);
+            let root = history.proof.executions().root();
             return size_of::<VersionedOriginAndExtra>()
                 + history.extra.allocation_size()
                 + crate::cycle::step::memory::size(root);
@@ -1549,11 +1536,6 @@ struct VersionedOriginAndExtra {
     proof: VersionedProof,
 }
 
-pub(crate) struct Executions {
-    pub(crate) step: Arc<Step>,
-    pub(crate) committed: std::sync::OnceLock<Arc<Step>>,
-}
-
 pub(crate) enum VersionedProof {
     Ready(Executions),
     /// Only used if the deserializer reorders ingredients or memo entries.
@@ -1561,11 +1543,10 @@ pub(crate) enum VersionedProof {
     Deferred(Arc<std::sync::OnceLock<Executions>>),
 }
 
-impl std::ops::Deref for VersionedOriginAndExtra {
-    type Target = Executions;
+impl VersionedProof {
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        match &self.proof {
+    fn executions(&self) -> &Executions {
+        match self {
             VersionedProof::Ready(run) => run,
             #[cfg(feature = "persistence")]
             VersionedProof::Deferred(pending) => pending.get().expect("incomplete cycle snapshot"),

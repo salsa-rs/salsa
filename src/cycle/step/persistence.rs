@@ -5,10 +5,10 @@
 
 use std::cell::RefCell;
 
+use super::Executions;
 use super::{Arc, Durability, OnceLock, OriginAndExtra, QueryEdge, ReadKind, Reads, Step};
 use crate::hash::FxHashMap;
 use crate::zalsa::Zalsa;
-use crate::zalsa_local::Executions;
 use serde::{Deserialize, Serialize};
 
 type Id = usize;
@@ -158,12 +158,12 @@ impl Registry {
 }
 
 impl History {
-    pub(crate) fn save(zalsa: &Zalsa, own: &Arc<Step>, root: &Arc<Step>) -> Option<Self> {
+    pub(crate) fn save(zalsa: &Zalsa, run: &Executions) -> Option<Self> {
         REGISTRY.with(|slot| {
             let mut slot = slot.borrow_mut();
             let registry = slot.as_mut()?;
-            let root = registry.save(zalsa, root)?;
-            let own = registry.save(zalsa, own)?;
+            let root = registry.save(zalsa, run.root())?;
+            let own = registry.save(zalsa, &run.step)?;
             let first_id = registry.next - registry.pending.len();
             Some(History {
                 own,

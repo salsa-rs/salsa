@@ -12,8 +12,12 @@ use smallvec::SmallVec;
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
 
+use crate::database::RawDatabase;
 use crate::revision::AtomicRevision;
-use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryEdgeIter, QueryOriginRef};
+use crate::zalsa::Zalsa;
+use crate::zalsa_local::{
+    OriginAndExtra, QueryEdge, QueryEdgeIter, QueryEdgeKind, QueryOriginRef, ZalsaLocal,
+};
 use crate::{Durability, Revision};
 
 /// Both kinds participate in verification. Only fresh executions
@@ -79,6 +83,86 @@ struct Read {
     step: Arc<Step>,
 }
 
+/// The execution that produced a memo and the converged execution that can
+/// validate it. The memo keeps the root alive after promotion, so that the
+/// steps themselves need only weak back pointers.
+pub(crate) struct Executions {
+    pub(crate) step: Arc<Step>,
+    committed: OnceLock<Arc<Step>>,
+}
+
+impl Executions {
+    pub(crate) fn new(step: Arc<Step>) -> Self {
+        Self {
+            step,
+            committed: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn promote_if_published(&self) -> bool {
+        let Some(root) = self.step.published_root() else {
+            return false;
+        };
+        self.committed.get_or_init(|| root);
+        true
+    }
+
+    pub(crate) fn root(&self) -> &Arc<Step> {
+        self.committed.get().unwrap_or(&self.step)
+    }
+
+    pub(crate) fn verify(
+        &self,
+        db: RawDatabase<'_>,
+        zalsa: &Zalsa,
+        local: &ZalsaLocal,
+        verified_at: Revision,
+    ) -> bool {
+        let root = self.root();
+        if root.untracked() {
+            return false;
+        }
+        let mut seen = crate::hash::FxHashSet::default();
+        let check = |edge: QueryEdge| {
+            debug_assert!(matches!(edge.kind(), QueryEdgeKind::Input));
+            let key = edge.key();
+            let ingredient = zalsa.lookup_ingredient(key.ingredient_index());
+            if let Some(changed_at) = ingredient.input_field_changed_at(zalsa, key.key_index()) {
+                return changed_at <= verified_at;
+            }
+            // Other ingredients can execute queries or emit validation events.
+            if !seen.insert(edge) {
+                return true;
+            }
+            // Entering through another participant can reach a historical
+            // query before the caller that interned its argument. Its memo
+            // table is in a reusable slot. Re-execute from this entry to
+            // establish the key's lifetime before accessing that table.
+            let slot = zalsa.ingredient_index(key.key_index());
+            if slot != key.ingredient_index()
+                && !zalsa
+                    .lookup_ingredient(slot)
+                    .ready_for_validation(zalsa, key.key_index())
+            {
+                return false;
+            }
+            key.maybe_changed_after(db, zalsa, verified_at)
+                .is_unchanged()
+        };
+        let verify = || root.verify(&self.step, zalsa.current_revision(), check);
+        // While verifying a history that ran through a member
+        // without cycle recovery, re-executing a dirty input
+        // could encounter that member on the verification stack
+        // and turn it into a head. Instead re-enter the run
+        // through the actual caller when an input changes.
+        if root.panic_only_member {
+            local.defer_execution(verify)
+        } else {
+            verify()
+        }
+    }
+}
+
 pub(crate) struct Step {
     committed: OnceLock<Weak<Step>>,
     origin: OriginAndExtra,
@@ -87,7 +171,7 @@ pub(crate) struct Step {
     verified_at: AtomicRevision,
     dirty_at: AtomicRevision,
     specifies: bool,
-    pub(crate) panic_only_member: bool,
+    panic_only_member: bool,
 }
 
 impl fmt::Debug for Step {
@@ -131,7 +215,7 @@ impl Step {
     pub(crate) fn publish(self: &Arc<Self>, on_output: impl Fn(crate::DatabaseKeyIndex)) {
         let mut outputs = Vec::new();
         let root = Arc::downgrade(self);
-        let mut queue = smallvec::SmallVec::<[&Step; 8]>::new();
+        let mut queue = SmallVec::<[&Step; 8]>::new();
         queue.push(self);
         while let Some(step) = queue.pop() {
             if step.committed.get().is_some() || step.committed.set(root.clone()).is_err() {
@@ -154,7 +238,7 @@ impl Step {
         }
     }
 
-    pub(crate) fn root(&self) -> Option<Arc<Step>> {
+    pub(crate) fn published_root(&self) -> Option<Arc<Step>> {
         self.committed.get()?.upgrade()
     }
 
@@ -170,12 +254,7 @@ impl Step {
     /// bounds the native stack even for histories spanning many iterations.
     /// Cache success on immutable steps so that shared subgraphs are checked
     /// once across requests for different participants.
-    pub(crate) fn verify(
-        &self,
-        own: &Self,
-        now: Revision,
-        mut check: impl FnMut(QueryEdge) -> bool,
-    ) -> bool {
+    fn verify(&self, own: &Self, now: Revision, mut check: impl FnMut(QueryEdge) -> bool) -> bool {
         if self.verified_at.load() == now {
             return true;
         }

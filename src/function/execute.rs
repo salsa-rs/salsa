@@ -82,8 +82,8 @@ where
         if let Some(old_memo) = opt_old_memo {
             // A different entry point can drop dependencies of the published
             // execution. Its replacement must not move the stamp backwards.
-            if completed_query.revisions.step().is_some()
-                || old_memo.header.revisions.step().is_some()
+            if completed_query.revisions.executions().is_some()
+                || old_memo.header.revisions.executions().is_some()
             {
                 completed_query.revisions.changed_at = completed_query
                     .revisions
@@ -124,9 +124,10 @@ where
         );
 
         if !memo.header.may_be_provisional()
-            && let Some(step) = memo.header.revisions.step()
+            && let Some(run) = memo.header.revisions.executions()
         {
-            step.publish(|key| super::maybe_changed_after::promote_assignment(zalsa, key));
+            run.step
+                .publish(|key| super::maybe_changed_after::promote_assignment(zalsa, key));
         }
 
         if claim_guard.complete() {
