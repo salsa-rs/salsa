@@ -34,6 +34,8 @@ mod execute;
 mod fetch;
 mod maybe_changed_after;
 mod memo;
+#[cfg(feature = "salsa_unstable")]
+pub(crate) use memo::IterationMemo;
 mod specify;
 mod sync;
 
@@ -320,13 +322,9 @@ where
         &'db self,
         zalsa: &'db Zalsa,
         id: Id,
-        mut memo: memo::Memo<C>,
+        memo: memo::Memo<C>,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<C> {
-        if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
-            tracked_struct_ids.shrink_to_fit();
-        }
-
         // We convert to a `NonNull` here as soon as possible because we are going to alias
         // into the `Box`, which is a `noalias` type.
         // FIXME: Use `Box::into_non_null` once stable

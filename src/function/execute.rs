@@ -59,7 +59,7 @@ where
                     db,
                     zalsa,
                     claim_guard.zalsa_local().push_query(database_key_index),
-                    opt_old_memo.map(|memo| &memo.header),
+                    opt_old_memo.map(|memo| &*memo.header),
                 );
 
                 // Ordinary queries don't need a cycle iteration stamp. Keeping the default avoids
@@ -186,7 +186,7 @@ where
                 active_query,
                 last_provisional_memo_opt
                     .or(opt_old_memo)
-                    .map(|memo| &memo.header),
+                    .map(|memo| &*memo.header),
             );
 
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =

@@ -133,6 +133,7 @@ impl Memo for DummyMemo {
     fn memory_usage(&self) -> crate::database::MemoInfo {
         crate::database::MemoInfo {
             debug_name: "dummy",
+            shared_header: Vec::new(),
             output: crate::database::SlotInfo {
                 debug_name: "dummy",
                 size_of_metadata: 0,
