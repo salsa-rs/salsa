@@ -82,8 +82,8 @@ impl History {
                 });
             }
             Some(Self {
-                root: Some(registry.id(member.0.root_ptr())),
-                id: registry.id(Arc::as_ptr(&member.0)),
+                root: Some(registry.id(member.record.root_ptr())),
+                id: registry.id(Arc::as_ptr(&member.record)),
                 panic_member: member.has_panic_member(),
                 reads,
             })
@@ -96,12 +96,12 @@ impl History {
             let mut local = Registry::default();
             let registry = registry.as_mut().unwrap_or(&mut local);
             let mut member = registry.loaded.entry(self.id).or_default().clone();
-            member.1 = u32::try_from(self.reads.len()).map_err(E::custom)?;
+            member.read_count = u32::try_from(self.reads.len()).map_err(E::custom)?;
             if let Some(root) = self.root
                 && root != self.id
             {
                 let root = registry.loaded.entry(root).or_default();
-                member.0.pending.lock().root = Some(Arc::downgrade(&root.0));
+                member.record.pending.lock().root = Some(Arc::downgrade(&root.record));
             }
             let reads = self
                 .reads
@@ -109,7 +109,7 @@ impl History {
                 .map(|read| match read {
                     SavedRead::Member(id, limit) => {
                         let child = registry.loaded.entry(id).or_default();
-                        Read::Member(Arc::downgrade(&child.0), limit)
+                        Read::Member(Arc::downgrade(&child.record), limit)
                     }
                     SavedRead::External(edge) => Read::External(edge),
                 })
@@ -118,12 +118,15 @@ impl History {
                 .chain(self.root.is_none().then_some(Read::Untracked))
                 .collect();
             member
-                .0
+                .record
                 .frozen
                 .set(reads)
                 .map_err(|_| E::custom("duplicate cycle history"))?;
-            member.2 = 1;
-            member.0.published.store(member.2, Ordering::Release);
+            member.sequence = 1;
+            member
+                .record
+                .published
+                .store(member.sequence, Ordering::Release);
             if self.panic_member {
                 member.mark_panic_member();
             }

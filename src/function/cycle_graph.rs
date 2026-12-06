@@ -42,7 +42,7 @@ impl Pending {
     pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
         self.panic_member |= member.is_some_and(Member::has_panic_member);
         let seq = if current {
-            member.map_or(0, |m| m.2)
+            member.map_or(0, |m| m.sequence)
         } else {
             0
         };
@@ -50,12 +50,12 @@ impl Pending {
             Some(member) => {
                 if let Some((_, Read::Member(last, n), seen)) = self.links.last()
                     && *seen == seq
-                    && last.as_ptr() == Arc::as_ptr(&member.0)
-                    && *n == member.1
+                    && last.as_ptr() == Arc::as_ptr(&member.record)
+                    && *n == member.read_count
                 {
                     return;
                 }
-                Read::Member(Arc::downgrade(&member.0), member.1)
+                Read::Member(Arc::downgrade(&member.record), member.read_count)
             }
             None => Read::Untracked,
         };
@@ -66,7 +66,7 @@ impl Pending {
         if self
             .member
             .as_ref()
-            .is_none_or(|prev| !Arc::ptr_eq(&prev.0, &member.0))
+            .is_none_or(|prev| !Arc::ptr_eq(&prev.record, &member.record))
         {
             self.member = Some(member.clone());
         }
@@ -77,17 +77,17 @@ impl Pending {
         if std::mem::take(&mut self.panic_member) {
             member.mark_panic_member();
         }
-        let mut state = member.0.pending.lock();
+        let mut state = member.record.pending.lock();
         state.seq = state
             .seq
             .checked_add(1)
             .expect("too many member executions");
-        member.2 = state.seq;
+        member.sequence = state.seq;
         state.children.clear();
         for (_, read, seq) in &self.links {
             if *seq != 0
                 && let Read::Member(child, _) = read
-                && child.as_ptr() != Arc::as_ptr(&member.0)
+                && child.as_ptr() != Arc::as_ptr(&member.record)
             {
                 state.children.push(Publish::Member(child.clone(), *seq));
             }
@@ -98,7 +98,7 @@ impl Pending {
             children,
             ..
         } = &mut *state;
-        debug_assert!(member.0.frozen.get().is_none());
+        debug_assert!(member.record.frozen.get().is_none());
         let previous_len = reads.len();
         let mut expected = 0;
         if previous_len == 0 {
@@ -108,7 +108,7 @@ impl Pending {
         }
         let mut record = |read: Read| {
             if let Read::Member(target, _) = &read
-                && target.as_ptr() == Arc::as_ptr(&member.0)
+                && target.as_ptr() == Arc::as_ptr(&member.record)
             {
                 return;
             }
@@ -164,7 +164,7 @@ impl Pending {
         if !has_output {
             crate::active_query::clear_input_outputs(edges);
         }
-        member.1 = u32::try_from(reads.len()).expect("too many direct inputs");
+        member.read_count = u32::try_from(reads.len()).expect("too many direct inputs");
         drop(state);
         member
     }
@@ -217,6 +217,7 @@ struct State {
     // amortized constant cost.
     index: Option<Box<hashbrown::HashTable<usize>>>,
 }
+
 #[derive(Debug)]
 struct Record {
     pending: Mutex<State>,
@@ -254,23 +255,26 @@ impl Record {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Member(Arc<Record>, u32, u32);
+/// The view of a member returned by one execution.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Member {
+    record: Arc<Record>,
+    /// Provisional readers can depend on the reads recorded up to this point.
+    read_count: u32,
+    /// Publication must distinguish executions even if their read counts match.
+    sequence: u32,
+}
 
-impl Default for Member {
+impl Default for Record {
     fn default() -> Self {
-        Self(
-            Arc::new(Record {
-                pending: Mutex::default(),
-                published: AtomicU32::new(0),
-                panic_member: AtomicBool::new(false),
-                frozen: OnceLock::default(),
-                verified_at: AtomicRevision::from(Revision::start()),
-                failed_at: AtomicRevision::from(Revision::start()),
-            }),
-            0,
-            0,
-        )
+        Self {
+            pending: Mutex::default(),
+            published: AtomicU32::new(0),
+            panic_member: AtomicBool::new(false),
+            frozen: OnceLock::default(),
+            verified_at: AtomicRevision::from(Revision::start()),
+            failed_at: AtomicRevision::from(Revision::start()),
+        }
     }
 }
 
@@ -308,35 +312,38 @@ impl Visited {
 
 impl Member {
     pub(crate) fn mark_panic_member(&self) {
-        self.0.panic_member.store(true, Ordering::Relaxed);
+        self.record.panic_member.store(true, Ordering::Relaxed);
     }
 
     pub(crate) fn has_panic_member(&self) -> bool {
-        self.0.panic_member.load(Ordering::Relaxed)
+        self.record.panic_member.load(Ordering::Relaxed)
     }
 
     pub(crate) fn published(&self) -> bool {
-        self.0.published.load(Ordering::Acquire) == self.2
+        self.record.published.load(Ordering::Acquire) == self.sequence
     }
+
     /// Select the participants read by the converged execution. A branch
     /// can leave an earlier value in a memo slot. Its iteration number can
     /// coincide with a completed head that never read it. Compare the exact
     /// generation observed by the producer before marking a member final.
     pub(crate) fn publish(&self, zalsa: &Zalsa) {
         let children = {
-            let mut state = self.0.pending.lock();
-            if state.seq != self.2 || self.published() {
+            let mut state = self.record.pending.lock();
+            if state.seq != self.sequence || self.published() {
                 return;
             }
             state.index = None;
             state.root = None;
-            self.0.published.store(self.2, Ordering::Release);
+            self.record
+                .published
+                .store(self.sequence, Ordering::Release);
             std::mem::take(&mut state.children)
         };
         if children.is_empty() {
             return;
         }
-        let root = Arc::downgrade(&self.0);
+        let root = Arc::downgrade(&self.record);
         let mut queue = children;
         let mut assignments = Vec::new();
         while let Some(target) = queue.pop() {
@@ -407,8 +414,8 @@ impl Member {
                 && let Some(member) = memo.header().revisions.cycle_member()
                 && member.published()
                 && memo.header().revisions.changed_at <= previous
-                && visited.find(&member.0).is_some()
-                && self.0.root_ptr() == member.0.root_ptr()
+                && visited.find(&member.record).is_some()
+                && self.record.root_ptr() == member.record.root_ptr()
             {
                 return true;
             }
@@ -419,9 +426,9 @@ impl Member {
     // Serialization can run before the end of the revision. Leave a
     // pending history open for further reads after saving the snapshot.
     fn snapshot(&self) -> std::borrow::Cow<'_, [Read]> {
-        match self.0.frozen.get() {
+        match self.record.frozen.get() {
             Some(reads) => reads.as_ref().into(),
-            None => self.0.pending.lock().reads.clone().into(),
+            None => self.record.pending.lock().reads.clone().into(),
         }
     }
 
@@ -429,7 +436,7 @@ impl Member {
     /// Its ordinary origin can retain external reads and outputs. A missing
     /// link requires executing the query after the next relevant write.
     pub(crate) fn visit_for_serialization(&self, mut visit: impl FnMut(QueryEdge)) -> bool {
-        let mut complete = self.0.pending.lock().root.is_none();
+        let mut complete = self.record.pending.lock().root.is_none();
         for read in self.snapshot().iter() {
             match read {
                 Read::External(edge) => visit(*edge),
@@ -440,18 +447,18 @@ impl Member {
     }
 
     fn visit(&self, now: Revision, visit: impl FnMut(QueryEdge, &Visited) -> bool) -> bool {
-        if self.0.verified_at.load() == now {
+        if self.record.verified_at.load() == now {
             return true;
         }
-        if self.0.failed_at.load() == now {
+        if self.record.failed_at.load() == now {
             return false;
         }
 
         // Each worker keeps its tentative results private until the complete
         // graph succeeds. No locks are held while following an edge.
         let mut visited = Visited::default();
-        visited.insert(self.0.clone(), now);
-        let root = self.0.pending.lock().root.as_ref().map(Weak::upgrade);
+        visited.insert(self.record.clone(), now);
+        let root = self.record.pending.lock().root.as_ref().map(Weak::upgrade);
         if let Some(root) = root {
             let Some(root) = root else {
                 return false;
@@ -465,7 +472,7 @@ impl Member {
         // changes. Other members could otherwise repeat the same prefix
         // under each of their claims. On failure, conservatively
         // invalidate the histories whose reads we already examined.
-        let root = self.0.root_ptr();
+        let root = self.record.root_ptr();
         for (record, cursor) in visited.records {
             if result {
                 if cursor == record.reads().len() && record.root_ptr() == root {
@@ -542,8 +549,8 @@ impl Member {
     #[cfg(feature = "salsa_unstable")]
     pub(crate) fn allocation_size(&self) -> usize {
         std::mem::size_of::<Record>()
-            + self.0.frozen.get().map_or_else(
-                || self.0.pending.lock().reads.capacity() * std::mem::size_of::<Read>(),
+            + self.record.frozen.get().map_or_else(
+                || self.record.pending.lock().reads.capacity() * std::mem::size_of::<Read>(),
                 |reads| std::mem::size_of_val(&**reads),
             )
     }
@@ -575,7 +582,7 @@ mod tests {
             ))
         };
         let seed = Member::default();
-        seed.0
+        seed.record
             .frozen
             .set(Box::new([Read::External(field(1))]))
             .unwrap();
@@ -583,10 +590,10 @@ mod tests {
         for _ in 0..2 {
             let participant = Member::default();
             participant
-                .0
+                .record
                 .frozen
                 .set(Box::new([
-                    Read::Member(Arc::downgrade(&seed.0), 1),
+                    Read::Member(Arc::downgrade(&seed.record), 1),
                     Read::External(field(2)),
                 ]))
                 .unwrap();
@@ -613,14 +620,14 @@ mod tests {
         let reads = std::iter::repeat_n(Read::External(edge), 128)
             .chain([Read::Untracked])
             .collect();
-        seed.0.frozen.set(reads).unwrap();
+        seed.record.frozen.set(reads).unwrap();
         let mut checked = 0;
         for len in 1..=128 {
             let participant = Member::default();
             participant
-                .0
+                .record
                 .frozen
-                .set(Box::new([Read::Member(Arc::downgrade(&seed.0), len)]))
+                .set(Box::new([Read::Member(Arc::downgrade(&seed.record), len)]))
                 .unwrap();
             assert!(participant.visit(now, |_, _| {
                 checked += 1;
