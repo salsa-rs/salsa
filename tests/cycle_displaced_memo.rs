@@ -1,6 +1,6 @@
 #![cfg(feature = "inventory")]
 
-//! Reject an interned value whose dependency was lost when validation displaced its memo.
+//! Reload the producer when validating its consumer re-enters the cycle.
 
 use salsa::{Database, Setter};
 

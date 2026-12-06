@@ -500,6 +500,14 @@ mod memory_usage {
                 });
             }
 
+            let zalsa = self.zalsa();
+            zalsa.versions.visit_metadata_sizes(|key, bytes| {
+                let name = zalsa.lookup_ingredient(key.ingredient_index()).debug_name();
+                if let Some(info) = queries.get_mut(name) {
+                    info.size_of_metadata += bytes;
+                }
+            });
+
             DatabaseInfo { structs, queries }
         }
     }

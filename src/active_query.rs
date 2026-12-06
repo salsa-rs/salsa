@@ -79,7 +79,7 @@ impl ActiveQuery {
         assert!(self.input_outputs.is_empty());
 
         // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
-        // result is read, either through dependency flattening or cycle recovery.
+        // result is read through its version ID.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);
@@ -467,7 +467,7 @@ impl QueryCompletion {
     }
 }
 
-/// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
+/// Clears a frame's edges before reusing its allocation.
 fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     // Clearing a nonempty IndexSet resets hash control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.

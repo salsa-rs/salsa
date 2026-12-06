@@ -427,6 +427,19 @@ impl VersionStore {
         });
     }
 
+    /// Count each retained execution once, even if several publications
+    /// use it in their proofs. The ordinary slot accounts for the logical
+    /// result and its heap-size callback.
+    #[cfg(feature = "salsa_unstable")]
+    pub(crate) fn visit_metadata_sizes(&self, mut visit: impl FnMut(DatabaseKeyIndex, usize)) {
+        for entry in self.state.lock().entries.values() {
+            let bytes = size_of::<(VersionId, Entry)>()
+                + size_of_val(entry.memo.as_ref())
+                + entry.memo.header().revisions.allocation_size();
+            visit(entry.key, bytes);
+        }
+    }
+
     /// Exact edges form a DAG in execution order. Finish children before
     /// updating their parent, so any participant can reuse a successful walk.
     pub(super) fn verify(

@@ -27,15 +27,11 @@
 //! for that query and the count of iterations so far, and returns the value to use for this
 //! iteration. This can be the computed value itself, or a different value (e.g., a fallback value).
 //!
-//! If the cycle head ever observes that the value returned by `cycle_fn` is the same as the
-//! provisional value from the previous iteration, this cycle has converged. The cycle head will
-//! mark that value as final (by removing itself as cycle head) and return it.
-//!
-//! Other queries in the cycle will still have provisional values recorded, but those values should
-//! now also be considered final! We don't eagerly walk the entire cycle to mark them final.
-//! Instead, we wait until the next time that provisional value is read, and then we check if all
-//! of its cycle heads have a final result, in which case it, too, can be marked final. (This is
-//! implemented in `shallow_verify_memo` and `validate_provisional`.)
+//! Each execution gets its own private memo in the version store. A recursive read records
+//! the ID of the execution it consumed. Once the outer head and its nested cycles converge in
+//! value and revision metadata, the store publishes the selected members together. For each
+//! member, subsequent validation checks both its selected execution and the head execution
+//! that decided convergence. On unwind, the claim guard discards the private selections.
 //!
 //! In nested cycle cases, the inner cycles are iterated as part of the outer cycle iteration. This helps
 //! to significantly reduce the number of iterations needed to reach a fixpoint. For nested cycles,

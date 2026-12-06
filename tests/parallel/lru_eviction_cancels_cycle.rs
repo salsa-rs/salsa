@@ -15,8 +15,6 @@ struct Input {
 }
 
 /// A query with cycle recovery that will be interrupted by LRU eviction.
-/// This uses `cycle_initial` which gives it `FallbackImmediate` cycle recovery strategy,
-/// meaning it goes through `execute_maybe_iterate` and has `PoisonProvisionalIfPanicking`.
 #[salsa::tracked(returns(copy), cycle_initial = cycle_initial)]
 fn cycle_query(db: &dyn KnobsDatabase, input: Input) -> u32 {
     // Signal that we've started the cycle query
