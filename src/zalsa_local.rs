@@ -477,6 +477,10 @@ impl ExecutionOrigin {
         })
     }
 
+    pub(crate) fn inputs(&self) -> &[ExecutionInput] {
+        &self.inputs
+    }
+
     // Compatibility for consumers requiring conventional keys (serialization,
     // accumulator enumeration, and cycle paths with owned outputs).
     fn projected(&self) -> Vec<QueryEdge> {

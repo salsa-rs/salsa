@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
-use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
+use crate::zalsa_local::{QueryEdge, QueryEdgeKind, QueryOriginRef, QueryRevisions, ZalsaLocal};
 use crate::{Cancelled, Id, Revision};
 
 /// Result of memo validation.
@@ -493,8 +493,8 @@ impl MemoHeader {
                 //   the outer cycle is being re-executed. Given that the cycle re-executes, this
                 //   query must always be considered changed.
                 //
-                // For queries with cycle handling, verify the flattened
-                // dependencies of the cycle head instead.
+                // For queries with cycle handling, verify the observed inputs
+                // through the retained history or conventional edges.
                 if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
                     && self.was_cycle_participant()
                 {
@@ -503,14 +503,18 @@ impl MemoHeader {
 
                 let verified_at = self.verified_at.load();
 
-                let result = deep_verify_edges(
-                    db,
-                    zalsa,
-                    &self.revisions,
-                    verified_at,
-                    self.revisions.projected_origin(&mut Vec::new()).edges(),
-                    database_key_index,
-                );
+                let result = if self.revisions.execution_origin().is_some() {
+                    verify_execution(db, zalsa, &self.revisions, verified_at)
+                } else {
+                    deep_verify_edges(
+                        db,
+                        zalsa,
+                        &self.revisions,
+                        verified_at,
+                        self.revisions.local_origin().edges(),
+                        database_key_index,
+                    )
+                };
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -570,12 +574,87 @@ fn maybe_changed_after_cold_cycle(
     }
 }
 
+// A historical edge points to an already completed execution. Traverse that
+// acyclic history at its original read position. End the walk immediately if
+// an earlier read invalidates the path to a later one.
+enum Reads<'a> {
+    Local(crate::zalsa_local::QueryEdgeIter<'a>),
+    Mixed(std::slice::Iter<'a, crate::zalsa_local::ExecutionInput>),
+}
+
+enum Read<'a> {
+    Input(DatabaseKeyIndex),
+    Memo(&'a super::IterationMemo),
+}
+
+impl<'a> Reads<'a> {
+    fn new(revisions: &'a QueryRevisions) -> Self {
+        match revisions.execution_origin() {
+            Some(origin) => Self::Mixed(origin.inputs().iter()),
+            None => Self::Local(revisions.local_origin().edges().iter()),
+        }
+    }
+
+    fn next(&mut self) -> Option<Read<'a>> {
+        use crate::zalsa_local::ExecutionInput;
+        match self {
+            // Outputs belong to the historical execution, not its reader.
+            Self::Local(edges) => edges
+                .find(|e| e.kind() == QueryEdgeKind::Input)
+                .map(|e| Read::Input(e.key())),
+            Self::Mixed(inputs) => inputs.next().map(|input| match input {
+                ExecutionInput::Historical(memo) => Read::Memo(memo),
+                ExecutionInput::Logical(edge) => Read::Input(edge.key()),
+            }),
+        }
+    }
+}
+
+fn verify_execution(
+    db: RawDatabase,
+    zalsa: &Zalsa,
+    revisions: &QueryRevisions,
+    since: Revision,
+) -> VerifyResult {
+    let mut stack = vec![Reads::new(revisions)];
+    let mut seen_inputs = crate::hash::FxHashSet::default();
+    let mut visited = crate::hash::FxHashSet::default();
+    #[cfg(feature = "accumulator")]
+    let mut inputs = InputAccumulatedValues::Empty;
+    while let Some(frame) = stack.last_mut() {
+        match frame.next() {
+            Some(Read::Memo(header)) => {
+                if visited.insert(std::sync::Arc::as_ptr(header)) {
+                    stack.push(Reads::new(&header.revisions));
+                }
+            }
+            Some(Read::Input(key)) if !seen_inputs.insert(key) => continue,
+            Some(Read::Input(key)) => match key.maybe_changed_after(db, zalsa, since) {
+                VerifyResult::Changed => return VerifyResult::changed(),
+                #[cfg(feature = "accumulator")]
+                VerifyResult::Unchanged { accumulated } => inputs |= accumulated,
+                #[cfg(not(feature = "accumulator"))]
+                VerifyResult::Unchanged { .. } => {}
+            },
+            None => {
+                stack.pop();
+            }
+        }
+    }
+    #[cfg(feature = "accumulator")]
+    revisions.accumulated_inputs.store(inputs);
+    VerifyResult::unchanged_with_accumulated(
+        #[cfg(feature = "accumulator")]
+        inputs,
+    )
+}
+
 fn deep_verify_edges(
     db: crate::database::RawDatabase,
     zalsa: &Zalsa,
     #[allow(unused)] old_revisions: &QueryRevisions,
     old_verified_at: Revision,
-    edges: QueryEdges<'_>,
+    edges: impl IntoIterator<Item = QueryEdge>,
     database_key_index: DatabaseKeyIndex,
 ) -> VerifyResult {
     #[cfg(feature = "accumulator")]
