@@ -558,7 +558,14 @@ impl Member {
         // histories. A suffix appended after a provisional read may
         // depend on the very query we are currently validating.
         let entries = visited.records.len();
+        let mut called_head = false;
         for next in 0..entries {
+            // The publishing head can use a tracked struct passed to
+            // its original caller. It is safe to replay those reads
+            // when a verified call also supplies the head's argument.
+            if next != 0 && !called_head {
+                return false;
+            }
             stack.push((next, visited.records[next].0.reads().len()));
             while let Some(&(index, limit)) = stack.last() {
                 let (record, cursor) = &mut visited.records[index];
@@ -583,6 +590,7 @@ impl Member {
                             return false;
                         }
                         let index = visited.insert(child, now);
+                        called_head |= index == 1;
                         if visited.records[index].1 < limit {
                             stack.push((index, limit));
                         }
