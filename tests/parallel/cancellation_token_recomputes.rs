@@ -2,7 +2,7 @@
 #![cfg(not(feature = "shuttle"))]
 
 //! Test for cancellation when another query is blocked on the cancelled thread.
-use salsa::{Cancelled, Database};
+use salsa::Cancelled;
 
 use crate::setup::{Knobs, KnobsDatabase};
 

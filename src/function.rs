@@ -5,7 +5,6 @@ pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner,
 use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
@@ -19,7 +18,6 @@ use crate::salsa_struct::SalsaStructInDb;
 use crate::sync::Arc;
 use crate::table::Table;
 use crate::table::memo::{MemoSlot, MemoTableTypes};
-use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
@@ -51,13 +49,21 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
+/// `as_database` must upcast the original database, preserving its identity.
+/// `SalsaStruct::memo_table` must validate that the ID is a valid key of the expected type.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;
 
     /// The database that this function is associated with.
-    type DbView: ?Sized + crate::Database;
+    type DbView: crate::Database + ?Sized;
+    /// Must upcast the supplied database itself.
+    #[inline]
+    fn as_database(db: &Self::DbView) -> &dyn crate::Database {
+        crate::database::AsDynDatabase::as_dyn_database(db)
+    }
+    fn caster(db: &Self::DbView) -> crate::database::Caster<Self::DbView>;
 
     /// The "salsa struct type" that this function is associated with.
     /// This can be just `salsa::Id` for functions that intern their arguments
@@ -86,7 +92,7 @@ pub unsafe trait Configuration: Any {
 
     /// Convert from the id used internally to the value that execute is expecting.
     /// This is a no-op if the input to the function is a salsa struct.
-    fn id_to_input(zalsa: &Zalsa, key: Id) -> Self::Input<'_>;
+    fn id_to_input(zalsa: &Zalsa, key: crate::Id) -> Self::Input<'_>;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Output<'_>) -> Option<usize> {
@@ -106,7 +112,7 @@ pub unsafe trait Configuration: Any {
     /// result. Otherwise, it is `None`.
     fn cycle_initial<'db>(
         db: &'db Self::DbView,
-        id: Id,
+        id: crate::Id,
         last_provisional_value: Option<&Self::Output<'db>>,
         input: Self::Input<'db>,
     ) -> Self::Output<'db>;
@@ -232,6 +238,7 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 ///   It sets the value of the function imperatively, so that when later fetches occur, they'll return this value.
 /// * the `store` method, which can only be invoked with an `&mut` reference, and is to set input fields.
 pub struct IngredientImpl<C: Configuration> {
+    caster: std::sync::OnceLock<crate::database::Caster<C::DbView>>,
     /// The ingredient index we were assigned in the database.
     /// Used to construct `DatabaseKeyIndex` values.
     index: IngredientIndex,
@@ -246,14 +253,6 @@ pub struct IngredientImpl<C: Configuration> {
     /// Eviction policy - type determined by Configuration.
     /// Used to find memos to throw out when we have too many memoized values.
     eviction: C::Eviction,
-
-    /// An downcaster to `C::DbView`.
-    ///
-    /// # Safety
-    ///
-    /// The supplied database must be be the same as the database used to construct the [`Views`]
-    /// instances that this downcaster was derived from.
-    view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
 
     sync_table: SyncTable,
 
@@ -285,22 +284,9 @@ where
             memo_ingredient_indices,
             eviction: C::Eviction::new(eviction_capacity),
             deleted_entries: Default::default(),
-            view_caster: OnceLock::new(),
             sync_table: SyncTable::new(index),
+            caster: Default::default(),
         }
-    }
-
-    /// Set the view-caster for this tracked function ingredient, if it has
-    /// not already been initialized.
-    #[inline]
-    pub fn get_or_init(
-        &self,
-        view_caster: impl FnOnce() -> DatabaseDownCaster<C::DbView>,
-    ) -> &Self {
-        // Note that we must set this lazily as we don't have access to the database
-        // type when ingredients are registered into the `Zalsa`.
-        self.view_caster.get_or_init(view_caster);
-        self
     }
 
     #[inline]
@@ -309,11 +295,26 @@ where
     }
 
     /// Set eviction capacity. Only available when eviction policy supports it.
-    pub fn set_capacity(&mut self, capacity: usize)
+    pub fn set_capacity<J: crate::ingredient::Jar>(db: &mut dyn crate::Database, capacity: usize)
     where
         C::Eviction: HasCapacity,
     {
-        self.eviction.set_capacity(capacity);
+        let zalsa = crate::database::as_storage_mut(db).zalsa_mut();
+        let index = zalsa.lookup_jar_by_type::<J>();
+        let (ingredient, _) = zalsa.lookup_ingredient_mut(index);
+        ingredient
+            .assert_type_mut::<Self>()
+            .eviction
+            .set_capacity(capacity);
+    }
+
+    #[inline]
+    fn check_key(&self, zalsa: &Zalsa, id: Id) {
+        zalsa.check_ingredient(self);
+        assert!(
+            C::SalsaStruct::LEAF_TYPE_IDS.contains(&zalsa.lookup_page_type_id(id)),
+            "key belongs to a different Salsa struct"
+        );
     }
 
     fn insert_memo<'db>(
@@ -350,12 +351,6 @@ where
     #[inline]
     fn memo_ingredient_index(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex {
         self.memo_ingredient_indices.get_zalsa_id(zalsa, id)
-    }
-
-    fn view_caster(&self) -> &DatabaseDownCaster<C::DbView> {
-        self.view_caster
-            .get()
-            .expect("tracked function ingredients cannot be accessed before calling `init`")
     }
 }
 
@@ -418,13 +413,10 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &Zalsa,
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
     ) -> VerifyResult {
-        // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
         self.maybe_changed_after(db, input, revision)
     }
 
@@ -450,7 +442,7 @@ where
         Some(FunctionIngredientRef::new(self))
     }
 
-    fn flatten_cycle_head_dependencies(
+    unsafe fn flatten_cycle_head_dependencies(
         &self,
         zalsa: &Zalsa,
         id: Id,
@@ -467,7 +459,7 @@ where
         );
     }
 
-    fn mark_validated_output(
+    unsafe fn mark_validated_output(
         &self,
         zalsa: &Zalsa,
         executor: DatabaseKeyIndex,
@@ -479,7 +471,7 @@ where
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         _zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
@@ -532,7 +524,11 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        // Accumulated values are not restored from persisted memos.
+        let Some(caster) = self.caster.get() else {
+            return (None, Default::default());
+        };
+        let db = db.view(*caster);
         self.accumulated_map(db, key_index)
     }
 
@@ -674,12 +670,15 @@ fn flatten_cycle_head_dependencies(
         CycleRecoveryStrategy::Panic => {
             for input in inputs {
                 let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened_input_outputs,
-                    seen,
-                );
+                // SAFETY: The ingredient and key were obtained from this engine’s dependency graph.
+                unsafe {
+                    ingredient.flatten_cycle_head_dependencies(
+                        zalsa,
+                        input.key_index(),
+                        flattened_input_outputs,
+                        seen,
+                    )
+                };
             }
         }
     }

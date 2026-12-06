@@ -1,4 +1,4 @@
-//! Storage for query memos attached to Salsa structs.
+//! StorageCore for query memos attached to Salsa structs.
 //!
 //! For example, if `File` is a Salsa input and `parse` is a tracked function,
 //! Salsa stores the memo for `parse(db, file)` in that file's memo table.

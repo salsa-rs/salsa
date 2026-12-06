@@ -123,6 +123,9 @@ macro_rules! setup_tracked_struct {
 
             type $Configuration = $Struct<'static>;
 
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
+
             #[allow(unused_lifetimes)]
             fn _assert_fields_are_salsa_values<$db_lt>() {
                 use $zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
@@ -233,18 +236,17 @@ macro_rules! setup_tracked_struct {
             }
 
             impl $Configuration {
-                pub fn ingredient(db: &dyn $zalsa::Database) -> &$zalsa_struct::IngredientImpl<Self> {
+                #[inline]
+                pub fn ingredient(db: &$zalsa::StorageCore) -> &$zalsa_struct::IngredientImpl<Self> {
                     Self::ingredient_(db.zalsa())
                 }
 
+                #[inline]
                 fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
                     // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
                     // `IngredientImpl<$Configuration>`.
                     unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
+                        $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
             }
@@ -337,27 +339,21 @@ macro_rules! setup_tracked_struct {
             unsafe impl $zalsa::SalsaValue for $Struct<'_> {}
 
             impl<$db_lt> $Struct<$db_lt> {
-                pub fn $new_fn<$Db>(db: &$db_lt $Db, $($field_id: $field_ty),*) -> Self
-                where
-                    // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                    $Db: ?Sized + $zalsa::Database,
-                {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient_(zalsa).new_struct(
-                        zalsa,zalsa_local,
+                pub fn $new_fn(db: &$db_lt $zalsa::StorageCore, $($field_id: $field_ty),*) -> Self {
+                    $zalsa_struct::IngredientImpl::new_struct(
+                        &$CACHE,
+                        db,
                         ($($field_id,)*)
                     )
                 }
 
                 $(
                     $(#[$tracked_field_attr])*
-                    $tracked_getter_vis fn $tracked_getter_id<$Db>(self, db: &$db_lt $Db) -> $crate::return_mode_ty!($tracked_option, $db_lt, $tracked_ty)
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + $zalsa::Database,
+                    #[inline]
+                    $tracked_getter_vis fn $tracked_getter_id(self, db: &$db_lt $zalsa::StorageCore)
+                        -> $crate::return_mode_ty!($tracked_option, $db_lt, $tracked_ty)
                     {
-                        let (zalsa, zalsa_local) = db.zalsas();
-                        let fields = $Configuration::ingredient_(zalsa).tracked_field(zalsa, zalsa_local, self, $relative_tracked_index);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::read_field(db, self, $relative_tracked_index);
                         $crate::return_mode_expression!(
                             $tracked_option,
                             $tracked_ty,
@@ -368,10 +364,9 @@ macro_rules! setup_tracked_struct {
 
                 $(
                     $(#[$untracked_field_attr])*
-                    $untracked_getter_vis fn $untracked_getter_id<$Db>(self, db: &$db_lt $Db) -> $crate::return_mode_ty!($untracked_option, $db_lt, $untracked_ty)
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + $zalsa::Database,
+                    #[inline]
+                    $untracked_getter_vis fn $untracked_getter_id(self, db: &$db_lt $zalsa::StorageCore)
+                        -> $crate::return_mode_ty!($untracked_option, $db_lt, $untracked_ty)
                     {
                         let zalsa = db.zalsa();
                         let fields = $zalsa_struct::IngredientImpl::<$Configuration>::untracked_field(zalsa, self);

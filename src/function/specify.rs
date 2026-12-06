@@ -1,13 +1,14 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
+use crate::database::DatabaseExt;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
 use crate::sync::atomic::AtomicBool;
 use crate::table::memo::MemoSlot;
 use crate::tracked_struct::TrackedStructInDb;
-use crate::zalsa::{Zalsa, ZalsaDatabase};
+use crate::zalsa::Zalsa;
 use crate::zalsa_local::{OriginAndExtra, QueryOriginRef, QueryRevisions};
 use crate::{DatabaseKeyIndex, Id};
 
@@ -21,6 +22,8 @@ where
     where
         C::Input<'db>: TrackedStructInDb,
     {
+        self.check_key(db.zalsa(), key);
+        self.caster.get_or_init(|| C::caster(db));
         let (zalsa, zalsa_local) = db.zalsas();
 
         // `specify` only works if the key is a tracked struct created in the current query.
@@ -62,17 +65,16 @@ where
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
 
         zalsa.unwind_if_revision_cancelled(zalsa_local);
-        let _claim_guard =
-            match self
-                .sync_table
-                .try_claim(zalsa, zalsa_local, key, Reentrancy::Deny)
-            {
-                ClaimResult::Claimed(guard) => guard,
-                ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
-                    // The one-shot query is already running and therefore wins this revision.
-                    return;
-                }
-            };
+        let _claim_guard = match self
+            .sync_table
+            .try_claim(db.storage(), key, Reentrancy::Deny)
+        {
+            ClaimResult::Claimed(guard) => guard,
+            ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
+                // The one-shot query is already running and therefore wins this revision.
+                return;
+            }
+        };
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.

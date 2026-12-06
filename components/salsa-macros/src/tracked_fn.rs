@@ -96,7 +96,7 @@ impl Macro {
             .collect::<Vec<_>>();
         let output_ty = with_db_lifetime(&self.output_ty(&db_lt, &item)?);
         let (cycle_recovery_fn, cycle_recovery_initial, cycle_recovery_strategy) =
-            self.cycle_recovery()?;
+            self.cycle_recovery(&db_lt, db_path)?;
         let is_specifiable = self.args.specify.is_some();
         let requires_salsa_value = self.args.non_salsa_values.is_none();
         let heap_size_fn = self.args.heap_size_fn.iter();
@@ -268,13 +268,32 @@ impl Macro {
         Ok(ValidFn { db_ident, db_path })
     }
 
-    fn cycle_recovery(&self) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
+    fn cycle_recovery(
+        &self,
+        lt: &syn::Lifetime,
+        path: &syn::Path,
+    ) -> syn::Result<(TokenStream, TokenStream, TokenStream)> {
+        let typed = |arg: &Option<syn::Expr>| {
+            let mut arg = arg.clone();
+            if let Some(syn::Expr::Closure(closure)) = &mut arg
+                && let Some(first) = closure.inputs.first_mut()
+                && !matches!(first, syn::Pat::Type(_))
+            {
+                *first = syn::Pat::Type(syn::PatType {
+                    attrs: Vec::new(),
+                    pat: Box::new(first.clone()),
+                    colon_token: Default::default(),
+                    ty: Box::new(syn::parse_quote!(&#lt dyn #path)),
+                });
+            }
+            arg
+        };
         // TODO should we ask the user to specify a struct that impls a trait with two methods,
         // rather than asking for two methods separately?
         match (
-            &self.args.cycle_fn,
-            &self.args.cycle_initial,
-            &self.args.cycle_result,
+            &typed(&self.args.cycle_fn),
+            &typed(&self.args.cycle_initial),
+            &typed(&self.args.cycle_result),
         ) {
             (Some(cycle_fn), Some(cycle_initial), None) => Ok((
                 quote!(((#cycle_fn))),

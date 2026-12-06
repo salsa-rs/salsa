@@ -27,8 +27,8 @@ use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::table::{PageIndex, Slot, Table};
 use crate::tracked_struct::{Identity, IdentityHash};
-use crate::zalsa::{IngredientIndex, Zalsa};
-use crate::{Cancelled, Id, Revision};
+use crate::zalsa::IngredientIndex;
+use crate::{Cancelled, Id, Revision, StorageCore};
 
 /// State that is specific to a single execution thread.
 ///
@@ -106,19 +106,18 @@ impl ZalsaLocal {
     /// Allocate a new id in `table` for the given ingredient
     /// storing `value`. Remembers the most recent page from this
     /// thread and attempts to reuse it.
-    pub(crate) fn allocate<'db, T: Slot>(
-        &self,
-        zalsa: &'db Zalsa,
+    pub(crate) fn allocate<T: Slot>(
+        db: &StorageCore,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
+    ) -> (Id, &T) {
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
         // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
+        let most_recent_pages = unsafe { &mut *db.zalsa_local().most_recent_pages.get() };
 
         // Fast-path, we already have an unfilled page available.
         if let Some(&page) = most_recent_pages.get(&ingredient) {
-            let page_ref = zalsa.table().page::<T>(page);
+            let page_ref = db.zalsa().table().page::<T>(page);
 
             // SAFETY: `ZalsaLocal` is `!Sync`, and we only insert a page into `most_recent_pages`
             // if it was allocated by our thread, so we are the unique writer.
@@ -128,17 +127,18 @@ impl ZalsaLocal {
             }
         }
 
-        self.allocate_cold(zalsa, ingredient, value)
+        Self::allocate_cold(db, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn allocate_cold<'db, T: Slot>(
-        &self,
-        zalsa: &'db Zalsa,
+    pub(crate) fn allocate_cold<T: Slot>(
+        db: &StorageCore,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
+    ) -> (Id, &T) {
+        let zalsa = db.zalsa();
+
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
@@ -148,7 +148,7 @@ impl ZalsaLocal {
 
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
         // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
+        let most_recent_pages = unsafe { &mut *db.zalsa_local().most_recent_pages.get() };
 
         // Find the most recent page, pushing a page if needed
         let mut page = *most_recent_pages.entry(ingredient).or_insert_with(|| {

@@ -14,7 +14,10 @@ use crate::{DatabaseKeyIndex, Id, Revision};
 /// A "jar" is a group of ingredients that are added atomically.
 ///
 /// Each type implementing jar can be added to the database at most once.
-pub trait Jar: Any {
+/// # Safety
+/// Registration must install the declared ingredients in the specified order,
+/// retaining every existing ingredient, table and runtime of the engine.
+pub unsafe trait Jar: Any {
     /// Create the ingredients given the index of the first one.
     ///
     /// All subsequent ingredients will be assigned contiguous indices.
@@ -45,7 +48,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// The passed in database needs to be the same one that the ingredient was created with.
     unsafe fn maybe_changed_after(
         &self,
-        zalsa: &Zalsa,
         db: RawDatabase<'_>,
         input: Id,
         revision: Revision,
@@ -80,7 +82,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// Invoked when the value `output_key` should be marked as valid in the current revision.
     /// This occurs because the value for `executor`, which generated it, was marked as valid
     /// in the current revision.
-    fn mark_validated_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex, output_key: Id) {
+    ///
+    /// # Safety
+    /// The engine must own this ingredient and the supplied keys must be
+    /// from its active validation or output-diff traversal.
+    unsafe fn mark_validated_output(
+        &self,
+        zalsa: &Zalsa,
+        executor: DatabaseKeyIndex,
+        output_key: Id,
+    ) {
         let _ = (zalsa, executor, output_key);
         unreachable!("only tracked struct and function ingredients can have validatable outputs")
     }
@@ -89,7 +100,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// revision, but was NOT output in the current revision.
     ///
     /// This hook is used to clear out the stale value so others cannot read it.
-    fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex, stale_output_key: Id) {
+    ///
+    /// # Safety
+    /// The engine must own this ingredient and the supplied keys must be
+    /// from its active validation or output-diff traversal.
+    unsafe fn remove_stale_output(
+        &self,
+        zalsa: &Zalsa,
+        executor: DatabaseKeyIndex,
+        stale_output_key: Id,
+    ) {
         let _ = (zalsa, executor, stale_output_key);
         unreachable!("only tracked struct ingredients can have stale outputs")
     }
@@ -145,7 +165,11 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// contain any cycles.
     ///
     /// See `cycle_dependency_order_different_entry_queries` and `cycle_left_recursive_query`.
-    fn flatten_cycle_head_dependencies(
+    ///
+    /// # Safety
+    /// The engine must own this ingredient and the supplied keys must be
+    /// from its active validation or output-diff traversal.
+    unsafe fn flatten_cycle_head_dependencies(
         &self,
         zalsa: &Zalsa,
         id: Id,
@@ -186,7 +210,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     #[cfg(feature = "salsa_unstable")]
     unsafe fn memory_usage(
         &self,
-        _db: &dyn crate::Database,
+        _db: &crate::StorageCore,
     ) -> Option<Vec<crate::database::SlotInfo>> {
         None
     }

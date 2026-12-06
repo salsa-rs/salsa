@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, zalsa::Zalsa, zalsa_local::ZalsaLocal};
+use crate::{Database, database::DatabaseExt, zalsa::Zalsa, zalsa_local::ZalsaLocal};
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -55,7 +55,7 @@ impl Attached {
         db: &'db Db,
         local: &'db ZalsaLocal,
     ) -> Option<RootGuard<'db>> {
-        // HasStorage requires an owned Storage<Self>. Its ZalsaLocal is unique
+        // DatabaseLayout requires an owned Storage<Self>. Its ZalsaLocal is unique
         // even when two databases of different types share a data address.
         // A borrowed local is never null, so one comparison covers an empty slot.
         let current = self

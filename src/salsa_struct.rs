@@ -74,7 +74,7 @@ pub trait SalsaStructInDb: Sized {
     ///
     /// Why `TypeId` and not `IngredientIndex`? Because it's cheaper and easier: the `TypeId` is readily
     /// available at compile time, while the `IngredientIndex` requires a runtime lookup.
-    fn cast(id: Id, type_id: TypeId) -> Option<Self>;
+    fn cast(id: crate::Id, type_id: TypeId) -> Option<Self>;
 
     /// Return the memo table associated with `id`.
     ///

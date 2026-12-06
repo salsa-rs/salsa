@@ -17,7 +17,6 @@ use crate::hash::{FxHashMap, FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId};
 use crate::ingredient::{Ingredient, Jar};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::{AtomicRevision, OptionalAtomicRevision};
 use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
@@ -27,6 +26,7 @@ use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{Durability, Event, EventKind, Id, Revision};
+use crate::{StorageCore, plumbing};
 
 pub mod tracked_field;
 
@@ -144,7 +144,8 @@ impl<C: Configuration> Default for JarImpl<C> {
     }
 }
 
-impl<C: Configuration> Jar for JarImpl<C> {
+// SAFETY: Registration creates only the declared ingredients in order.
+unsafe impl<C: Configuration> Jar for JarImpl<C> {
     fn create_ingredients(
         _zalsa: &mut Zalsa,
         struct_index: crate::zalsa::IngredientIndex,
@@ -493,13 +494,18 @@ where
     }
 
     pub fn new_struct<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        cache: &plumbing::IngredientCache<Self>,
+        db: &'db StorageCore,
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
+        let ingredient = cache.lookup::<JarImpl<C>, 0>(db.zalsa());
+        // Deserialization can temporarily shift ingredient slots.
+        #[cfg(feature = "persistence")]
+        db.zalsa().check_ingredient(ingredient);
+        let zalsa_local = db.zalsa_local();
+
         let identity_hash = IdentityHash {
-            ingredient_index: self.ingredient_index,
+            ingredient_index: ingredient.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
@@ -510,11 +516,11 @@ where
             // The struct already exists in the intern map.
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
-                id = self.database_key_index(id)
+                id = ingredient.database_key_index(id)
             );
 
             // SAFETY: The `id` was present in the interned map, so the value must be initialized.
-            let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
+            let update_result = unsafe { ingredient.update(db.zalsa(), id, &current_deps, fields) };
 
             fields = match update_result {
                 // Overwrite the previous ID if we are reusing the old slot with new fields.
@@ -533,10 +539,10 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+        let id = ingredient.allocate(db, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
-            key = self.database_key_index(id)
+            key = ingredient.database_key_index(id)
         );
         zalsa_local.store_tracked_struct_id(identity, id);
         FromId::from_id(id)
@@ -544,11 +550,11 @@ where
 
     fn allocate<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db StorageCore,
         current_deps: &Stamp,
         fields: C::Fields<'db>,
     ) -> Id {
+        let zalsa = db.zalsa();
         let current_revision = zalsa.current_revision();
         let value = |_| Value {
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
@@ -588,7 +594,7 @@ where
             return id;
         }
 
-        let (id, _) = zalsa_local.allocate::<Value<C>>(zalsa, self.ingredient_index, value);
+        let (id, _) = db.allocate::<Value<C>>(self.ingredient_index, value);
 
         id
     }
@@ -844,14 +850,25 @@ where
     /// The caller is responsible for selecting the appropriate element.
     pub fn tracked_field<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db StorageCore,
         s: C::Struct<'db>,
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
+        db.zalsa().check_ingredient(self);
+        Self::read_field(db, s, relative_tracked_index)
+    }
+
+    /// Read a field using the owning ingredient index recorded on its page.
+    #[inline]
+    pub fn read_field<'db>(
+        db: &'db StorageCore,
+        s: C::Struct<'db>,
+        relative_tracked_index: usize,
+    ) -> &'db C::Fields<'db> {
+        let zalsa = db.zalsa();
         let id = AsId::as_id(&s);
-        let field_ingredient_index = self.ingredient_index.successor(relative_tracked_index);
-        let data = Self::data_raw(zalsa.table(), id);
+        let (data, owner) = zalsa.table().get_raw_with_ingredient::<Value<C>>(id);
+        let field_ingredient_index = owner.successor(relative_tracked_index);
 
         // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
         let fields = unsafe { Self::lock_fields(data, zalsa.current_revision()) };
@@ -860,7 +877,7 @@ where
         let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
 
         // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `durability` will not be able to alias
-        zalsa_local.report_tracked_read_simple(
+        db.zalsa_local().report_tracked_read_simple(
             DatabaseKeyIndex::new(field_ingredient_index, id),
             unsafe { (*data).durability },
             field_changed_at,
@@ -886,6 +903,7 @@ where
 
     /// Returns all data corresponding to the tracked struct.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        zalsa.check_ingredient(self);
         zalsa
             .table()
             .slots_of::<Value<C>>()
@@ -944,7 +962,6 @@ where
 
     unsafe fn maybe_changed_after(
         &self,
-        _zalsa: &Zalsa,
         _db: crate::database::RawDatabase<'_>,
         _input: Id,
         _revision: Revision,
@@ -971,7 +988,7 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    fn flatten_cycle_head_dependencies(
+    unsafe fn flatten_cycle_head_dependencies(
         &self,
         _zalsa: &Zalsa,
         _id: Id,
@@ -981,7 +998,7 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
@@ -1014,7 +1031,7 @@ where
     #[cfg(feature = "salsa_unstable")]
     unsafe fn memory_usage(
         &self,
-        db: &dyn crate::Database,
+        db: &crate::StorageCore,
     ) -> Option<Vec<crate::database::SlotInfo>> {
         let memory_usage = self
             .entries(db.zalsa())

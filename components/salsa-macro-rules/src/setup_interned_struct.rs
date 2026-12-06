@@ -135,12 +135,9 @@ macro_rules! setup_interned_struct {
 
             impl<$db_lt, $($indexed_ty,)*> $zalsa::HashEqLike<StructKey<$db_lt, $($indexed_ty),*>>
                 for $StructDataIdent<$db_lt>
-                where
+            where
                 $($field_ty: $zalsa::HashEqLike<$indexed_ty>),*
-                {
-
-
-
+            {
                 fn eq(&self, data: &StructKey<$db_lt, $($indexed_ty),*>) -> bool {
                     ($($zalsa::HashEqLike::<$indexed_ty>::eq(&self.$field_index, &data.$field_index) && )* true)
                 }
@@ -205,14 +202,18 @@ macro_rules! setup_interned_struct {
             }
 
             impl $Configuration {
-                pub fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                fn cache() -> &'static $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<Self>> {
                     static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
                         $zalsa::IngredientCache::new();
 
+                    &CACHE
+                }
+
+                pub fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
                     // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
                     // `IngredientImpl<$Configuration>`.
                     unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
+                        Self::cache().get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
             }
@@ -303,26 +304,20 @@ macro_rules! setup_interned_struct {
             unsafe impl< $($db_lt_arg)? > $zalsa::SalsaValue for $Struct< $($db_lt_arg)? > {}
 
             impl<$db_lt> $Struct< $($db_lt_arg)? >  {
-                pub fn $new_fn<$Db, $($indexed_ty: $zalsa::Lookup<$field_ty> + ::std::hash::Hash,)*>(db: &$db_lt $Db,  $($field_id: $indexed_ty),*) -> Self
+                pub fn $new_fn<$($indexed_ty: $zalsa::Lookup<$field_ty> + ::std::hash::Hash,)*>(db: &$db_lt $zalsa::StorageCore,  $($field_id: $indexed_ty),*) -> Self
                 where
-                    // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                    $Db: ?Sized + ::salsa::Database,
                     $(
                         $field_ty: $zalsa::HashEqLike<$indexed_ty>,
                     )*
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient(zalsa).intern(zalsa, zalsa_local,
+                    $Configuration::cache().intern(db,
                         StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default()))
                 }
 
                 $(
                     $(#[$field_attr])*
-                    $field_getter_vis fn $field_getter_id<$Db>(self, db: &'db $Db) -> $zalsa::return_mode_ty!($field_option, 'db, $field_ty)
-                    where
-                        // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
-                        $Db: ?Sized + $zalsa::Database,
-                    {
+                    #[inline]
+                    $field_getter_vis fn $field_getter_id(self, db: &'db $zalsa::StorageCore) -> $zalsa::return_mode_ty!($field_option, 'db, $field_ty) {
                         let zalsa = db.zalsa();
                         let fields = $zalsa_struct::IngredientImpl::<$Configuration>::fields(zalsa, self);
                         $zalsa::return_mode_expression!(

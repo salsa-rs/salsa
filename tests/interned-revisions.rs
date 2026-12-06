@@ -486,7 +486,7 @@ fn reuse_discards_memos_for_old_generation() {
 
 #[test]
 fn enumerated_entries_remain_live_during_interning() {
-    use salsa::plumbing::{AsId, ZalsaDatabase};
+    use salsa::plumbing::AsId;
 
     #[salsa::tracked(returns(copy))]
     fn intern(db: &dyn Database, input: Input) -> Interned<'_> {

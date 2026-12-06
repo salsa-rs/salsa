@@ -158,7 +158,7 @@ fn interning_boxed() {
 
 #[test]
 fn interned_structs_have_public_ingredients() {
-    use salsa::plumbing::{AsId, ZalsaDatabase};
+    use salsa::plumbing::AsId;
 
     let db = salsa::DatabaseImpl::new();
     let s = InternedString::new(&db, String::from("Hello, world!"));

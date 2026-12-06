@@ -1,7 +1,6 @@
 #![cfg(feature = "inventory")]
 #![allow(warnings)]
 
-use salsa::plumbing::HasStorage;
 use salsa::{Database, Durability, Setter};
 
 mod common;
