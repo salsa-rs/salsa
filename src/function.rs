@@ -191,6 +191,15 @@ impl<'db> FunctionIngredientRef<'db> {
 pub(crate) trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
 
+    /// # Safety
+    /// The raw database must belong to this ingredient.
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_for_accumulation<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions;
+
     fn sync_table(&self) -> &SyncTable;
 }
 
@@ -346,6 +355,22 @@ where
         memo_slot.get_erased()
     }
 
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_for_accumulation<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions {
+        // SAFETY: The caller supplied the database this ingredient belongs to.
+        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        use crate::zalsa::ZalsaDatabase;
+        let (zalsa, local) = db.zalsas();
+        &self
+            .refresh_memo::<false>(db, zalsa, local, key)
+            .header
+            .revisions
+    }
+
     fn sync_table(&self) -> &SyncTable {
         &self.sync_table
     }
@@ -462,8 +487,8 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
-        self.accumulated_map(db, key_index)
+        let revisions = unsafe { self.refresh_for_accumulation(db, key_index) };
+        (revisions.accumulated(), revisions.accumulated_inputs.load())
     }
 
     fn is_persistable(&self) -> bool {

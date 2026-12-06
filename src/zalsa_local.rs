@@ -789,7 +789,7 @@ pub enum QueryOriginRef<'a> {
 impl<'a> QueryOriginRef<'a> {
     /// Indices for queries *read* by this query
     #[inline]
-    #[cfg(feature = "accumulator")]
+    #[cfg(test)]
     pub(crate) fn inputs(self) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'a> {
         self.edges().iter().filter_map(|edge| match edge.kind() {
             QueryEdgeKind::Input => Some(edge.key()),
@@ -1577,10 +1577,16 @@ impl QueryEdge {
         }
     }
 
+    #[inline]
+    pub(crate) const fn ingredient_index(self) -> IngredientIndex {
+        self.ingredient.with_tag(false)
+    }
+
     /// Return the key of this query edge.
+    #[inline]
     pub const fn key(self) -> DatabaseKeyIndex {
         // Clear the tag to restore the original index.
-        DatabaseKeyIndex::new(self.ingredient.with_tag(false), self.id())
+        DatabaseKeyIndex::new(self.ingredient_index(), self.id())
     }
 
     /// Returns the kind of this query edge.

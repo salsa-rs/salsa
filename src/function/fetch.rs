@@ -24,62 +24,67 @@ where
     ) -> &'db C::Output<'db> {
         zalsa.unwind_if_revision_cancelled(zalsa_local);
 
-        let database_key_index = self.database_key_index(id);
-
         #[cfg(feature = "detailed-trace")]
-        let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
+        let _span =
+            crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
-        let Fetched { memo, active } = self.refresh_memo(db, zalsa, zalsa_local, id);
-
-        let memo_value = memo.value().unwrap();
-
-        self.eviction.record_use(id);
-
-        zalsa_local.report_tracked_read(
-            database_key_index,
-            &memo.header.revisions,
-            active.as_deref(),
-        );
-
-        memo_value
+        let memo = self.refresh_memo::<true>(db, zalsa, zalsa_local, id);
+        memo.value().unwrap()
     }
 
     #[inline(always)]
-    pub(super) fn refresh_memo<'db>(
+    pub(super) fn refresh_memo<'db, const REPORT: bool>(
         &'db self,
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-    ) -> Fetched<'db, C> {
+    ) -> &'db Memo<C> {
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
 
         if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
-            return Fetched::ordinary(memo);
+            self.report_read::<REPORT>(zalsa_local, id, memo, None);
+            return memo;
         }
-        self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
+        self.refresh_memo_cold::<REPORT>(db, zalsa, zalsa_local, id, &slot)
     }
 
-    fn refresh_memo_cold<'db>(
+    #[inline(always)]
+    fn report_read<const REPORT: bool>(
+        &self,
+        local: &ZalsaLocal,
+        id: Id,
+        memo: &Memo<C>,
+        active: Option<&super::versions::ActiveVersion>,
+    ) {
+        if REPORT {
+            self.eviction.record_use(id);
+            local.report_tracked_read(self.database_key_index(id), &memo.header.revisions, active);
+        }
+    }
+
+    fn refresh_memo_cold<'db, const REPORT: bool>(
         &'db self,
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Fetched<'db, C> {
-        loop {
-            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
-                return memo;
+    ) -> &'db Memo<C> {
+        let fetched = loop {
+            if let Some(fetched) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
+                break fetched;
             }
 
             // A different thread may have finished the query while we waited.
             if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
-                return Fetched::ordinary(memo);
+                break Fetched::ordinary(memo);
             }
-        }
+        };
+        self.report_read::<REPORT>(zalsa_local, id, fetched.memo, fetched.active.as_deref());
+        fetched.memo
     }
 
     #[inline(always)]
