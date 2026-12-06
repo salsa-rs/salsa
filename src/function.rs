@@ -583,6 +583,7 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges.insert(edge);
     let mut complete = memo.header().revisions.can_serialize_dependencies();
     for edge in memo.header().origin().edges() {
+        // Avoid cycles and stop at edges that will be serialized directly.
         if visited_edges.contains(&edge) || serialized_edges.contains(&edge) {
             continue;
         }
@@ -788,6 +789,8 @@ mod persistence {
         flattened_edges: &mut FxIndexSet<QueryEdge>,
     ) -> bool {
         let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
+        // Keep a persistable dependency directly. For an ephemeral query,
+        // collect the minimum set of edges that covers its reads.
         if dependency.is_persistable() {
             flattened_edges.insert(edge);
             true

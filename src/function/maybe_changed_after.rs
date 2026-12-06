@@ -174,6 +174,9 @@ where
                     // A cycle on an old verification path tells us the
                     // dependency needs a fresh execution. Only a back
                     // edge on the new path needs cycle recovery.
+                    crate::tracing::debug!(
+                        "hit cycle at {database_key_index:?} in `maybe_changed_after`, returning changed",
+                    );
                     return ColdResult::Verified(VerifyResult::changed());
                 }
             };
@@ -659,6 +662,10 @@ fn validate_assignment(
             return false;
         };
         let header = memo.header();
+        // Thread 1 can take b -> a in the first round and b -> c -> b
+        // in the last, while thread 2 takes a -> b. Finalizing b in the
+        // same revision does not certify a value that depended on b's
+        // first round. Its recorded iteration must also match.
         if header.verified_at.load() != memo_verified_at
             || header.revisions.iteration() != cycle_head.iteration.load()
         {
