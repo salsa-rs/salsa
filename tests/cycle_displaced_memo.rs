@@ -16,23 +16,13 @@ struct Value<'db> {
     value: u32,
 }
 
-// TODO: Fix validation of displaced memos and replace these expected panics with
-// correctness assertions.
 #[test]
-#[should_panic(expected = "was not interned in the latest revision for its durability")]
-fn displaced_memo_cannot_expose_unvalidated_interned_data() {
+fn validation_reloads_a_displaced_producer() {
     let (db, input) = displaced_memo();
-    let value = consumer(&db, input).unwrap();
-    assert_eq!(value.value(&db), 1);
-}
-
-#[test]
-#[should_panic(expected = "was not interned in the latest revision for its durability")]
-fn displaced_memo_cannot_expose_unvalidated_interned_memos() {
-    let (db, input) = displaced_memo();
-    let value = consumer(&db, input).unwrap();
-    // Borrowing a memo must check the key's validity even without reading its fields.
-    payload(&db, value);
+    // Re-entering through producer seeds None. The consumer must
+    // observe its current value, including after another revision.
+    assert!(producer(&db, input).is_none());
+    assert!(consumer(&db, input).is_none());
 }
 
 fn displaced_memo() -> (salsa::DatabaseImpl, Input) {
@@ -44,17 +34,12 @@ fn displaced_memo() -> (salsa::DatabaseImpl, Input) {
 
     // Verification forms a temporary cycle that displaces the producer's memo.
     input.set_enabled(&mut db).to(true);
-    consumer(&db, input);
-    producer(&db, input);
+    assert!(consumer(&db, input).is_none());
+    assert!(producer(&db, input).is_none());
 
-    // The cached consumer retains a value that the producer no longer validates.
+    // Exercise the consumer again after a revision boundary.
     db.synthetic_write(salsa::Durability::LOW);
     (db, input)
-}
-
-#[salsa::tracked(returns(ref))]
-fn payload<'db>(_db: &'db dyn Database, _value: Value<'db>) -> String {
-    String::from("payload")
 }
 
 #[salsa::tracked(returns(copy))]

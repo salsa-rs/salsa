@@ -27,6 +27,7 @@ use crate::{Cycle, Id, Revision};
 #[cfg(feature = "accumulator")]
 mod accumulated;
 mod backdate;
+pub(crate) mod cycle_graph;
 mod delete;
 mod diff_outputs;
 mod eviction;
@@ -434,37 +435,20 @@ where
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         // SAFETY: The caller prevents database writes throughout the traversal.
         let Some(memo) = (unsafe { self.memo_unchecked(zalsa, edge.key().key_index()) }) else {
-            return;
+            return false;
         };
 
         // SAFETY: The caller prevents database writes throughout the traversal.
         unsafe {
-            collect_minimum_serialized_edges(memo, zalsa, edge, serialized_edges, visited_edges);
+            collect_minimum_serialized_edges(memo, zalsa, edge, serialized_edges, visited_edges)
         }
     }
 
     fn as_function(&self) -> Option<FunctionIngredientRef<'_>> {
         Some(FunctionIngredientRef::new(self))
-    }
-
-    fn flatten_cycle_head_dependencies(
-        &self,
-        zalsa: &Zalsa,
-        id: Id,
-        flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-        seen: &mut FxHashSet<DatabaseKeyIndex>,
-    ) {
-        flatten_cycle_head_dependencies(
-            self,
-            zalsa,
-            self.database_key_index(id),
-            C::CYCLE_STRATEGY,
-            flattened_input_outputs,
-            seen,
-        );
     }
 
     fn mark_validated_output(
@@ -597,91 +581,32 @@ unsafe fn collect_minimum_serialized_edges(
     edge: QueryEdge,
     serialized_edges: &mut FxIndexSet<QueryEdge>,
     visited_edges: &mut FxHashSet<QueryEdge>,
-) {
+) -> bool {
     visited_edges.insert(edge);
-
-    // Collect the minimum dependency tree.
-    for edge in memo.header().origin().edges() {
-        // Avoid forming cycles.
-        if visited_edges.contains(&edge) {
-            continue;
+    let mut complete = true;
+    let mut visit = |edge: QueryEdge| {
+        // Avoid cycles and stop at edges that will be serialized directly.
+        if visited_edges.contains(&edge) || serialized_edges.contains(&edge) {
+            return;
         }
-
-        // Avoid flattening edges that we're going to serialize directly.
-        if serialized_edges.contains(&edge) {
-            continue;
-        }
-
         let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
         // SAFETY: The caller prevents database writes throughout recursive traversal.
-        unsafe {
+        complete &= unsafe {
             dependency.collect_minimum_serialized_edges(
                 zalsa,
                 edge,
                 serialized_edges,
                 visited_edges,
-            );
-        }
-    }
-}
-
-fn flatten_cycle_head_dependencies(
-    ingredient: &dyn FunctionIngredient,
-    zalsa: &Zalsa,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-    flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    let Some(memo) = ingredient.memo(zalsa, database_key_index.key_index()) else {
-        return;
+            )
+        };
     };
-
-    let memo_header = memo.header();
-
-    // Only flatten dependencies of provisional queries, because only those
-    // contain cyclic dependencies.
-    if !memo_header.may_be_provisional() {
-        flattened_input_outputs.insert(QueryEdge::input(database_key_index));
-        return;
-    }
-
-    // There's nothing to do if we've visited this query before.
-    if !seen.insert(database_key_index) {
-        return;
-    }
-
-    let inputs = memo_header.origin().inputs();
-
-    match cycle_recovery_strategy {
-        // Queries with cycle handling already flattened their own dependencies when completing
-        // the query. Cycle participants commonly share most of those inputs, often in long
-        // contiguous runs, so compare by ordered index to avoid a hash-table lookup for every
-        // edge. On a mismatch, `insert_full` preserves insertion order and resynchronizes the
-        // expected index.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            let mut expected_index = 0;
-            for input in inputs.map(QueryEdge::input) {
-                if flattened_input_outputs.get_index(expected_index) == Some(&input) {
-                    expected_index += 1;
-                } else {
-                    let (index, _) = flattened_input_outputs.insert_full(input);
-                    expected_index = index + 1;
-                }
-            }
+    if let Some(member) = memo.header().revisions.cycle_member() {
+        member.visit_for_serialization(visit) && complete
+    } else {
+        for edge in memo.header().origin().edges() {
+            visit(edge);
         }
-        // For regular queries, recurse
-        CycleRecoveryStrategy::Panic => {
-            for input in inputs {
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened_input_outputs,
-                    seen,
-                );
-            }
-        }
+        complete
     }
 }
 
@@ -711,10 +636,6 @@ impl memo::MemoHeader {
     ) {
         self.revisions
             .set_iteration_count(database_key_index, iteration);
-    }
-
-    fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
     }
 
     fn cycle_converged(&self) -> bool {
@@ -799,35 +720,56 @@ mod persistence {
                 );
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
-                    // Flatten the dependencies of this query down to the base inputs.
-                    let flattened_origin = match memo.header.origin() {
-                        QueryOriginRef::Derived(edges) => {
-                            // SAFETY: Serialization's exclusive storage access prevents database writes.
-                            unsafe {
-                                collect_minimum_serialized_edges(
-                                    zalsa,
-                                    edges,
-                                    &mut visited_edges,
-                                    &mut flattened_edges,
-                                );
+                    // Cycles preserve direct reads and links across ingredients.
+                    // Other origins substitute base inputs for ephemeral queries.
+                    let member = memo.header.revisions.cycle_member();
+                    let origin = match (memo.header.origin(), member) {
+                        (
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges),
+                            Some(member),
+                        ) => {
+                            let outputs = edges
+                                .iter_outputs()
+                                .filter(|edge| {
+                                    zalsa
+                                        .lookup_ingredient(edge.key().ingredient_index())
+                                        .is_persistable()
+                                })
+                                .collect();
+                            if !memo.header.revisions.is_derived_untracked()
+                                && let Some(history) =
+                                    super::cycle_graph::persistence::History::save(member, zalsa)
+                            {
+                                PersistentQueryOrigin::Cycle { outputs, history }
+                            } else {
+                                PersistentQueryOrigin::DerivedUntracked(outputs)
                             }
-
-                            PersistentQueryOrigin::derived(flattened_edges.drain(..))
                         }
-                        QueryOriginRef::DerivedUntracked(edges) => {
-                            // SAFETY: Serialization's exclusive storage access prevents database writes.
-                            unsafe {
-                                collect_minimum_serialized_edges(
-                                    zalsa,
-                                    edges,
-                                    &mut visited_edges,
-                                    &mut flattened_edges,
-                                );
+                        (
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges),
+                            None,
+                        ) => {
+                            let mut complete = !memo.header.revisions.is_derived_untracked();
+                            for edge in edges {
+                                // SAFETY: Serialization's exclusive storage access prevents database writes.
+                                complete &= unsafe {
+                                    collect_minimum_serialized_edge(
+                                        zalsa,
+                                        edge,
+                                        &mut visited_edges,
+                                        &mut flattened_edges,
+                                    )
+                                };
                             }
-
-                            PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))
+                            if complete {
+                                PersistentQueryOrigin::derived(flattened_edges.drain(..))
+                            } else {
+                                PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))
+                            }
                         }
-                        QueryOriginRef::Assigned(key) => {
+                        (QueryOriginRef::Assigned(key), _) => {
                             let dependency = zalsa.lookup_ingredient(key.ingredient_index());
                             assert!(
                                 dependency.is_persistable(),
@@ -839,7 +781,7 @@ mod persistence {
                         }
                     };
 
-                    let memo = memo.with_origin(flattened_origin);
+                    let memo = memo.with_origin(origin);
 
                     // TODO: Group structs by ingredient index into a nested map.
                     let key = format!(
@@ -864,29 +806,27 @@ mod persistence {
     ///
     /// The caller must prevent database writes throughout the traversal, including query
     /// execution that can reuse slots or modify memos. Concurrent read-only access is allowed.
-    unsafe fn collect_minimum_serialized_edges(
+    unsafe fn collect_minimum_serialized_edge(
         zalsa: &Zalsa,
-        edges: crate::zalsa_local::QueryEdges<'_>,
+        edge: QueryEdge,
         visited_edges: &mut FxHashSet<QueryEdge>,
         flattened_edges: &mut FxIndexSet<QueryEdge>,
-    ) {
-        for edge in edges {
-            let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
-
-            if dependency.is_persistable() {
-                // If the dependency will be serialized, we can serialize the edge directly.
-                flattened_edges.insert(edge);
-            } else {
-                // Otherwise, serialize the minimum edges necessary to cover the dependency.
-                // SAFETY: The caller prevents database writes throughout the traversal.
-                unsafe {
-                    dependency.collect_minimum_serialized_edges(
-                        zalsa,
-                        edge,
-                        flattened_edges,
-                        visited_edges,
-                    );
-                }
+    ) -> bool {
+        let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
+        // Keep a persistable dependency directly. For an ephemeral query,
+        // collect the minimum set of edges that covers its reads.
+        if dependency.is_persistable() {
+            flattened_edges.insert(edge);
+            true
+        } else {
+            // SAFETY: The caller prevents database writes throughout the traversal.
+            unsafe {
+                dependency.collect_minimum_serialized_edges(
+                    zalsa,
+                    edge,
+                    flattened_edges,
+                    visited_edges,
+                )
             }
         }
     }

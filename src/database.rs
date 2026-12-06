@@ -228,6 +228,7 @@ mod persistence {
         where
             S: serde::Serializer,
         {
+            let _scope = crate::function::cycle_graph::persistence::Scope::enter();
             let SerializeIngredients(zalsa) = self;
 
             let mut ingredients = zalsa
@@ -369,6 +370,7 @@ mod persistence {
         where
             M: serde::de::MapAccess<'de>,
         {
+            let _scope = crate::function::cycle_graph::persistence::Scope::enter();
             let DeserializeIngredients(zalsa) = self;
 
             while let Some(index) = access.next_key::<u32>()? {

@@ -31,11 +31,10 @@
 //! provisional value from the previous iteration, this cycle has converged. The cycle head will
 //! mark that value as final (by removing itself as cycle head) and return it.
 //!
-//! Other queries in the cycle will still have provisional values recorded, but those values should
-//! now also be considered final! We don't eagerly walk the entire cycle to mark them final.
-//! Instead, we wait until the next time that provisional value is read, and then we check if all
-//! of its cycle heads have a final result, in which case it, too, can be marked final. (This is
-//! implemented in `shallow_verify_memo` and `validate_provisional`.)
+//! When `qa` converges, it publishes the executions of `qb` and `qc` used in its
+//! final round. Their memos can be marked final on a later access if they still
+//! represent those executions. In a later revision, verification from `qb` or
+//! `qc` must also account for inputs that `qa` read after they returned.
 //!
 //! In nested cycle cases, the inner cycles are iterated as part of the outer cycle iteration. This helps
 //! to significantly reduce the number of iterations needed to reach a fixpoint. For nested cycles,
@@ -407,11 +406,9 @@ impl CycleHeads {
             true
         } else {
             let existing_iteration = existing.iteration.load_mut();
-            assert_eq!(
-                existing_iteration, iteration,
-                "Can't merge cycle heads {:?} with different iterations ({existing_iteration:?}, {iteration:?})",
-                existing.database_key_index
-            );
+            existing
+                .iteration
+                .set_iteration(existing_iteration.min(iteration));
             false
         }
     }
@@ -574,9 +571,5 @@ impl<'db> ProvisionalStatus<'db> {
                 empty_cycle_heads()
             }
         }
-    }
-
-    pub(crate) const fn is_provisional(&self) -> bool {
-        matches!(self, ProvisionalStatus::Provisional { .. })
     }
 }
