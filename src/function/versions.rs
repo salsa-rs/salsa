@@ -101,6 +101,15 @@ impl Publication {
         self.value = None;
     }
 
+    pub(super) fn invalidate_if_evicted(&self) {
+        // Eviction alone leaves the shared proof usable. But if we actually
+        // need to recompute the missing value, a hit on a peer would hide
+        // the back edge and skip recovery. Re-open the solve on demand.
+        if self.value.is_none() {
+            self.commit.visible.store(false, Ordering::Release);
+        }
+    }
+
     pub(crate) fn visible(&self) -> bool {
         self.commit.visible.load(Ordering::Acquire)
     }

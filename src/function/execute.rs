@@ -52,6 +52,14 @@ where
         });
 
         if let Some(old) = opt_old_memo.as_ref().filter(|m| m.active.is_none()) {
+            // Only immediate fallback substitutes a result just because this
+            // member was cyclic. A non-recovering member may rely on a hot
+            // head to recompute its body without becoming a cycle head.
+            if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate
+                && let Some(publication) = old.memo.header.revisions.publication()
+            {
+                publication.invalidate_if_evicted();
+            }
             old.memo.header.revisions.invalidate();
         }
         let (new_value, mut completed_query) = match C::CYCLE_STRATEGY {
