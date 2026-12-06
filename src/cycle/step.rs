@@ -168,17 +168,8 @@ impl Executions {
             key.maybe_changed_after(db, zalsa, verified_at)
                 .is_unchanged()
         };
-        let verify = || root.verify(&self.step, zalsa.current_revision(), check);
-        // While verifying a history that ran through a member
-        // without cycle recovery, re-executing a dirty input
-        // could encounter that member on the verification stack
-        // and turn it into a head. Instead re-enter the run
-        // through the actual caller when an input changes.
-        if root.panic_only_member {
-            local.defer_execution(verify)
-        } else {
-            verify()
-        }
+        let _history = local.verify_history(root.panic_only_member);
+        root.verify(&self.step, zalsa.current_revision(), check)
     }
 }
 
