@@ -86,9 +86,6 @@ struct Commit {
 }
 
 impl Publication {
-    /// Validate the requested member first: its reads can establish the
-    /// validity of an interned key used earlier in the decision's reads.
-    /// The decision then checks inputs consumed after the member returned.
     pub(super) fn verify(&self, db: crate::database::RawDatabase<'_>, zalsa: &Zalsa) -> bool {
         zalsa
             .versions
@@ -710,12 +707,94 @@ impl VersionStore {
         selected: VersionId,
         decision: VersionId,
     ) -> bool {
-        use crate::zalsa_local::QueryEdgeKind;
+        let Some((target, memo)) = self.get(decision) else {
+            return false;
+        };
+        if memo.parts().0.load() == zalsa.current_revision() {
+            return true;
+        }
+        let Some((entry, _)) = self.get(selected) else {
+            return false;
+        };
+        if target.key_index() != entry.key_index() {
+            let mut reached = false;
+            if !self.verify_reads(db, zalsa, selected, |key| {
+                reached |= key.key_index() == target.key_index()
+            }) {
+                return false;
+            }
+            if !reached && !self.reach_key(db, zalsa, decision, target.key_index()) {
+                return false;
+            }
+        }
+        self.verify_reads(db, zalsa, decision, |_| {})
+    }
+
+    /// A member can reach only an initializer of a nested head. A later
+    /// execution of that head may be the one that obtained the outer key.
+    /// Discover these bridges in the decision's graph. We can enter a proof
+    /// when its argument has already been supplied to a verified execution.
+    #[cold]
+    fn reach_key(
+        &self,
+        db: crate::database::RawDatabase<'_>,
+        zalsa: &Zalsa,
+        decision: VersionId,
+        target: crate::Id,
+    ) -> bool {
         let now = zalsa.current_revision();
-        let push = |stack: &mut Vec<_>, id| {
+        let mut todo = vec![decision];
+        let mut seen = FxHashSet::default();
+        let mut ready = Vec::new();
+        let mut pending = FxHashMap::<_, smallvec::SmallVec<[VersionId; 1]>>::default();
+        while let Some(id) = todo.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
             let Some((key, memo)) = self.get(id) else {
                 return false;
             };
+            if memo.parts().0.load() == now {
+                ready.push(key.key_index());
+            } else {
+                pending.entry(key.key_index()).or_default().push(id);
+            }
+            todo.extend(
+                memo.origin()
+                    .edges()
+                    .iter()
+                    .filter_map(|edge| edge.version()),
+            );
+        }
+        while let Some(argument) = ready.pop() {
+            if argument == target {
+                return true;
+            }
+            if let Some(versions) = pending.remove(&argument) {
+                for version in versions {
+                    if !self.verify_reads(db, zalsa, version, |key| ready.push(key.key_index())) {
+                        return false;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn verify_reads(
+        &self,
+        db: crate::database::RawDatabase<'_>,
+        zalsa: &Zalsa,
+        root: VersionId,
+        mut visit: impl FnMut(DatabaseKeyIndex),
+    ) -> bool {
+        use crate::zalsa_local::QueryEdgeKind;
+        let now = zalsa.current_revision();
+        let mut push = |stack: &mut smallvec::SmallVec<[_; 4]>, id| {
+            let Some((key, memo)) = self.get(id) else {
+                return false;
+            };
+            visit(key);
             let (verified_at, origin) = memo.parts();
             let since = verified_at.load();
             if since != now {
@@ -726,13 +805,8 @@ impl VersionStore {
             }
             true
         };
-        let mut stack = Vec::new();
-        if !push(&mut stack, decision) {
-            return false;
-        }
-        // An already verified decision certifies every derived selection.
-        // On a miss, walk the requested member before the decision's first edge.
-        if !stack.is_empty() && selected != decision && !push(&mut stack, selected) {
+        let mut stack = smallvec::SmallVec::new();
+        if !push(&mut stack, root) {
             return false;
         }
         while let Some((key, verified_at, since, edges)) = stack.last_mut() {

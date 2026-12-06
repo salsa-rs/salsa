@@ -258,6 +258,41 @@ mod interned_key {
         // needs that Key to access the memo table for before.
         assert_eq!(member(&db, i), 1);
     }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, k| before(db, k))]
+    fn outer(db: &dyn Database, k: Key<'_>) -> u32 {
+        BODIES.set(BODIES.get() + 1);
+        let n = before(db, k);
+        bridge(db, k.input(db)).max(n)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, i: Input| i.early(db))]
+    fn bridge(db: &dyn Database, i: Input) -> u32 {
+        BODIES.set(BODIES.get() + 1);
+        let n = leaf(db, i);
+        outer(db, key(db, i)).max(n)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |db, _, _, i: Input| i.early(db))]
+    fn leaf(db: &dyn Database, i: Input) -> u32 {
+        BODIES.set(BODIES.get() + 1);
+        bridge(db, i)
+    }
+
+    #[test]
+    fn nested_member_reaches_the_decision_key_through_a_later_bridge() {
+        let mut db = salsa::DatabaseImpl::new();
+        let i = Input::new(&db, 1, 1);
+        assert_eq!(outer(&db, key(&db, i)), 1);
+        // leaf read the bridge initializer. Only the bridge body
+        // obtained the interned key passed to outer.
+        BODIES.set(0);
+        db.synthetic_write(salsa::Durability::LOW);
+        assert_eq!(leaf(&db, i), 1);
+        assert_eq!(BODIES.get(), 0);
+        i.set_early(&mut db).to(2);
+        assert_eq!(leaf(&db, i), 2);
+    }
 }
 
 // Reduced from https://github.com/salsa-rs/salsa/issues/1411
