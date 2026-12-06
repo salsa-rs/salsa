@@ -141,6 +141,7 @@ struct State {
     next: u32,
     entries: FxHashMap<VersionId, Entry>,
     private: FxHashMap<DatabaseKeyIndex, VersionId>,
+    seeds: FxHashMap<DatabaseKeyIndex, VersionId>,
     owners: FxHashMap<DatabaseKeyIndex, DatabaseKeyIndex>,
     children: FxHashMap<DatabaseKeyIndex, FxHashSet<DatabaseKeyIndex>>,
 }
@@ -200,6 +201,7 @@ impl VersionStore {
                 root: Weak::new(),
             },
         );
+        state.seeds.remove(&key);
         state.private.insert(key, id);
         if let Some(owner) = owner {
             state.detach(key);
@@ -227,6 +229,13 @@ impl VersionStore {
         self.get(id).map(|(_, memo)| memo)
     }
 
+    // An earlier participant omitted from the final round may later become
+    // a head. Only cycle_initial may consume that value in this revision.
+    pub(super) fn seed(&self, key: DatabaseKeyIndex) -> Option<&dyn Execution> {
+        let id = *self.state.lock().seeds.get(&key)?;
+        self.get(id).map(|(_, memo)| memo)
+    }
+
     pub(super) fn abort(&self, key: DatabaseKeyIndex) {
         if self.active.load(Ordering::Acquire) {
             let mut state = self.state.lock();
@@ -246,11 +255,22 @@ impl VersionStore {
             members
         };
         let decision = members[&key];
+        let converged = self
+            .get(decision)
+            .unwrap()
+            .1
+            .header()
+            .revisions
+            .cycle_converged();
+        let mut seeds = Vec::new();
         let mut prepared = Vec::with_capacity(members.len());
         for (&member, &id) in &members {
             let (_, memo) = self.get(id).unwrap();
             // A conditional participant can disappear before convergence.
             // Its last version may still be an input, but isn't a final result.
+            if !converged && member != key {
+                continue;
+            }
             if member != key
                 && !memo.header().cycle_heads().iter().all(|head| {
                     members.get(&head.database_key_index).is_some_and(|&h| {
@@ -259,6 +279,7 @@ impl VersionStore {
                     })
                 })
             {
+                seeds.push((member, id));
                 continue;
             }
             let roots = Arc::new(Roots {
@@ -282,11 +303,13 @@ impl VersionStore {
         for (member, selection) in prepared {
             selection.install(zalsa, member);
         }
+        self.state.lock().seeds.extend(seeds);
         visible.store(true, Ordering::Release);
     }
 
     pub(crate) fn collect(&mut self) {
         let state = self.state.get_mut();
+        state.seeds.clear();
         state.private.clear();
         state.owners.clear();
         state.children.clear();

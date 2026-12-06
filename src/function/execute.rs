@@ -746,7 +746,7 @@ fn try_complete_cycle_head(
             max_iteration = max_iteration.iteration()
         );
 
-        *completed_query.revisions.verified_final.get_mut() = true;
+        completed_query.revisions.set_cycle_converged(true);
 
         zalsa.event(&|| {
             Event::new(EventKind::DidFinalizeCycle {

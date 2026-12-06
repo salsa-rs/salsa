@@ -811,10 +811,8 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) const fn set_cycle_converged(&mut self, cycle_converged: bool) {
-        if let Some(extra) = self.origin_and_extra.extra_mut() {
-            extra.cycle_converged = cycle_converged
-        }
+    pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
+        self.origin_and_extra.get_or_insert_extra().cycle_converged = cycle_converged;
     }
 
     pub(crate) fn iteration(&self) -> IterationStamp {

@@ -30,7 +30,6 @@ where
 
         let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
 
-        // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
         let memo_value = memo.value().unwrap();
 
         self.eviction.record_use(id);
@@ -148,7 +147,6 @@ where
             && old_memo.header.verify_memo(
                 db.into(),
                 &claim_guard,
-                C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]
                 true,
             )
@@ -196,11 +194,6 @@ where
                     });
                 if let Some(memo) = last_provisional_memo {
                     let revisions = &memo.header.revisions;
-                    // Don't replace a poisoned memo from this execution with a new initial value.
-                    if memo.value.is_none() {
-                        Cancelled::PropagatedPanic.throw();
-                    }
-
                     // An existing cycle head can reuse its memo directly. Otherwise, call
                     // `cycle_initial` below so the callback can introduce a cycle marker or
                     // choose to preserve the previous participant value.
@@ -227,8 +220,13 @@ where
                 let iteration = last_provisional_memo
                     .map(|memo| memo.header.revisions.iteration())
                     .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
-                // Record reads on the initial memo so every query using the provisional value
-                // inherits them when flattening its dependencies.
+                let last_provisional_memo = last_provisional_memo.or_else(|| {
+                    zalsa
+                        .versions
+                        .seed(database_key_index)
+                        .map(|m| m.typed::<C>())
+                });
+                // The initializer itself has ordered dependencies and an address.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
