@@ -105,11 +105,11 @@ impl NewMemoIngredientIndices for MemoIngredientIndices {
     }
 }
 
-/// This type is to [`MemoIngredientIndex`] what [`IngredientIndices`] is to [`IngredientIndex`]:
+/// This type is to `MemoIngredientIndex` what [`IngredientIndices`] is to [`IngredientIndex`]:
 /// since enums can contain different ingredient indices, they can also have different memo indices,
 /// so we need to keep track of them.
 ///
-/// This acts a map from [`IngredientIndex`] to [`MemoIngredientIndex`] but implemented
+/// This acts a map from [`IngredientIndex`] to `MemoIngredientIndex` but implemented
 /// via a slice for fast lookups, trading memory for speed. With these changes, lookups are `O(1)`
 /// instead of `O(n)`.
 ///

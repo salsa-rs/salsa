@@ -112,7 +112,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// database is created.
     ///
     /// **Important:** to actually receive resets, the ingredient must set
-    /// [`IngredientRequiresReset::RESET_ON_NEW_REVISION`] to true.
+    /// `Ingredient::requires_reset_for_new_revision` to return true.
     fn reset_for_new_revision(&mut self, table: &mut Table) {
         _ = table;
         panic!(
