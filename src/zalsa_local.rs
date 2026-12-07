@@ -313,12 +313,7 @@ impl ZalsaLocal {
 
     /// Record a dependency on a fetched memo.
     #[inline(always)]
-    pub(crate) fn report_tracked_read(
-        &self,
-        input: DatabaseKeyIndex,
-        revisions: &QueryRevisions,
-        may_be_provisional: bool,
-    ) {
+    pub(crate) fn report_tracked_read(&self, input: DatabaseKeyIndex, revisions: &QueryRevisions) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
             input,
@@ -327,7 +322,7 @@ impl ZalsaLocal {
         );
 
         self.with_active_query_mut(|query| {
-            let cycle_heads = if may_be_provisional {
+            let cycle_heads = if revisions.may_be_provisional() {
                 revisions.cycle_heads()
             } else if cfg!(feature = "accumulator") {
                 empty_cycle_heads()
@@ -742,6 +737,16 @@ impl QueryRevisions {
             Some(_) => InputAccumulatedValues::Any,
             None => self.accumulated_inputs.load(),
         }
+    }
+
+    /// True if this may be a provisional cycle-iteration result.
+    #[inline]
+    pub(crate) fn may_be_provisional(&self) -> bool {
+        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
+        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
+        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
+        // we might go validate it again unnecessarily.
+        !self.verified_final.load(Ordering::Relaxed)
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
