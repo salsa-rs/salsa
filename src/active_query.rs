@@ -105,6 +105,7 @@ impl ActiveQuery {
         DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
     }
 
+    #[inline]
     pub(super) fn add_read(
         &mut self,
         input: DatabaseKeyIndex,
