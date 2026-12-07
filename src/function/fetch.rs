@@ -38,7 +38,7 @@ where
         zalsa_local.report_tracked_read(
             database_key_index,
             &memo.header.revisions,
-            memo.header.cycle_heads(),
+            memo.header.may_be_provisional(),
         );
 
         memo_value

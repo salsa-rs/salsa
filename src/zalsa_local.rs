@@ -317,7 +317,7 @@ impl ZalsaLocal {
         &self,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
+        may_be_provisional: bool,
     ) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
@@ -326,7 +326,16 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| {
+            let cycle_heads = if may_be_provisional {
+                revisions.cycle_heads()
+            } else if cfg!(feature = "accumulator") {
+                empty_cycle_heads()
+            } else {
+                return query.add_read_simple(input, revisions.durability, revisions.changed_at);
+            };
+            query.add_read(input, revisions, cycle_heads);
+        });
     }
 
     /// Register that the active query reads the given input.

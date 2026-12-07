@@ -105,7 +105,6 @@ impl ActiveQuery {
         DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
     }
 
-    #[inline]
     pub(super) fn add_read(
         &mut self,
         input: DatabaseKeyIndex,
@@ -137,20 +136,22 @@ impl ActiveQuery {
         }
     }
 
+    #[inline]
     pub(super) fn add_read_simple(
         &mut self,
         input: DatabaseKeyIndex,
         durability: Durability,
         revision: Revision,
     ) {
-        self.durability = self.durability.min(durability);
         self.add_changed_at(revision);
 
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
+            self.durability = self.durability.min(durability);
             self.input_outputs.insert(QueryEdge::input(input));
         }
     }
 
+    #[inline]
     pub(super) fn add_changed_at(&mut self, revision: Revision) {
         self.changed_at = self.changed_at.max(revision);
     }
