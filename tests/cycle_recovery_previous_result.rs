@@ -9,7 +9,7 @@
 //! Here, an iteration of `a` creates a literal from `Input::payload`. A later
 //! iteration returns `None`, but recovery retains the previous literal. Retroactive
 //! cycle-head discovery through `b` makes `a` a cycle head without carrying over
-//! the earlier payload dependency through ordinary dependency flattening.
+//! the earlier payload dependency through a read in the query body.
 //!
 //! Changing `payload` must invalidate the retained result. On recomputation,
 //! `choose` still returns `1`, and the new revision's cycle starts from `None`, so

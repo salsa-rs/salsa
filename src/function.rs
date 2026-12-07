@@ -599,7 +599,7 @@ unsafe fn collect_minimum_serialized_edges(
     visited_edges: &mut FxHashSet<QueryEdge>,
 ) -> bool {
     visited_edges.insert(edge);
-    let mut complete = true;
+    let mut complete = memo.header().revisions.can_serialize_dependencies();
     for edge in memo.header().origin().edges() {
         // Avoid cycles and stop at edges that will be serialized directly.
         if visited_edges.contains(&edge) || serialized_edges.contains(&edge) {
@@ -684,7 +684,7 @@ impl memo::MemoHeader {
         let iteration = self.revisions.iteration();
         let verified_at = self.verified_at.load();
 
-        if self.revisions.verified_final.load(Ordering::Relaxed) {
+        if self.revisions.verified_final.load(Ordering::Acquire) {
             ProvisionalStatus::Final {
                 iteration,
                 verified_at,
@@ -797,7 +797,7 @@ mod persistence {
                     let flattened_origin = match memo.header.origin() {
                         QueryOriginRef::Derived(edges)
                         | QueryOriginRef::DerivedUntracked(edges) => {
-                            let mut complete = !memo.header.revisions.is_derived_untracked();
+                            let mut complete = memo.header.revisions.can_serialize_dependencies();
                             for edge in edges {
                                 // SAFETY: Serialization's exclusive storage access prevents database writes.
                                 complete &= unsafe {

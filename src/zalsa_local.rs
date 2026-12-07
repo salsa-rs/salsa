@@ -1,6 +1,6 @@
-use crate::cycle::step::Step;
+use crate::cycle::step::{Executions, ReadKind, Step};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -18,7 +18,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryStack};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
@@ -41,6 +41,8 @@ pub struct ZalsaLocal {
     /// Unwinding note: pushes onto this vector must be popped -- even
     /// during unwinding.
     query_stack: RefCell<QueryStack>,
+
+    execution_deferred: Cell<bool>,
 
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
@@ -90,9 +92,28 @@ impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
+            execution_deferred: Cell::new(false),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
         }
+    }
+
+    pub(crate) fn execution_deferred(&self) -> bool {
+        self.execution_deferred.get()
+    }
+
+    pub(crate) fn defer_execution(&self, verify: impl FnOnce() -> bool) -> bool {
+        struct Reset<'a>(&'a Cell<bool>, bool);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+        let _reset = Reset(
+            &self.execution_deferred,
+            self.execution_deferred.replace(true),
+        );
+        verify()
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
@@ -316,6 +337,7 @@ impl ZalsaLocal {
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
+        kind: ReadKind,
     ) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
@@ -324,7 +346,7 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads, kind));
     }
 
     /// Register that the active query reads the given input.
@@ -454,10 +476,6 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
-    pub(crate) fn was_in_cycle(&self) -> bool {
-        self.origin_and_extra.versioned().is_some()
-    }
-
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -467,6 +485,23 @@ impl QueryRevisions {
     #[inline]
     pub(crate) const fn is_derived_untracked(&self) -> bool {
         self.origin_and_extra.is_derived_untracked()
+    }
+
+    #[inline]
+    pub(crate) fn effective_durability(&self) -> Durability {
+        self.executions().map_or(self.durability, |run| {
+            self.durability.min(run.root().durability)
+        })
+    }
+
+    pub(crate) fn executions(&self) -> Option<&Executions> {
+        Some(&self.origin_and_extra.versioned()?.executions)
+    }
+
+    /// Can the direct inputs represent this memo when substituting an
+    /// ephemeral query or falling back from a non-persistable history?
+    pub(crate) fn can_serialize_dependencies(&self) -> bool {
+        !self.is_derived_untracked() && self.executions().is_none()
     }
 
     /// Discard dependency and output edges that a never-changing query will
@@ -529,17 +564,12 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        force_extra: bool,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
         #[cfg(not(feature = "accumulator"))]
         let accumulated_is_empty = true;
-        // `cycle_heads` may be empty because cycle completion moved its entries out before
-        // constructing the revisions. Preserve extra storage so those heads can be restored
-        // without rebuilding the origin allocation.
-        let inner = if !force_extra
-            && accumulated_is_empty
+        let inner = if accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
             && iteration.is_default()
@@ -599,6 +629,7 @@ struct QueryRevisionsExtraInner {
     /// which must provide the initial provisional value and decide,
     /// after each iteration, whether the cycle has converged or must
     /// iterate again.
+    #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_heads: CycleHeads,
 
     #[cfg_attr(feature = "persistence", serde(skip))]
@@ -616,7 +647,7 @@ impl QueryRevisionsExtraInner {
             #[cfg(feature = "accumulator")]
             accumulated: AccumulatedMap::default(),
             tracked_struct_ids: ThinVec::default(),
-            cycle_heads: empty_cycle_heads().clone(),
+            cycle_heads: CycleHeads::default(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
         }
@@ -759,7 +790,7 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) const fn set_cycle_converged(&mut self, cycle_converged: bool) {
+    pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
         if let Some(extra) = self.origin_and_extra.extra_mut() {
             extra.cycle_converged = cycle_converged
         }
@@ -996,9 +1027,11 @@ impl OriginAndExtra {
         } else {
             DerivedOriginKind::Derived
         };
+        // Keep extra storage even when completion has taken the heads out.
+        // They can be restored in place after the cycle callback returns.
         let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
             extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
-            step,
+            executions: Executions::new(step),
         }));
         Self {
             tag: OriginAndExtraTag::versioned(kind),
@@ -1228,7 +1261,7 @@ impl OriginAndExtra {
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
         if let Some(history) = self.versioned() {
-            return history.step.origin();
+            return history.executions.step.origin();
         }
         let tag = self.tag.origin();
         match tag.kind() {
@@ -1302,9 +1335,10 @@ impl OriginAndExtra {
     pub(crate) fn allocation_size(&self) -> usize {
         #[cfg(feature = "salsa_unstable")]
         if let Some(history) = self.versioned() {
+            let root = history.executions.root();
             return size_of::<VersionedOriginAndExtra>()
                 + history.extra.allocation_size()
-                + crate::cycle::step::memory::size(&history.step);
+                + crate::cycle::step::memory::size(root);
         }
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
@@ -1471,7 +1505,7 @@ struct AssignedOriginAndExtra {
 #[repr(C)]
 struct VersionedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
-    step: Arc<Step>,
+    executions: Executions,
 }
 
 /// Owns one allocation containing a header followed by an inline slice:
@@ -1653,7 +1687,7 @@ impl<H, T: Copy> Drop for SliceWithHeaderBuilder<H, T> {
 pub struct QueryEdge {
     // Store a normalized zero-based index rather than nesting an `Id`, whose index uses a
     // `NonZeroU32(index + 1)` representation. Packed origins unpack many transient
-    // `QueryEdge`s while flattening cycles; keeping the fields split lets that conversion,
+    // `QueryEdge`s during validation; keeping the fields split lets that conversion,
     // `kind`, `Hash`, and `Eq` operate on the decoded words directly.
     index: u32,
     generation: u32,
@@ -1994,31 +2028,16 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
 
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
-    }
-
     /// Invoked when the query has successfully completed execution.
-    fn complete(
-        self,
-        iteration: IterationStamp,
-        detached: Option<(DetachedInputOutputs, &crate::hash::FxIndexSet<QueryEdge>)>,
-    ) -> CompletedQuery {
+    fn complete(self, iteration: IterationStamp, cycle_query: bool) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
-            let frame = stack.pop_active_query(
-                self.database_key_index,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            );
-            let flattened = detached.map(|(inputs, flattened)| {
-                frame.restore_input_outputs(inputs);
-                flattened
-            });
-            frame.complete(iteration, flattened)
+            stack
+                .pop_active_query(
+                    self.database_key_index,
+                    #[cfg(debug_assertions)]
+                    self.push_len,
+                )
+                .complete(iteration, cycle_query)
         });
         std::mem::forget(self);
         query
@@ -2029,27 +2048,21 @@ impl<'me> ActiveQueryGuard<'me> {
     /// query's execution.
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
-        self.complete(iteration, None)
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
+        self.complete(iteration, false)
     }
 
-    pub(crate) fn pop_cycle(
-        self,
-        iteration: IterationStamp,
-        flattened: &crate::hash::FxIndexSet<QueryEdge>,
-    ) -> CompletedQuery {
-        self.guard
-            .complete(iteration, Some((self.input_outputs, flattened)))
+    pub(crate) fn pop_cycle(self, iteration: IterationStamp) -> CompletedQuery {
+        let completed_query = self.complete(iteration, true);
+        #[cfg(feature = "accumulator")]
+        assert!(
+            completed_query
+                .revisions
+                .accumulated_inputs
+                .load()
+                .is_empty(),
+            "Fixpoint iteration doesn't support accumulated values from provisional executions."
+        );
+        completed_query
     }
 }
 
@@ -2200,7 +2213,7 @@ pub(crate) mod persistence {
         ) -> MappedQueryRevisions<'_> {
             let QueryRevisions {
                 changed_at,
-                durability,
+                durability: _,
                 ref verified_final,
                 #[cfg(feature = "accumulator")]
                     accumulated_inputs: _, // TODO: Support serializing accumulators
@@ -2209,7 +2222,7 @@ pub(crate) mod persistence {
 
             MappedQueryRevisions {
                 changed_at,
-                durability,
+                durability: self.effective_durability(),
                 extra: origin_and_extra.extra(),
                 origin: serialized_origin,
                 verified_final: AtomicBool::new(verified_final.load(Ordering::Relaxed)),
@@ -2233,7 +2246,14 @@ pub(crate) mod persistence {
                 extra: QueryRevisionsExtra,
             }
 
-            let revisions = DeserializeQueryRevisions::deserialize(deserializer)?;
+            let mut revisions = DeserializeQueryRevisions::deserialize(deserializer)?;
+            // A lazily promoted participant can still have its old cycle heads.
+            // Their iteration stamps are local to the database that ran the cycle.
+            if *revisions.verified_final.get_mut()
+                && let Some(extra) = &mut revisions.extra.0
+            {
+                extra.cycle_heads = Default::default();
+            }
 
             Ok(QueryRevisions {
                 changed_at: revisions.changed_at,
