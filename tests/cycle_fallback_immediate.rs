@@ -91,3 +91,61 @@ mod eviction {
         }
     }
 }
+
+mod mixed_eviction {
+    use salsa::{Database, DatabaseImpl};
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        linked: bool,
+    }
+
+    #[salsa::tracked(returns(copy), lru = 1, cycle_result = |_, _, _| 1)]
+    fn fallback(db: &dyn Database, i: Input) -> u32 {
+        if i.linked(db) { iterate(db, i) + 2 } else { 0 }
+    }
+
+    #[salsa::tracked(returns(copy), lru = 1, cycle_initial = |_, _, _, _| 1)]
+    fn iterate(db: &dyn Database, i: Input) -> u32 {
+        if i.linked(db) { fallback(db, i) } else { 0 }
+    }
+
+    #[test]
+    fn rematerializing_each_member_rediscovers_the_cycle() {
+        let mut db = DatabaseImpl::new();
+        let linked = Input::new(&db, true);
+        let other = Input::new(&db, false);
+        assert_eq!(fallback(&db, linked), 1);
+
+        iterate(&db, other);
+        db.trigger_lru_eviction();
+        assert_eq!(iterate(&db, linked), 1);
+
+        fallback(&db, other);
+        db.trigger_lru_eviction();
+        assert_eq!(fallback(&db, linked), 1);
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn head(db: &dyn Database, i: Input) -> u32 {
+        ordinary(db, i).max(1)
+    }
+
+    #[salsa::tracked(returns(copy), lru = 1)]
+    fn ordinary(db: &dyn Database, i: Input) -> u32 {
+        if i.linked(db) { head(db, i) } else { 0 }
+    }
+
+    #[test]
+    fn evicted_ordinary_member_uses_the_verified_head() {
+        let mut db = DatabaseImpl::new();
+        let linked = Input::new(&db, true);
+        let other = Input::new(&db, false);
+        assert_eq!(head(&db, linked), 1);
+        assert_eq!(ordinary(&db, linked), 1);
+        ordinary(&db, other);
+        db.trigger_lru_eviction();
+        assert_eq!(ordinary(&db, linked), 1);
+    }
+}

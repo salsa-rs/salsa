@@ -52,13 +52,15 @@ where
         });
 
         if let Some(old) = opt_old_memo.as_ref().filter(|m| m.active.is_none()) {
-            // Only immediate fallback substitutes a result just because this
-            // member was cyclic. A non-recovering member may rely on a hot
-            // head to recompute its body without becoming a cycle head.
-            if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate
-                && let Some(publication) = old.memo.header.revisions.publication()
+            // Withdraw the selection as a group before replacing a member.
+            // A sibling could otherwise validate the old decision inside
+            // this body, hide the back edge or lock an output we will prune.
+            // An evicted panic-only member needs the cached head to restore
+            // its payload: it cannot start a solve as the recursive entry.
+            if let Some(publication) = old.memo.header.revisions.publication()
+                && (C::CYCLE_STRATEGY != CycleRecoveryStrategy::Panic || old.memo.value().is_some())
             {
-                publication.invalidate_if_evicted();
+                publication.invalidate();
             }
             old.memo.header.revisions.invalidate();
         }
