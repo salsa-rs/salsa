@@ -194,6 +194,7 @@ enum Publish {
 
 #[derive(Debug, Default)]
 struct State {
+    root: Option<Weak<Record>>,
     seq: u32,
     children: ThinVec<Publish>,
     reads: Vec<Read>,
@@ -208,6 +209,10 @@ struct Record {
 }
 
 impl Record {
+    fn root_ptr(&self) -> *const Record {
+        self.pending.lock().root.as_ref().map_or(self, Weak::as_ptr)
+    }
+
     fn reads(&self) -> &[Read] {
         if let Some(reads) = self.frozen.get() {
             return reads;
@@ -274,6 +279,21 @@ impl Visited {
 }
 
 impl Member {
+    pub(crate) fn run_token(&self) -> RunToken {
+        RunToken(
+            self.record
+                .pending
+                .lock()
+                .root
+                .clone()
+                .unwrap_or_else(|| Arc::downgrade(&self.record)),
+        )
+    }
+
+    pub(crate) fn run_id(&self) -> usize {
+        self.record.root_ptr().addr()
+    }
+
     pub(crate) fn published(&self) -> bool {
         self.record.published.load(Ordering::Acquire) == self.sequence
     }
@@ -288,6 +308,7 @@ impl Member {
             if state.seq != self.sequence || self.published() {
                 return;
             }
+            state.root = None;
             self.record
                 .published
                 .store(self.sequence, Ordering::Release);
@@ -296,6 +317,7 @@ impl Member {
         if children.is_empty() {
             return;
         }
+        let root = Arc::downgrade(&self.record);
         let mut queue = children;
         let mut assignments = Vec::new();
         while let Some(target) = queue.pop() {
@@ -313,6 +335,8 @@ impl Member {
             if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
                 continue;
             }
+            // Give each participant the same identity for fallback reconstruction.
+            state.root = Some(root.clone());
             queue.extend(std::mem::take(&mut state.children));
             record.published.store(seq, Ordering::Release);
         }
@@ -436,4 +460,14 @@ fn ready(key: DatabaseKeyIndex, zalsa: &Zalsa) -> bool {
         || zalsa
             .lookup_ingredient(slot)
             .ready_for_validation(zalsa, key.key_index())
+}
+
+/// Retains the identity of the allocation, not its dependency graph.
+#[derive(Debug, Clone)]
+pub(crate) struct RunToken(Weak<Record>);
+
+impl RunToken {
+    pub(crate) fn id(&self) -> usize {
+        self.0.as_ptr().addr()
+    }
 }

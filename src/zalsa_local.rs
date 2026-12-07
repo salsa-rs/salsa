@@ -1,5 +1,6 @@
+use crate::function::cycle_graph::RunToken;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -47,6 +48,9 @@ pub struct ZalsaLocal {
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
+    // Keep the ordinary fetch path to a single flag check.
+    rebuilding_fallback: Cell<bool>,
+    rebuilding_runs: RefCell<crate::hash::FxHashSet<usize>>,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -92,7 +96,45 @@ impl ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
+            rebuilding_fallback: Cell::new(false),
+            rebuilding_runs: RefCell::default(),
         }
+    }
+
+    /// While reconstructing a fallback, a cached value from the
+    /// same solve would hide the recursive read that selected the fallback.
+    /// Miss only those memos. New provisional values belong to a fresh run,
+    /// and readers on other threads can continue using the published values.
+    pub(crate) fn rebuild_fallback(&self, revisions: &QueryRevisions) -> Option<impl Drop + '_> {
+        struct Reset<'a>(&'a ZalsaLocal, usize);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let mut runs = self.0.rebuilding_runs.borrow_mut();
+                runs.remove(&self.1);
+                self.0.rebuilding_fallback.set(!runs.is_empty());
+            }
+        }
+
+        // The replaced memo stays alive until the end of the revision,
+        // keeping its root allocation alive via a strong or weak reference.
+        let run = revisions.fallback_run_id()?;
+        self.rebuilding_fallback.set(true);
+        self.rebuilding_runs
+            .borrow_mut()
+            .insert(run)
+            .then(|| Reset(self, run))
+    }
+
+    #[inline]
+    pub(crate) fn rebuilding_fallback(&self, revisions: &QueryRevisions) -> bool {
+        self.rebuilding_fallback.get() && self.rebuilding_run(revisions)
+    }
+
+    #[cold]
+    fn rebuilding_run(&self, revisions: &QueryRevisions) -> bool {
+        revisions
+            .fallback_run_id()
+            .is_some_and(|id| self.rebuilding_runs.borrow().contains(&id))
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
@@ -493,6 +535,41 @@ impl QueryRevisions {
         Some(edge)
     }
 
+    pub(crate) fn restored(&self) -> Option<&RunToken> {
+        match &self.extra()?.cycle.as_ref()?.member {
+            Membership::Inactive(token) => token.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn fallback_run_id(&self) -> Option<usize> {
+        self.cycle_member()
+            .map(|run| run.run_id())
+            .or_else(|| self.restored().map(RunToken::id))
+    }
+
+    /// Reconstructing an evicted member can hit a final sibling instead of
+    /// recursing. Keep the new direct reads for validation, and remember
+    /// which solve to miss this value in if the fallback is evicted next.
+    #[cold]
+    pub(crate) fn inherit_run(&mut self, old: &Self) {
+        if self.cycle_member().is_some() {
+            return;
+        }
+        let Some(token) = old
+            .cycle_member()
+            .map(|r| r.run_token())
+            .or_else(|| old.restored().cloned())
+        else {
+            return;
+        };
+        self.origin_and_extra
+            .get_or_insert_extra()
+            .cycle
+            .get_or_insert_with(Default::default)
+            .member = Membership::Inactive(Some(token));
+    }
+
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
@@ -589,7 +666,7 @@ impl QueryRevisionsExtra {
                 cycle: (member.is_some() || !cycle_heads.is_empty()).then(|| {
                     Box::new(CycleData {
                         heads: std::mem::take(cycle_heads),
-                        member,
+                        member: member.map(Membership::Current).unwrap_or_default(),
                     })
                 }),
                 tracked_struct_ids,
@@ -671,7 +748,31 @@ enum CycleRetry {
 #[derive(Default, Clone)]
 struct CycleData {
     heads: CycleHeads,
-    member: Option<Member>,
+    member: Membership,
+}
+
+#[derive(Clone)]
+enum Membership {
+    Current(Member),
+    Inactive(Option<RunToken>),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Membership>() == size_of::<Member>());
+
+impl Default for Membership {
+    fn default() -> Self {
+        Self::Inactive(None)
+    }
+}
+
+impl CycleData {
+    fn member(&self) -> Option<&Member> {
+        match &self.member {
+            Membership::Current(member) => Some(member),
+            _ => None,
+        }
+    }
 }
 
 impl QueryRevisionsExtraInner {
@@ -705,7 +806,7 @@ impl QueryRevisionsExtraInner {
         let b = 0;
         b + cycle.as_ref().map_or(0, |data| {
             std::mem::size_of::<CycleData>()
-                + data.member.as_ref().map_or(0, Member::allocation_size)
+                + data.member().map_or(0, Member::allocation_size)
                 + data.heads.allocation_size()
         }) + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
@@ -818,7 +919,7 @@ impl QueryRevisions {
     }
 
     pub(crate) fn cycle_member(&self) -> Option<&Member> {
-        self.extra()?.cycle.as_ref()?.member.as_ref()
+        self.extra()?.cycle.as_ref()?.member()
     }
 
     /// Returns a reference to the `CycleHeads` for this query.

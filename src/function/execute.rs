@@ -70,6 +70,24 @@ where
                 let _cancellation_guard =
                     DisableLocalCancellationGuard::new(claim_guard.zalsa_local());
 
+                let _rebuilding = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
+                    // Reconstruct an evicted value or a solve that failed validation.
+                    // A live provisional belongs to the current iteration; recursive
+                    // reads must still be able to reuse it as the approximation.
+                    opt_old_memo
+                        .filter(|m| {
+                            m.value.is_none()
+                                || m.header.verified_at.load() != zalsa.current_revision()
+                        })
+                        .and_then(|m| {
+                            claim_guard
+                                .zalsa_local()
+                                .rebuild_fallback(&m.header.revisions)
+                        })
+                } else {
+                    None
+                };
+
                 self.execute_maybe_iterate(
                     db,
                     opt_old_memo,
@@ -110,6 +128,12 @@ where
 
         #[cfg(not(feature = "persistence"))]
         completed_query.revisions.discard_edges_if_never_change();
+
+        if let Some(evicted) = opt_old_memo.filter(|m| m.value.is_none()) {
+            completed_query
+                .revisions
+                .inherit_run(&evicted.header.revisions);
+        }
 
         let memo = self.insert_memo(
             zalsa,

@@ -58,7 +58,7 @@ where
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
 
-        if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
+        if let Some(memo) = self.fetch_hot(zalsa, zalsa_local, id, &slot) {
             return memo;
         }
         self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
@@ -78,7 +78,7 @@ where
             }
 
             // A different thread may have finished the query while we waited.
-            if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
+            if let Some(memo) = self.fetch_hot(zalsa, zalsa_local, id, slot) {
                 return memo;
             }
         }
@@ -88,6 +88,7 @@ where
     fn fetch_hot<'db>(
         &'db self,
         zalsa: &'db Zalsa,
+        zalsa_local: &'db ZalsaLocal,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> Option<&'db Memo<C>> {
@@ -104,7 +105,10 @@ where
             true,
         );
 
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
+        if can_shallow_update.yes()
+            && !memo.header.may_be_provisional()
+            && !zalsa_local.rebuilding_fallback(&memo.header.revisions)
+        {
             memo.header
                 .update_shallow(zalsa, database_key_index, can_shallow_update);
 
@@ -150,6 +154,7 @@ where
 
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
+            && !zalsa_local.rebuilding_fallback(&old_memo.header.revisions)
             && old_memo.header.verify_memo(
                 db.into(),
                 &claim_guard,
