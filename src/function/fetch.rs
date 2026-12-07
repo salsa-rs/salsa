@@ -156,7 +156,15 @@ where
                 true,
             )
         {
-            return Some(old_memo);
+            if slot
+                .get::<Memo<C>>()
+                .is_some_and(|m| std::ptr::eq(m, old_memo))
+            {
+                return Some(old_memo);
+            }
+            // A speculative recursive read displaced the validated memo.
+            // Execute from the current provisional while holding the claim.
+            return self.execute(db, claim_guard, slot.get());
         }
 
         self.execute(db, claim_guard, opt_old_memo)
