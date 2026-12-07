@@ -1,3 +1,4 @@
+use crate::cycle::step::Step;
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -265,7 +266,15 @@ impl ActiveQuery {
         // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
         // bookkeeping clears the hash table; there are no remaining indices to rebuild.
         let edges = flattened.unwrap_or(input_outputs).iter().copied();
-        let origin_and_extra = if untracked_read {
+        let origin_and_extra = if cycle_query {
+            let direct = if untracked_read {
+                OriginAndExtra::derived_untracked(edges, Default::default())
+            } else {
+                OriginAndExtra::derived(edges, Default::default())
+            };
+            let step = Step::new(direct);
+            OriginAndExtra::from_step(step, extra)
+        } else if untracked_read {
             OriginAndExtra::derived_untracked(edges, extra)
         } else {
             OriginAndExtra::derived(edges, extra)

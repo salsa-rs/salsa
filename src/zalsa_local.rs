@@ -1,3 +1,4 @@
+use crate::cycle::step::Step;
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{RefCell, UnsafeCell};
 use std::fmt;
@@ -455,7 +456,7 @@ pub(crate) struct QueryRevisions {
 impl QueryRevisions {
     /// Returns the semantic origin of this query.
     #[inline]
-    pub(crate) const fn origin(&self) -> QueryOriginRef<'_> {
+    pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
         self.origin_and_extra.origin()
     }
 
@@ -940,11 +941,12 @@ impl QueryOriginTag {
 /// | Assigned | Yes   | `Box<AssignedOriginAndExtra>`                   | [`IngredientIndex`] |
 /// | Derived  | No    | `SliceWithHeader<(), E>`                       | Edge count          |
 /// | Derived  | Yes   | `SliceWithHeader<QueryRevisionsExtraInner, E>` | Edge count          |
+/// | Versioned derived | Yes | `Box<VersionedOriginAndExtra>` | Unused |
 ///
 /// `E` is [`PackedQueryEdge`] or [`QueryEdge`], as recorded by [`QueryOriginTag`]. Assigned origins
 /// without extra data require no allocation. Assigned origins with extra data use a regular box.
-/// Derived origins always allocate their edge slice, placing the extra data in the same allocation
-/// as the edges when it exists.
+/// Ordinary derived origins store their edges alongside the extra data. Versioned origins store
+/// their edges on a shared step. Their allocation begins with the same extra header.
 ///
 /// These combinations are invariants of the type: all accesses to the payload, allocation header,
 /// and edge slice rely on the tag accurately describing the initialized representation.
@@ -960,6 +962,8 @@ const _: [(); std::mem::size_of::<OriginAndExtra>()] = [(); 13];
 /// SAFETY: [`OriginAndExtra`] uses its tag and metadata to maintain the active payload field and its
 /// allocation layout. Assigned origins contain an `Id`, directly or after an extra header. Derived
 /// origins own an allocation containing packed or wide edges, optionally after an extra header.
+/// Versioned origins own a box with the header and shared links to immutable steps. Steps own
+/// ordinary origins, shared links to other steps, and synchronized publication/validation state.
 unsafe impl Send for OriginAndExtra
 where
     Id: Send,
@@ -980,6 +984,38 @@ where
 }
 
 impl OriginAndExtra {
+    // The extra field stays first, like other allocations with extra
+    // metadata. The step owns the packed direct edges and execution links.
+    pub(crate) fn from_step(step: Arc<Step>, extra: QueryRevisionsExtra) -> Self {
+        let kind = if step.untracked() {
+            DerivedOriginKind::DerivedUntracked
+        } else {
+            DerivedOriginKind::Derived
+        };
+        let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
+            extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
+            step,
+        }));
+        Self {
+            tag: OriginAndExtraTag::versioned(kind),
+            payload: OriginAndExtraPayload {
+                allocation: NonNull::new(allocation).unwrap().cast(),
+            },
+            metadata: 0,
+        }
+    }
+
+    #[inline]
+    fn versioned(&self) -> Option<&VersionedOriginAndExtra> {
+        if self.tag.is_versioned() {
+            // SAFETY: Only `from_step` sets the versioned bit, and it
+            // initializes the payload with a Box<VersionedOriginAndExtra>.
+            Some(unsafe { self.payload.allocation.cast().as_ref() })
+        } else {
+            None
+        }
+    }
+
     #[inline]
     pub(crate) fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
@@ -1186,7 +1222,10 @@ impl OriginAndExtra {
         matches!(self.tag.origin().kind(), QueryOriginKind::DerivedUntracked)
     }
 
-    const fn origin(&self) -> QueryOriginRef<'_> {
+    pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
+        if let Some(history) = self.versioned() {
+            return history.step.origin();
+        }
         let tag = self.tag.origin();
         match tag.kind() {
             QueryOriginKind::Assigned => {
@@ -1256,7 +1295,13 @@ impl OriginAndExtra {
     }
 
     #[cfg(any(test, feature = "salsa_unstable"))]
-    fn allocation_size(&self) -> usize {
+    pub(crate) fn allocation_size(&self) -> usize {
+        #[cfg(feature = "salsa_unstable")]
+        if let Some(history) = self.versioned() {
+            return size_of::<VersionedOriginAndExtra>()
+                + history.extra.allocation_size()
+                + crate::cycle::step::memory::size(&history.step);
+        }
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
             (OriginAndExtraLayout::WithoutExtra, QueryOriginKind::Assigned, _) => 0,
@@ -1291,6 +1336,14 @@ impl OriginAndExtra {
 
 impl Drop for OriginAndExtra {
     fn drop(&mut self) {
+        if self.tag.is_versioned() {
+            // SAFETY: `from_step` installed this Box and its tag together.
+            let allocation = unsafe { self.payload.allocation };
+            // SAFETY: The allocation is exclusively owned by this origin.
+            drop(unsafe { Box::from_raw(allocation.cast::<VersionedOriginAndExtra>().as_ptr()) });
+            return;
+        }
+
         let tag = self.tag.origin();
         match (tag.kind(), self.tag.layout(), tag.layout()) {
             (QueryOriginKind::Assigned, OriginAndExtraLayout::WithoutExtra, _) => {}
@@ -1365,6 +1418,16 @@ struct OriginAndExtraTag(u8);
 impl OriginAndExtraTag {
     const WITH_EXTRA_MASK: u8 = OriginAndExtraLayout::WithExtra as u8;
 
+    const VERSIONED: u8 = 0b1_0000;
+
+    const fn versioned(kind: DerivedOriginKind) -> Self {
+        Self(Self::WITH_EXTRA_MASK | Self::VERSIONED | kind as u8)
+    }
+
+    const fn is_versioned(self) -> bool {
+        self.0 & Self::VERSIONED != 0
+    }
+
     const fn without_extra(origin: QueryOriginTag) -> Self {
         OriginAndExtraTag(origin.0)
     }
@@ -1382,7 +1445,7 @@ impl OriginAndExtraTag {
     }
 
     const fn origin(self) -> QueryOriginTag {
-        QueryOriginTag(self.0 & !Self::WITH_EXTRA_MASK)
+        QueryOriginTag(self.0 & !(Self::WITH_EXTRA_MASK | Self::VERSIONED))
     }
 }
 
@@ -1399,6 +1462,12 @@ union OriginAndExtraPayload {
 struct AssignedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
     index: Id,
+}
+
+#[repr(C)]
+struct VersionedOriginAndExtra {
+    extra: QueryRevisionsExtraInner,
+    step: Arc<Step>,
 }
 
 /// Owns one allocation containing a header followed by an inline slice:
