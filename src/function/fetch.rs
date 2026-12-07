@@ -1,6 +1,5 @@
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
 use crate::function::eviction::EvictionPolicy;
-use crate::function::execute::complete_cycle_query;
 use crate::function::memo::Memo;
 use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
@@ -165,8 +164,6 @@ where
             {
                 return Some(old_memo);
             }
-            // A speculative recursive read displaced the validated memo.
-            // Execute from the current provisional while holding the claim.
             return self.execute(db, claim_guard, slot.get());
         }
 
@@ -241,7 +238,7 @@ where
                     .map(|memo| memo.header.revisions.iteration())
                     .unwrap_or_else(|| IterationStamp::initial(cancellation_count));
                 // Record reads on the initial memo so every query using the provisional value
-                // inherits them when flattening its dependencies.
+                // can follow the initial member during verification.
                 let active_query = zalsa_local.push_query(database_key_index);
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
@@ -255,7 +252,8 @@ where
                     C::id_to_input(zalsa, id),
                 );
 
-                let revisions = complete_cycle_query(zalsa, active_query, iteration)
+                let revisions = active_query
+                    .pop_cycle(iteration)
                     .revisions
                     .into_fixpoint_initial(database_key_index, iteration);
                 // The initial memo is replaced without transferring ownership of tracked structs.

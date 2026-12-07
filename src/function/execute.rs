@@ -5,12 +5,12 @@ use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, Provisiona
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
-use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
+use crate::hash::FxIndexMap;
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
 use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
+use crate::zalsa_local::{ActiveQueryGuard, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
 
@@ -84,7 +84,8 @@ where
             // all reads on the new path are older than the last verification.
             // Report the change now unless equality and durability allow the
             // usual cutoff below.
-            if completed_query.revisions.was_in_cycle() || old_memo.header.revisions.was_in_cycle()
+            if completed_query.revisions.cycle_member().is_some()
+                || old_memo.header.revisions.cycle_member().is_some()
             {
                 completed_query.revisions.changed_at = zalsa.current_revision();
             }
@@ -266,6 +267,7 @@ where
             // fallback directly). We still iterate if metadata hasn't converged.
             // For Fixpoint, ask the recovery function what value to use and check convergence.
             let value_converged = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
+                active_query.continue_member(&last_provisional_memo.header.revisions);
                 // Use the fallback value instead of the computed value.
                 new_value = C::cycle_initial(db, id, None, C::id_to_input(zalsa, id));
                 true
@@ -418,7 +420,7 @@ impl MemoHeader {
         // previous execution as the starting point for the new one.
         active_query.seed_tracked_struct_ids(
             self.revisions.tracked_struct_ids(),
-            self.revisions.was_in_cycle(),
+            self.revisions.cycle_member().is_some(),
         );
 
         // Carry over outputs and revision metadata from a previous iteration so that
@@ -759,7 +761,6 @@ fn complete_cycle_participant(
     // from claiming this query (all cycle heads are potential entry points to the same cycle),
     // which would result in them competing for the same locks (we want the locks to converge to a single cycle head).
     claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
-    let zalsa = claim_guard.zalsa();
 
     let database_key_index = active_query.database_key_index;
     let iteration = iteration.increment_iteration().unwrap_or_else(|| {
@@ -767,7 +768,7 @@ fn complete_cycle_participant(
         panic!("{database_key_index:?}: execute: too many cycle iterations")
     });
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query = active_query.pop_cycle(iteration);
 
     *completed_query.revisions.verified_final.get_mut() = false;
     completed_query
@@ -795,7 +796,7 @@ fn try_complete_cycle_head(
     let me = active_query.database_key_index;
     let zalsa = claim_guard.zalsa();
 
-    let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
+    let mut completed_query = active_query.pop_cycle(iteration);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
     // to ensure the reduced durability and changed propagates to all queries depending on this head.
@@ -930,80 +931,5 @@ fn assert_no_new_cycle_heads(
             "Cycle recovery function for {me:?} introduced a cycle, depending on {:?}. This is not allowed.",
             head.database_key_index
         );
-    }
-}
-
-thread_local! {
-    /// Pool the `seen` and `flattened` sets for reuse on the same thread.
-    ///
-    /// Benchmarks showed that repeatedly allocating and regrowing those sets is expensive.
-    static FLATTEN_MAPS: std::cell::Cell<Option<(FxIndexSet<QueryEdge>, FxHashSet<DatabaseKeyIndex>)>> = const { std::cell::Cell::new(None) };
-}
-
-pub(super) fn complete_cycle_query(
-    zalsa: &Zalsa,
-    active_query: ActiveQueryGuard<'_>,
-    iteration: IterationStamp,
-) -> CompletedQuery {
-    let (mut flattened, mut seen) = FLATTEN_MAPS.take().unwrap_or_default();
-
-    debug_assert!(flattened.is_empty());
-    debug_assert!(seen.is_empty());
-
-    let detached_query = active_query.detach();
-    flattened.reserve(detached_query.input_outputs().len());
-    flatten_cycle_dependencies(
-        zalsa,
-        detached_query.input_outputs(),
-        &mut flattened,
-        &mut seen,
-    );
-
-    seen.clear();
-    let completed_query = detached_query.pop_cycle(iteration, &flattened);
-    crate::active_query::clear_input_outputs(&mut flattened);
-    #[cfg(feature = "accumulator")]
-    assert!(
-        completed_query
-            .revisions
-            .accumulated_inputs
-            .load()
-            .is_empty(),
-        "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
-    );
-    FLATTEN_MAPS.set(Some((flattened, seen)));
-    completed_query
-}
-
-/// Flattens the dependencies of `head` so that `head`'s origin only depends on finalized queries,
-/// or salsa structs (input, tracked, interned).
-fn flatten_cycle_dependencies(
-    zalsa: &Zalsa,
-    direct_input_outputs: &FxIndexSet<QueryEdge>,
-    flattened: &mut FxIndexSet<QueryEdge>,
-    seen: &mut FxHashSet<DatabaseKeyIndex>,
-) {
-    // Don't insert the key of `head` here. This is important to ensure that we copy over the
-    // dependencies from this memo in the previous iteration.
-    // e.g. if we have `a2 -> b2 -> a1`, we need to copy over `a`'s dependencies from iteration 1.
-    for edge in direct_input_outputs.iter().copied() {
-        match edge.kind() {
-            QueryEdgeKind::Input => {
-                let input = edge.key();
-                let ingredient = zalsa.lookup_ingredient(input.ingredient_index());
-                ingredient.flatten_cycle_head_dependencies(
-                    zalsa,
-                    input.key_index(),
-                    flattened,
-                    seen,
-                );
-            }
-
-            QueryEdgeKind::Output => {
-                // Unlike `ingredient.collect_flattened_cycle_inputs`, carry over outputs
-                // created by the query head because those are owned by this query.
-                flattened.insert(edge);
-            }
-        }
     }
 }

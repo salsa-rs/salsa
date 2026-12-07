@@ -1,4 +1,3 @@
-use crate::function::cycle_graph::Pending;
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -7,6 +6,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
+use crate::function::cycle_graph::{Member, Pending};
 use crate::hash::FxIndexSet;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
@@ -99,7 +99,7 @@ impl ActiveQuery {
         assert!(self.input_outputs.is_empty());
 
         // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
-        // result is read, either through dependency flattening or cycle recovery.
+        // result is read through its member history.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);
@@ -157,14 +157,6 @@ impl ActiveQuery {
         &self.cycle_heads
     }
 
-    pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
-        DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
-    }
-
-    pub(crate) fn restore_input_outputs(&mut self, detached: DetachedInputOutputs) {
-        self.input_outputs = detached.0;
-    }
-
     pub(super) fn add_read(
         &mut self,
         projection: Option<&crate::zalsa::Zalsa>,
@@ -186,12 +178,7 @@ impl ActiveQuery {
         let record_input = record_input || accumulated_inputs.is_any();
 
         if !cycle_heads.is_empty() {
-            if revisions.has_provisional_fields() {
-                self.cycle_member
-                    .get_or_insert_default()
-                    .has_provisional_fields = true;
-            }
-            self.input_outputs.insert(QueryEdge::input(input));
+            self.link_member(revisions.cycle_member());
         } else if record_input {
             if let Some(pending) = self
                 .cycle_member
@@ -199,11 +186,13 @@ impl ActiveQuery {
                 .filter(|p| p.has_provisional_fields)
             {
                 // Keep the independent field if the call has just one.
+                // A more complex call could lock a provisional output
+                // before its creator updates or discards it.
                 if let Some(field) = projection.and_then(|zalsa| revisions.sole_input_field(zalsa))
                 {
                     self.input_outputs.insert(field);
                 } else if projection.is_none() || !pending.is_local_projection(revisions) {
-                    self.input_outputs.insert(QueryEdge::input(input));
+                    pending.link(self.input_outputs.len(), None);
                 }
             } else {
                 self.input_outputs.insert(QueryEdge::input(input));
@@ -248,11 +237,22 @@ impl ActiveQuery {
         self.changed_at = changed_at;
     }
 
+    #[inline(never)]
+    fn link_member(&mut self, member: Option<&Member>) {
+        self.cycle_member
+            .get_or_insert_default()
+            .link(self.input_outputs.len(), member);
+    }
+
+    pub(crate) fn continue_member(&mut self, previous: &QueryRevisions) {
+        if let Some(member) = previous.cycle_member() {
+            self.cycle_member.get_or_insert_default().reuse(member);
+        }
+    }
+
     pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
-        // The memo table still holds the previous result. Cycle completion flattens
-        // this self-dependency before the new memo replaces it.
-        self.input_outputs
-            .insert(QueryEdge::input(self.database_key_index));
+        self.continue_member(previous);
+        self.link_member(previous.cycle_member());
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();
@@ -299,8 +299,8 @@ impl ActiveQuery {
             untracked_read: false,
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
-            cycle_heads: Default::default(),
             cycle_outputs: CycleOutputs::None,
+            cycle_heads: Default::default(),
             cycle_member: None,
             #[cfg(feature = "accumulator")]
             accumulated: Default::default(),
@@ -313,19 +313,19 @@ impl ActiveQuery {
     pub(super) fn complete(
         &mut self,
         iteration: IterationStamp,
-        flattened: Option<&FxIndexSet<QueryEdge>>,
+        cycle_query: bool,
     ) -> CompletedQuery {
         let &mut Self {
             database_key_index: _,
             durability,
             changed_at,
             ref mut input_outputs,
+            ref mut cycle_member,
             untracked_read,
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
-            ref mut cycle_heads,
             cycle_outputs: _,
-            ref mut cycle_member,
+            ref mut cycle_heads,
             #[cfg(feature = "accumulator")]
             ref mut accumulated,
             #[cfg(feature = "accumulator")]
@@ -339,23 +339,25 @@ impl ActiveQuery {
         let verified_final = cycle_heads.is_empty();
         let (active_tracked_structs, stale_tracked_structs) = tracked_struct_ids.drain();
 
-        let cycle_query = flattened.is_some();
+        let member = if cycle_query {
+            Some(cycle_member.get_or_insert_default().as_mut())
+        } else {
+            cycle_member.as_deref_mut().filter(|p| !p.is_empty())
+        }
+        .map(|pending| pending.finish(input_outputs, untracked_read));
         let extra = QueryRevisionsExtra::new(
             #[cfg(feature = "accumulator")]
             accumulated,
             active_tracked_structs,
             cycle_heads,
             iteration,
-            cycle_query,
-            cycle_member
-                .take()
-                .is_some_and(|p| p.has_provisional_fields),
+            member,
         );
         // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
         // This preserves the dependency order of `drain(..)` while using a plain slice iterator
         // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
         // bookkeeping clears the hash table; there are no remaining indices to rebuild.
-        let edges = flattened.unwrap_or(input_outputs).iter().copied();
+        let edges = input_outputs.iter().copied();
         let origin_and_extra = if untracked_read {
             OriginAndExtra::derived_untracked(edges, extra)
         } else {
@@ -418,7 +420,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
         } = self;
-        debug_assert!(cycle_member.is_none());
+        debug_assert!(cycle_member.as_ref().is_none_or(|p| p.is_empty()));
         *database_key_index = new_database_key_index;
         *durability = Durability::MAX;
         *changed_at = Revision::start();
@@ -448,14 +450,6 @@ impl ActiveQuery {
                 "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
             );
         }
-    }
-}
-
-pub(crate) struct DetachedInputOutputs(FxIndexSet<QueryEdge>);
-
-impl DetachedInputOutputs {
-    pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
-        &self.0
     }
 }
 
@@ -538,7 +532,7 @@ impl QueryStack {
     }
 }
 
-/// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
+/// Clears a frame's edges.
 pub(crate) fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     // Clearing a nonempty IndexSet resets hash control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.

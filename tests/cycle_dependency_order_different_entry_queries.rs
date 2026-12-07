@@ -30,7 +30,7 @@ struct StableInput {
 fn query_b(db: &dyn Database) -> Interned<'_> {
     query_c(db);
     // Keep this value reusable so the test still covers validation ordering.
-    db.report_untracked_read();
+    StableInput::get(db).value(db);
     Interned::new(db, 2)
 }
 
@@ -48,7 +48,7 @@ fn query_d<'db>(db: &'db dyn Database, _i: Interned<'db>) {
 fn the_test() {
     let mut db = ExecuteValidateLoggerDatabase::default();
     let _ = StableInput::builder(())
-        .durability(Durability::HIGH)
+        .durability(Durability::LOW)
         .new(&db);
 
     // We compute the result starting from query a...

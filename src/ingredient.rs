@@ -38,6 +38,14 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
 
+    /// Whether the slot can be accessed while validating the direct reads of
+    /// a cycle. Dependencies that require their producer to run first can be
+    /// deferred until the producer has been validated.
+    #[doc(hidden)]
+    fn ready_for_validation(&self, _zalsa: &Zalsa, _id: Id) -> bool {
+        true
+    }
+
     /// For an input field, the revision of its last write. Checking it is
     /// side-effect free, even for repeated reads within a cycle history.
     #[doc(hidden)]
@@ -65,7 +73,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// tree, as most other fine-grained dependencies are covered by the inputs.
     ///
     /// Note that any ingredients returned by this function must be persistable.
-    /// Returns whether the serialized edges completely describe the dependency.
     ///
     /// # Safety
     ///
@@ -142,6 +149,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn fmt_index(&self, index: Id, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt_index(self.debug_name(), index, fmt)
     }
+
     /// Flattens the dependencies of a query with cycle handling that participates in a cycle.
     ///
     /// This query recursively walks the dependency graph of `id` and flattens input dependencies

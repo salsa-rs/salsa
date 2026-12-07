@@ -1098,6 +1098,11 @@ where
         self.ingredient_index
     }
 
+    fn ready_for_validation(&self, zalsa: &Zalsa, id: Id) -> bool {
+        let value = zalsa.table().get::<Value<C>>(id);
+        value.is_validated(zalsa.current_revision())
+    }
+
     unsafe fn maybe_changed_after(
         &self,
         zalsa: &crate::zalsa::Zalsa,
@@ -1282,16 +1287,21 @@ impl<C> Value<C>
 where
     C: Configuration,
 {
-    /// Assert that this slot cannot be reused while its fields or memos are borrowed.
+    /// Whether this slot cannot be reused while its fields or memos are borrowed.
     #[inline]
-    fn assert_validated(&self, current_revision: Revision) {
+    fn is_validated(&self, current_revision: Revision) -> bool {
         // Either acquire load independently establishes that initialization and memo cleanup
         // finished: a current revision prevents reuse until the next revision, and a
         // non-reusable durability prevents reuse permanently. No atomic snapshot is needed.
+        C::REVISIONS == IMMORTAL
+            || self.lru.last_interned_at.load() >= current_revision
+            || !is_reusable::<C>(self.durability.load())
+    }
+
+    #[inline]
+    fn assert_validated(&self, current_revision: Revision) {
         assert!(
-            C::REVISIONS == IMMORTAL
-                || self.lru.last_interned_at.load() >= current_revision
-                || !is_reusable::<C>(self.durability.load()),
+            self.is_validated(current_revision),
             "Data for reusable `{}` was not interned in the latest revision for its durability.",
             C::DEBUG_NAME,
         );

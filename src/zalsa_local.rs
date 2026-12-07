@@ -17,9 +17,10 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryStack};
+use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
+use crate::function::cycle_graph::Member;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
@@ -470,7 +471,7 @@ impl QueryRevisions {
     /// If that field is the call's only dependency, the caller can record
     /// the field in place of the call, avoiding a lookup of the old argument.
     pub(crate) fn sole_input_field(&self, zalsa: &Zalsa) -> Option<QueryEdge> {
-        if self.was_in_cycle() || !self.tracked_struct_ids().is_empty() {
+        if self.cycle_member().is_some() || !self.tracked_struct_ids().is_empty() {
             return None;
         }
         #[cfg(feature = "accumulator")]
@@ -563,8 +564,7 @@ impl QueryRevisionsExtra {
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
         cycle_heads: &mut CycleHeads,
         iteration: IterationStamp,
-        force_extra: bool,
-        has_provisional_fields: bool,
+        member: Option<Member>,
     ) -> Self {
         #[cfg(feature = "accumulator")]
         let accumulated_is_empty = accumulated.is_empty();
@@ -573,7 +573,7 @@ impl QueryRevisionsExtra {
         // `cycle_heads` may be empty because cycle completion moved its entries out before
         // constructing the revisions. Preserve extra storage so those heads can be restored
         // without rebuilding the origin allocation.
-        let inner = if !force_extra
+        let inner = if member.is_none()
             && accumulated_is_empty
             && tracked_struct_ids.is_empty()
             && cycle_heads.is_empty()
@@ -586,10 +586,10 @@ impl QueryRevisionsExtra {
             Some(QueryRevisionsExtraInner {
                 #[cfg(feature = "accumulator")]
                 accumulated: std::mem::take(accumulated),
-                cycle: (force_extra || !cycle_heads.is_empty()).then(|| {
+                cycle: (member.is_some() || !cycle_heads.is_empty()).then(|| {
                     Box::new(CycleData {
-                        has_provisional_fields,
                         heads: std::mem::take(cycle_heads),
+                        member,
                     })
                 }),
                 tracked_struct_ids,
@@ -653,11 +653,11 @@ struct QueryRevisionsExtraInner {
     cycle_converged: bool,
 }
 
-// The allocation identifies cycle heads even after removing their final backedge.
+// Keep the optional history out of the extra storage for non-cycle memos.
 #[derive(Default, Clone)]
 struct CycleData {
-    has_provisional_fields: bool,
     heads: CycleHeads,
+    member: Option<Member>,
 }
 
 impl QueryRevisionsExtraInner {
@@ -688,7 +688,9 @@ impl QueryRevisionsExtraInner {
         #[cfg(not(feature = "accumulator"))]
         let b = 0;
         b + cycle.as_ref().map_or(0, |data| {
-            std::mem::size_of::<CycleData>() + data.heads.allocation_size()
+            std::mem::size_of::<CycleData>()
+                + data.member.as_ref().map_or(0, Member::allocation_size)
+                + data.heads.allocation_size()
         }) + std::mem::size_of_val(tracked_struct_ids.as_slice())
     }
 }
@@ -799,14 +801,8 @@ impl QueryRevisions {
         }
     }
 
-    pub(crate) fn has_provisional_fields(&self) -> bool {
-        self.extra()
-            .and_then(|extra| extra.cycle.as_ref())
-            .is_some_and(|c| c.has_provisional_fields)
-    }
-
-    pub(crate) fn was_in_cycle(&self) -> bool {
-        self.extra().is_some_and(|extra| extra.cycle.is_some())
+    pub(crate) fn cycle_member(&self) -> Option<&Member> {
+        self.extra()?.cycle.as_ref()?.member.as_ref()
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
@@ -1661,7 +1657,7 @@ impl<H, T: Copy> Drop for SliceWithHeaderBuilder<H, T> {
 pub struct QueryEdge {
     // Store a normalized zero-based index rather than nesting an `Id`, whose index uses a
     // `NonZeroU32(index + 1)` representation. Packed origins unpack many transient
-    // `QueryEdge`s while flattening cycles; keeping the fields split lets that conversion,
+    // `QueryEdge`s during verification. Keeping the fields split lets that conversion,
     // `kind`, `Hash`, and `Eq` operate on the decoded words directly.
     index: u32,
     generation: u32,
@@ -1991,8 +1987,13 @@ impl<'me> ActiveQueryGuard<'me> {
         let tracked_ids = previous.tracked_struct_ids();
 
         self.with_frame_mut(|frame| {
+            frame.continue_member(previous);
             frame.seed_iteration(durability, changed_at, edges, untracked_read, tracked_ids);
         })
+    }
+
+    pub(crate) fn continue_member(&self, previous: &QueryRevisions) {
+        self.with_frame_mut(|frame| frame.continue_member(previous));
     }
 
     pub(crate) fn report_previous_result_read(&self, previous: &QueryRevisions) {
@@ -2003,31 +2004,16 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
 
-    pub(crate) fn detach(self) -> DetachedQuery<'me> {
-        let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
-        DetachedQuery {
-            guard: self,
-            input_outputs,
-        }
-    }
-
     /// Invoked when the query has successfully completed execution.
-    fn complete(
-        self,
-        iteration: IterationStamp,
-        detached: Option<(DetachedInputOutputs, &crate::hash::FxIndexSet<QueryEdge>)>,
-    ) -> CompletedQuery {
+    fn complete(self, iteration: IterationStamp, cycle_query: bool) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
-            let frame = stack.pop_active_query(
-                self.database_key_index,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            );
-            let flattened = detached.map(|(inputs, flattened)| {
-                frame.restore_input_outputs(inputs);
-                flattened
-            });
-            frame.complete(iteration, flattened)
+            stack
+                .pop_active_query(
+                    self.database_key_index,
+                    #[cfg(debug_assertions)]
+                    self.push_len,
+                )
+                .complete(iteration, cycle_query)
         });
         std::mem::forget(self);
         query
@@ -2038,27 +2024,21 @@ impl<'me> ActiveQueryGuard<'me> {
     /// query's execution.
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
-        self.complete(iteration, None)
-    }
-}
-
-pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
-}
-
-impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
-        self.input_outputs.input_outputs()
+        self.complete(iteration, false)
     }
 
-    pub(crate) fn pop_cycle(
-        self,
-        iteration: IterationStamp,
-        flattened: &crate::hash::FxIndexSet<QueryEdge>,
-    ) -> CompletedQuery {
-        self.guard
-            .complete(iteration, Some((self.input_outputs, flattened)))
+    pub(crate) fn pop_cycle(self, iteration: IterationStamp) -> CompletedQuery {
+        let completed_query = self.complete(iteration, true);
+        #[cfg(feature = "accumulator")]
+        assert!(
+            completed_query
+                .revisions
+                .accumulated_inputs
+                .load()
+                .is_empty(),
+            "Fixpoint iteration doesn't support accumulated values because it doesn't preserve the original query dependency tree."
+        );
+        completed_query
     }
 }
 

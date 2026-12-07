@@ -484,35 +484,23 @@ impl MemoHeader {
                     old_memo = self.tracing_debug(has_value)
                 );
 
-                let is_provisional = self.may_be_provisional();
-
-                // If the value is from the same revision but is still provisional, consider it changed
-                // because we're now in a new iteration.
-                if is_provisional {
-                    return VerifyResult::changed();
-                }
-
-                // If the old memo participate in a cycle, but the query doesn't have cycle handling,
-                // always return changed. The reasoning here is:
-                //
-                // * cycle heads flatten their dependecies. Therefore, no query with cycle handling
-                //   participating in the same cycle should ever call `maybe_changed_after` on any other query.
-                //   (we don't get here).
-                // * the query can't be reached from any other query without cycle handling because,
-                //   executing it would immediately panic because of the cycle.
-                // * The only other place where we can reach this code is from `fetch`, this is when
-                //   the outer cycle is being re-executed. Given that the cycle re-executes, this
-                //   query must always be considered changed.
-                //
-                // For queries with cycle handling, verify the flattened
-                // dependencies of the cycle head instead.
-                if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
-                    && self.was_cycle_participant()
+                if self.may_be_provisional()
+                    || (cycle_recovery_strategy == CycleRecoveryStrategy::Panic
+                        && self.was_cycle_participant())
                 {
                     return VerifyResult::changed();
                 }
 
                 let verified_at = self.verified_at.load();
+
+                if let Some(member) = self.revisions.cycle_member() {
+                    let valid = member.verify(db, zalsa, verified_at, database_key_index);
+                    if valid {
+                        self.mark_outputs_as_verified(zalsa, database_key_index);
+                        self.mark_as_verified(zalsa, database_key_index);
+                    }
+                    return VerifyResult::changed_if(!valid);
+                }
 
                 let result = deep_verify_edges(
                     db,
@@ -566,8 +554,7 @@ fn maybe_changed_after_cold_cycle(
                 Query stack:\n{stack:#?}",
             );
         }
-        // We flatten the dependencies of queries with cycle handling that participate in a query.
-        // Verifying those queries should never result in a cycle because all function dependencies were removed.
+        // We traverse the observed slices of provisional dependencies without calling the queries.
         // That means, if we hit this path, then some query introduced a new cycle that didn't exist
         // in the previous revision. We have to consider this query changed so that we ultimately
         // insert the fixpoint initial value in `fetch_cold_cycle`.

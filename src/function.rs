@@ -604,10 +604,10 @@ unsafe fn collect_minimum_serialized_edges(
 ) -> bool {
     visited_edges.insert(edge);
     let mut complete = true;
-    for edge in memo.header().origin().edges() {
+    let mut visit = |edge: QueryEdge| {
         // Avoid cycles and stop at edges that will be serialized directly.
         if visited_edges.contains(&edge) || serialized_edges.contains(&edge) {
-            continue;
+            return;
         }
         let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
         // SAFETY: The caller prevents database writes throughout recursive traversal.
@@ -619,8 +619,15 @@ unsafe fn collect_minimum_serialized_edges(
                 visited_edges,
             )
         };
+    };
+    if let Some(member) = memo.header().revisions.cycle_member() {
+        member.visit_for_serialization(visit) && complete
+    } else {
+        for edge in memo.header().origin().edges() {
+            visit(edge);
+        }
+        complete
     }
-    complete
 }
 
 fn flatten_cycle_head_dependencies(
@@ -802,7 +809,7 @@ mod persistence {
                         QueryOriginRef::Derived(edges)
                         | QueryOriginRef::DerivedUntracked(edges) => {
                             let mut complete = !memo.header.revisions.is_derived_untracked();
-                            for edge in edges {
+                            let mut visit = |edge| {
                                 // SAFETY: Serialization's exclusive storage access prevents database writes.
                                 complete &= unsafe {
                                     collect_minimum_serialized_edge(
@@ -812,6 +819,13 @@ mod persistence {
                                         &mut flattened_edges,
                                     )
                                 };
+                            };
+                            if let Some(member) = memo.header.revisions.cycle_member() {
+                                complete &= member.visit_for_serialization(visit);
+                            } else {
+                                for edge in edges {
+                                    visit(edge);
+                                }
                             }
                             if complete {
                                 PersistentQueryOrigin::derived(flattened_edges.drain(..))
@@ -863,6 +877,8 @@ mod persistence {
         flattened_edges: &mut FxIndexSet<QueryEdge>,
     ) -> bool {
         let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
+        // Keep a persistable dependency directly. For an ephemeral query,
+        // collect the minimum set of edges that covers its reads.
         if dependency.is_persistable() {
             flattened_edges.insert(edge);
             true
