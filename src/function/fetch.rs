@@ -23,10 +23,9 @@ where
     ) -> &'db C::Output<'db> {
         zalsa.unwind_if_revision_cancelled(zalsa_local);
 
-        let database_key_index = self.database_key_index(id);
-
         #[cfg(feature = "detailed-trace")]
-        let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
+        let _span =
+            crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
         let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
 
@@ -35,11 +34,7 @@ where
 
         self.eviction.record_use(id);
 
-        zalsa_local.report_tracked_read(
-            database_key_index,
-            &memo.header.revisions,
-            memo.header.cycle_heads(),
-        );
+        zalsa_local.report_tracked_read(self.database_key_index(id), &memo.header.revisions);
 
         memo_value
     }
