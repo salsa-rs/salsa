@@ -140,6 +140,14 @@ where
             key
         );
         if is_provisional {
+            // The ordinary slot may contain a default with no dependencies.
+            // Withdraw it so a read claims the staged assignment even when
+            // the default would pass the durability check.
+            if private.is_none()
+                && let Some(old) = old_memo
+            {
+                old.header.revisions.invalidate();
+            }
             claim_guard.set_release_mode(super::sync::ReleaseMode::TransferTo(active_query_key));
             zalsa
                 .versions
