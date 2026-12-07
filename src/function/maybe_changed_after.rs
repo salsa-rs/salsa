@@ -235,6 +235,11 @@ where
             }
         }
 
+        // A historical dependency can be visited before the member
+        // that originally called it has a claim. A new backedge would
+        // then select this dependency as its head. If this query has
+        // no recovery, let the actual caller execute dirty inputs.
+        let _defer = zalsa_local.defer_under_claim(C::CYCLE_STRATEGY);
         match inner(
             &self.sync_table,
             zalsa,
