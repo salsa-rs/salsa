@@ -905,6 +905,7 @@ pub enum QueryOriginRef<'a> {
 impl<'a> QueryOriginRef<'a> {
     /// Indices for queries *read* by this query
     #[inline]
+    #[cfg(any(test, feature = "accumulator"))]
     pub(crate) fn inputs(self) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'a> {
         self.edges().iter().filter_map(|edge| match edge.kind() {
             QueryEdgeKind::Input => Some(edge.key()),
