@@ -67,6 +67,10 @@ impl<'db, C: Configuration> Fetched<'db, C> {
         Self { memo, active: None }
     }
 
+    pub(super) fn prior_execution(&self) -> (&'db MemoHeader, Option<VersionId>) {
+        (&self.memo.header, self.active.as_ref().map(|v| v.id))
+    }
+
     pub(super) fn version(&self) -> (VersionId, &'db Memo<C>) {
         (self.active.as_ref().unwrap().id, self.memo)
     }

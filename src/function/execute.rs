@@ -1,4 +1,4 @@
-use super::versions::Fetched;
+use super::versions::{Fetched, VersionId};
 
 use crate::active_query::CompletedQuery;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp};
@@ -68,9 +68,7 @@ where
                     db,
                     zalsa,
                     claim_guard.zalsa_local().push_query(database_key_index),
-                    opt_old_memo
-                        .as_ref()
-                        .map(|m| (&m.memo.header, m.active.is_some())),
+                    opt_old_memo.as_ref().map(Fetched::prior_execution),
                 );
 
                 (new_value, active_query.pop())
@@ -200,8 +198,8 @@ where
                 zalsa,
                 active_query,
                 last_provisional_memo_opt
-                    .map(|(_, m)| (&m.header, true))
-                    .or_else(|| opt_old_memo.map(|m| (&m.memo.header, m.active.is_some()))),
+                    .map(|(id, m)| (&m.header, Some(id)))
+                    .or_else(|| opt_old_memo.map(Fetched::prior_execution)),
             );
 
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
@@ -341,7 +339,7 @@ where
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
         active_query: ActiveQueryGuard<'db>,
-        opt_old_header: Option<(&MemoHeader, bool)>,
+        opt_old_header: Option<(&MemoHeader, Option<VersionId>)>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
         let mut active_query = active_query;
         active_query.zalsa = Some(zalsa);
@@ -383,16 +381,16 @@ enum QueryExecutionOutcome<'db> {
 }
 
 impl MemoHeader {
-    fn seed_active_query(&self, active_query: &ActiveQueryGuard<'_>, private: bool) {
+    fn seed_active_query(&self, active_query: &ActiveQueryGuard<'_>, private: Option<VersionId>) {
         // If we already executed this query once, then use the tracked-struct ids from the
         // previous execution as the starting point for the new one.
         active_query.seed_tracked_struct_ids(self.revisions.tracked_struct_ids());
 
         // Carry over outputs and revision metadata from a previous iteration so that
         // tracked structs owned by the query remain alive even if this iteration no
-        // longer creates them. Inputs are recorded when the previous result is read.
-        if private {
-            active_query.seed_iteration(&self.revisions);
+        // longer creates them. Inherited assignments also depend on the execution that produced them.
+        if let Some(id) = private {
+            active_query.seed_iteration(id, &self.revisions);
         }
     }
 }

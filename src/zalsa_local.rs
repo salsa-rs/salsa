@@ -1938,17 +1938,8 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Append the given `outputs` to the query's output list.
-    pub(crate) fn seed_iteration(&self, previous: &QueryRevisions) {
-        let durability = previous.durability;
-        let changed_at = previous.changed_at;
-        let edges = previous.origin().edges();
-        let untracked_read = previous.is_derived_untracked();
-
-        let tracked_ids = previous.tracked_struct_ids();
-
-        self.with_frame_mut(|frame| {
-            frame.seed_iteration(durability, changed_at, edges, untracked_read, tracked_ids);
-        })
+    pub(crate) fn seed_iteration(&self, id: VersionId, previous: &QueryRevisions) {
+        self.with_frame_mut(|frame| frame.seed_iteration(id, previous));
     }
 
     /// Record a read of the previous result before passing it to a cycle callback.

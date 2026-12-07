@@ -65,23 +65,22 @@ pub(crate) struct ActiveQuery {
 }
 
 impl ActiveQuery {
-    pub(super) fn seed_iteration(
-        &mut self,
-        durability: Durability,
-        changed_at: Revision,
-        edges: crate::zalsa_local::QueryEdges<'_>,
-        untracked_read: bool,
-        active_tracked_ids: &[(Identity, Id)],
-    ) {
+    pub(super) fn seed_iteration(&mut self, id: VersionId, previous: &QueryRevisions) {
         assert!(self.input_outputs.is_empty());
 
-        // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
-        // result is read through its version ID.
-        self.input_outputs.extend(edges.iter_outputs());
-        self.durability = self.durability.min(durability);
-        self.changed_at = self.changed_at.max(changed_at);
-        self.untracked_read |= untracked_read;
+        // Inheriting an assignment consumes the execution that made it.
+        // Check that execution's reads before marking the inherited
+        // output valid, even if the body reads the previous value later.
+        let mut outputs = previous.origin().edges().iter_outputs().peekable();
+        if outputs.peek().is_some() {
+            self.input_outputs.insert(QueryEdge::exact(id));
+            self.input_outputs.extend(outputs);
+        }
+        self.durability = self.durability.min(previous.durability);
+        self.changed_at = self.changed_at.max(previous.changed_at);
+        self.untracked_read |= previous.is_derived_untracked();
 
+        let active_tracked_ids = previous.tracked_struct_ids();
         // Mark all tracked structs from the previous iteration as active and reserve
         // their identities so that newly created structs receive later disambiguators.
         self.tracked_struct_ids
