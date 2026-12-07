@@ -94,7 +94,7 @@ expect-test = "=1.5.1"
 fastrand = "=2.5.0"
 rustversion = "=1.0.23"
 test-log = { version = "=0.2.21", features = ["trace"] }
-trybuild = "=1.0.125"
+trybuild = "=1.0.126"
 serde_json = "=1.0.154"
 
 [[bench]]
