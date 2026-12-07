@@ -62,6 +62,7 @@ where
         self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
     }
 
+    #[cold]
     fn refresh_memo_cold<'db>(
         &'db self,
         db: &'db C::DbView,
