@@ -1,3 +1,4 @@
+use crate::cycle::step::RunToken;
 use crate::cycle::step::{Executions, ReadKind, Step};
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -43,6 +44,9 @@ pub struct ZalsaLocal {
     query_stack: RefCell<QueryStack>,
 
     execution_deferred: Cell<bool>,
+    // Keep the ordinary fetch path to a single flag check.
+    rebuilding_fallback: Cell<bool>,
+    rebuilding_runs: RefCell<crate::hash::FxHashSet<usize>>,
 
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
@@ -93,9 +97,47 @@ impl ZalsaLocal {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             execution_deferred: Cell::new(false),
+            rebuilding_fallback: Cell::new(false),
+            rebuilding_runs: RefCell::default(),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
         }
+    }
+
+    /// While reconstructing a fallback, a cached value from the
+    /// same solve would hide the recursive read that selected the fallback.
+    /// Miss only those memos. New provisional values belong to a fresh run,
+    /// and readers on other threads can continue using the published values.
+    pub(crate) fn rebuild_fallback(&self, revisions: &QueryRevisions) -> Option<impl Drop + '_> {
+        struct Reset<'a>(&'a ZalsaLocal, usize);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                let mut runs = self.0.rebuilding_runs.borrow_mut();
+                runs.remove(&self.1);
+                self.0.rebuilding_fallback.set(!runs.is_empty());
+            }
+        }
+
+        // The replaced memo stays alive until the end of the revision,
+        // keeping its root allocation alive via a strong or weak reference.
+        let run = revisions.fallback_run_id()?;
+        self.rebuilding_fallback.set(true);
+        self.rebuilding_runs
+            .borrow_mut()
+            .insert(run)
+            .then(|| Reset(self, run))
+    }
+
+    #[inline]
+    pub(crate) fn rebuilding_fallback(&self, revisions: &QueryRevisions) -> bool {
+        self.rebuilding_fallback.get() && self.rebuilding_run(revisions)
+    }
+
+    #[cold]
+    fn rebuilding_run(&self, revisions: &QueryRevisions) -> bool {
+        revisions
+            .fallback_run_id()
+            .is_some_and(|id| self.rebuilding_runs.borrow().contains(&id))
     }
 
     pub(crate) fn execution_deferred(&self) -> bool {
@@ -476,6 +518,54 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    pub(crate) fn restored(&self) -> Option<&RunToken> {
+        match &self.origin_and_extra.versioned()?.proof {
+            VersionedProof::Restored(m) => Some(&m.token),
+            _ => None,
+        }
+    }
+
+    fn fallback_run_id(&self) -> Option<usize> {
+        self.executions()
+            .map(|run| run.run_id())
+            .or_else(|| self.restored().map(RunToken::id))
+    }
+
+    /// Reconstructing an evicted member can hit a final sibling instead of
+    /// recursing. Keep the new direct reads for validation, and remember
+    /// which solve to miss this value in if the fallback is evicted next.
+    #[cold]
+    pub(crate) fn inherit_run(&mut self, old: &Self) {
+        if self.executions().is_some() {
+            return;
+        }
+        let Some(token) = old
+            .executions()
+            .map(|r| r.run_token())
+            .or_else(|| old.restored().cloned())
+        else {
+            return;
+        };
+        let kind = if self.is_derived_untracked() {
+            DerivedOriginKind::DerivedUntracked
+        } else {
+            DerivedOriginKind::Derived
+        };
+        let extra = self
+            .origin_and_extra
+            .extra_mut()
+            .map(|extra| std::mem::replace(extra, QueryRevisionsExtraInner::empty()));
+        let direct = std::mem::replace(
+            &mut self.origin_and_extra,
+            OriginAndExtra::derived([].into_iter(), QueryRevisionsExtra::default()),
+        );
+        self.origin_and_extra = OriginAndExtra::from_proof(
+            kind,
+            VersionedProof::Restored(Box::new(RestoredMemo { direct, token })),
+            QueryRevisionsExtra(extra),
+        );
+    }
+
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -495,7 +585,7 @@ impl QueryRevisions {
     }
 
     pub(crate) fn executions(&self) -> Option<&Executions> {
-        Some(&self.origin_and_extra.versioned()?.executions)
+        self.origin_and_extra.versioned()?.proof.executions()
     }
 
     /// Can the direct inputs represent this memo when substituting an
@@ -1063,11 +1153,20 @@ impl OriginAndExtra {
         } else {
             DerivedOriginKind::Derived
         };
+        let proof = VersionedProof::Ready(Executions::new(step));
+        Self::from_proof(kind, proof, extra)
+    }
+
+    fn from_proof(
+        kind: DerivedOriginKind,
+        proof: VersionedProof,
+        extra: QueryRevisionsExtra,
+    ) -> Self {
         // Keep extra storage even when completion has taken the heads out.
         // They can be restored in place after the cycle callback returns.
         let allocation = Box::into_raw(Box::new(VersionedOriginAndExtra {
             extra: extra.0.unwrap_or_else(QueryRevisionsExtraInner::empty),
-            executions: Executions::new(step),
+            proof,
         }));
         Self {
             tag: OriginAndExtraTag::versioned(kind),
@@ -1081,7 +1180,7 @@ impl OriginAndExtra {
     #[inline]
     fn versioned(&self) -> Option<&VersionedOriginAndExtra> {
         if self.tag.is_versioned() {
-            // SAFETY: Only `from_step` sets the versioned bit, and it
+            // SAFETY: Only `from_proof` sets the versioned bit, and it
             // initializes the payload with a Box<VersionedOriginAndExtra>.
             Some(unsafe { self.payload.allocation.cast().as_ref() })
         } else {
@@ -1297,7 +1396,10 @@ impl OriginAndExtra {
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
         if let Some(history) = self.versioned() {
-            return history.executions.step.origin();
+            return match &history.proof {
+                VersionedProof::Restored(m) => m.direct.origin(),
+                proof => proof.executions().unwrap().step.origin(),
+            };
         }
         let tag = self.tag.origin();
         match tag.kind() {
@@ -1371,10 +1473,13 @@ impl OriginAndExtra {
     pub(crate) fn allocation_size(&self) -> usize {
         #[cfg(feature = "salsa_unstable")]
         if let Some(history) = self.versioned() {
-            let root = history.executions.root();
-            return size_of::<VersionedOriginAndExtra>()
-                + history.extra.allocation_size()
-                + crate::cycle::step::memory::size(root);
+            let size = match &history.proof {
+                VersionedProof::Restored(m) => {
+                    size_of::<RestoredMemo>() + m.direct.allocation_size()
+                }
+                proof => crate::cycle::step::memory::size(proof.executions().unwrap().root()),
+            };
+            return size_of::<VersionedOriginAndExtra>() + history.extra.allocation_size() + size;
         }
         let tag = self.tag.origin();
         let memory = match (self.tag.layout(), tag.kind(), tag.layout()) {
@@ -1411,7 +1516,7 @@ impl OriginAndExtra {
 impl Drop for OriginAndExtra {
     fn drop(&mut self) {
         if self.tag.is_versioned() {
-            // SAFETY: `from_step` installed this Box and its tag together.
+            // SAFETY: `from_proof` installed this Box and its tag together.
             let allocation = unsafe { self.payload.allocation };
             // SAFETY: The allocation is exclusively owned by this origin.
             drop(unsafe { Box::from_raw(allocation.cast::<VersionedOriginAndExtra>().as_ptr()) });
@@ -1541,7 +1646,27 @@ struct AssignedOriginAndExtra {
 #[repr(C)]
 struct VersionedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
-    executions: Executions,
+    proof: VersionedProof,
+}
+
+pub(crate) struct RestoredMemo {
+    direct: OriginAndExtra,
+    token: RunToken,
+}
+
+pub(crate) enum VersionedProof {
+    Ready(Executions),
+    Restored(Box<RestoredMemo>),
+}
+
+impl VersionedProof {
+    #[inline]
+    fn executions(&self) -> Option<&Executions> {
+        match self {
+            VersionedProof::Ready(run) => Some(run),
+            VersionedProof::Restored(..) => None,
+        }
+    }
 }
 
 /// Owns one allocation containing a header followed by an inline slice:

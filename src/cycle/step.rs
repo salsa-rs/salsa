@@ -7,7 +7,7 @@
 
 use smallvec::SmallVec;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use crate::database::RawDatabase;
 use crate::revision::AtomicRevision;
@@ -90,6 +90,23 @@ impl Executions {
         Self { step }
     }
 
+    pub(crate) fn run_token(&self) -> RunToken {
+        RunToken(
+            self.step
+                .committed
+                .get()
+                .cloned()
+                .unwrap_or_else(|| Arc::downgrade(self.root())),
+        )
+    }
+
+    pub(crate) fn run_id(&self) -> usize {
+        self.step.committed.get().map_or_else(
+            || Arc::as_ptr(self.root()).addr(),
+            |root| root.as_ptr().addr(),
+        )
+    }
+
     pub(crate) fn root(&self) -> &Arc<Step> {
         &self.step
     }
@@ -135,6 +152,7 @@ impl Executions {
 }
 
 pub(crate) struct Step {
+    committed: OnceLock<Weak<Step>>,
     origin: OriginAndExtra,
     reads: Reads,
     pub(crate) durability: Durability,
@@ -168,6 +186,7 @@ impl Step {
             reads.skip_duplicate_feedback(origin.origin());
         }
         Arc::new(Self {
+            committed: OnceLock::new(),
             specifies,
             panic_only_member,
             origin,
@@ -176,6 +195,25 @@ impl Step {
             verified_at: AtomicRevision::start(),
             dirty_at: AtomicRevision::start(),
         })
+    }
+
+    /// Publish exactly the executions that contributed to the converged
+    /// round. Feedback edges point at earlier rounds and are relevant to
+    /// verification, but cannot make the earlier value final.
+    pub(crate) fn publish(self: &Arc<Self>) {
+        let root = Arc::downgrade(self);
+        let mut queue = SmallVec::<[&Step; 8]>::new();
+        queue.push(self);
+        while let Some(step) = queue.pop() {
+            if step.committed.get().is_some() || step.committed.set(root.clone()).is_err() {
+                continue;
+            }
+            for read in &step.reads.0 {
+                if read.kind == ReadKind::Current {
+                    queue.push(&read.step);
+                }
+            }
+        }
     }
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -312,5 +350,15 @@ pub(crate) mod memory {
             }
             size
         })
+    }
+}
+
+/// Retains the identity of the allocation, not its dependency graph.
+#[derive(Debug, Clone)]
+pub(crate) struct RunToken(Weak<Step>);
+
+impl RunToken {
+    pub(crate) fn id(&self) -> usize {
+        self.0.as_ptr().addr()
     }
 }
