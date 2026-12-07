@@ -6,7 +6,8 @@ use common::{LogDatabase, LoggerDatabase};
 
 use salsa::{Database, Setter};
 
-#[salsa::input]
+#[cfg_attr(feature = "persistence", salsa::input(persist))]
+#[cfg_attr(not(feature = "persistence"), salsa::input)]
 struct Input {
     #[returns(copy)]
     early: u32,
@@ -14,7 +15,8 @@ struct Input {
     late: u32,
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+#[cfg_attr(feature = "persistence", salsa::tracked(persist, returns(copy), cycle_initial = |_, _, _, _| 0))]
+#[cfg_attr(not(feature = "persistence"), salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0))]
 fn head(db: &dyn Database, input: Input) -> u32 {
     if participant(db, input) == 0 {
         input.early(db)
@@ -23,7 +25,8 @@ fn head(db: &dyn Database, input: Input) -> u32 {
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+#[cfg_attr(feature = "persistence", salsa::tracked(persist, returns(copy), cycle_initial = |_, _, _, _| 0))]
+#[cfg_attr(not(feature = "persistence"), salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0))]
 fn participant(db: &dyn Database, input: Input) -> u32 {
     head(db, input)
 }
@@ -92,6 +95,57 @@ fn member_validates_the_head_argument_before_visiting_the_run() {
     // The original entry received k from its caller. This entry must
     // validate its own call to key() before the run can check consume(k).
     through_input(&db, input);
+}
+
+#[cfg(feature = "persistence")]
+#[test]
+fn restored_participant_reuses_the_published_run() {
+    let mut db = salsa::DatabaseImpl::new();
+    let input = Input::new(&db, 1, 1);
+    assert_eq!(head(&db, input), 1);
+    // The participant has been published, but has not been fetched
+    // separately. Its memo still has a provisional header.
+    let snapshot = serde_json::to_string(&<dyn Database>::as_serialize(&mut db)).unwrap();
+
+    let mut db = common::ExecuteValidateLoggerDatabase::default();
+    <dyn Database>::deserialize(&mut db, &mut serde_json::Deserializer::from_str(&snapshot))
+        .unwrap();
+    db.synthetic_write(salsa::Durability::LOW);
+    assert_eq!(participant(&db, input), 1);
+    db.assert_logs(expect_test::expect![[r#"
+        [
+            "salsa_event(DidValidateMemoizedValue { database_key: participant(Id(0)) })",
+        ]"#]]);
+    input.set_late(&mut db).to(2);
+    assert_eq!(participant(&db, input), 2);
+    input.set_early(&mut db).to(0);
+    assert_eq!(head(&db, input), 0);
+}
+
+#[cfg(feature = "persistence")]
+#[test]
+fn restored_member_requires_the_missing_participant() {
+    #[salsa::tracked(persist, returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn saved(db: &dyn Database, input: Input) -> u32 {
+        ephemeral(db, input)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn ephemeral(db: &dyn Database, input: Input) -> u32 {
+        saved(db, input);
+        input.late(db)
+    }
+
+    let mut db = salsa::DatabaseImpl::new();
+    let input = Input::new(&db, 1, 1);
+    assert_eq!(saved(&db, input), 1);
+    let snapshot = serde_json::to_string(&<dyn Database>::as_serialize(&mut db)).unwrap();
+
+    let mut db = salsa::DatabaseImpl::new();
+    <dyn Database>::deserialize(&mut db, &mut serde_json::Deserializer::from_str(&snapshot))
+        .unwrap();
+    input.set_late(&mut db).to(2);
+    assert_eq!(saved(&db, input), 2);
 }
 
 thread_local! {

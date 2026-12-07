@@ -723,12 +723,39 @@ mod persistence {
                 );
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
-                    // Flatten the dependencies of this query down to the base inputs.
-                    let flattened_origin = match memo.header.origin() {
-                        QueryOriginRef::Derived(edges)
-                        | QueryOriginRef::DerivedUntracked(edges) => {
+                    // Cycles preserve direct reads and links across ingredients.
+                    // Other origins substitute base inputs for ephemeral queries.
+                    let member = memo.header.revisions.cycle_member();
+                    let origin = match (memo.header.origin(), member) {
+                        (
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges),
+                            Some(member),
+                        ) => {
+                            let outputs = edges
+                                .iter_outputs()
+                                .filter(|edge| {
+                                    zalsa
+                                        .lookup_ingredient(edge.key().ingredient_index())
+                                        .is_persistable()
+                                })
+                                .collect();
+                            if !memo.header.revisions.is_derived_untracked()
+                                && let Some(history) =
+                                    super::cycle_graph::persistence::History::save(member, zalsa)
+                            {
+                                PersistentQueryOrigin::Cycle { outputs, history }
+                            } else {
+                                PersistentQueryOrigin::DerivedUntracked(outputs)
+                            }
+                        }
+                        (
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges),
+                            None,
+                        ) => {
                             let mut complete = !memo.header.revisions.is_derived_untracked();
-                            let mut visit = |edge| {
+                            for edge in edges {
                                 // SAFETY: Serialization's exclusive storage access prevents database writes.
                                 complete &= unsafe {
                                     collect_minimum_serialized_edge(
@@ -738,13 +765,6 @@ mod persistence {
                                         &mut flattened_edges,
                                     )
                                 };
-                            };
-                            if let Some(member) = memo.header.revisions.cycle_member() {
-                                complete &= member.visit_for_serialization(visit);
-                            } else {
-                                for edge in edges {
-                                    visit(edge);
-                                }
                             }
                             if complete {
                                 PersistentQueryOrigin::derived(flattened_edges.drain(..))
@@ -752,7 +772,7 @@ mod persistence {
                                 PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))
                             }
                         }
-                        QueryOriginRef::Assigned(key) => {
+                        (QueryOriginRef::Assigned(key), _) => {
                             let dependency = zalsa.lookup_ingredient(key.ingredient_index());
                             assert!(
                                 dependency.is_persistable(),
@@ -764,7 +784,7 @@ mod persistence {
                         }
                     };
 
-                    let memo = memo.with_origin(flattened_origin);
+                    let memo = memo.with_origin(origin);
 
                     // TODO: Group structs by ingredient index into a nested map.
                     let key = format!(

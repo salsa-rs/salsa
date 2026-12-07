@@ -10,6 +10,9 @@
 //! verification fails conservatively. Histories can be extended only in
 //! their creation revision; deep verification reads them in a later revision.
 
+#[cfg(feature = "persistence")]
+pub(crate) mod persistence;
+
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
