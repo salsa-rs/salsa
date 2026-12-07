@@ -86,6 +86,13 @@ where
         let provisional = !completed_query.working.cycle_heads.is_empty();
         if provisional && matches!(C::CYCLE_STRATEGY, CycleRecoveryStrategy::Panic) {
             std::hint::cold_path();
+            // A transferred participant can report a nested head that has
+            // returned. Follow its heads to the claim that owns this solve.
+            zalsa.versions.collect_heads(
+                &mut completed_query.working.cycle_heads,
+                database_key_index,
+                completed_query.working.iteration,
+            );
             let owner = outer_cycle(
                 zalsa,
                 claim_guard.zalsa_local(),
