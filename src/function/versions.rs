@@ -285,6 +285,21 @@ impl Retained {
 }
 
 impl State {
+    fn head(&self, key: DatabaseKeyIndex) -> &ActiveVersion {
+        // Another owner can unwind after a read.
+        self.private
+            .get(&key)
+            .unwrap_or_else(|| crate::Cancelled::PropagatedPanic.throw())
+    }
+
+    fn heads_current(&self, heads: &CycleHeads) -> bool {
+        heads.iter().all(|head| {
+            self.private
+                .get(&head.database_key_index)
+                .is_some_and(|current| current.working.iteration == head.iteration)
+        })
+    }
+
     fn next(&self) -> u32 {
         u32::try_from(self.entries.len())
             .ok()
@@ -413,27 +428,31 @@ impl VersionStore {
         me: DatabaseKeyIndex,
         mut iteration: IterationStamp,
     ) -> (IterationStamp, bool) {
-        let mut todo: smallvec::SmallVec<[_; 4]> = heads
-            .iter_not_eq(me)
-            .map(|h| h.database_key_index)
-            .collect();
-        if !todo.is_empty() {
+        if heads.iter_not_eq(me).next().is_some() {
             let state = self.state.lock();
-            let mut missing = CycleHeads::default();
-            while let Some(key) = todo.pop() {
-                let Some(active) = state.private.get(&key) else {
-                    // Another owner unwound after the read.
-                    crate::Cancelled::PropagatedPanic.throw();
-                };
-                for (head, known) in active.working.cycle_heads.left_join(heads) {
+            let mut todo: smallvec::SmallVec<[_; 4]> = heads
+                .iter_not_eq(me)
+                .map(|h| state.head(h.database_key_index))
+                .collect();
+            while let Some(active) = todo.pop() {
+                for head in &active.working.cycle_heads {
                     iteration = iteration.max(head.iteration);
                     let key = head.database_key_index;
-                    if known.is_none() && missing.insert(key, head.iteration) && key != me {
-                        todo.push(key);
+                    if heads.contains(&key) {
+                        continue;
+                    }
+                    // These indirect heads decide who iterates the solve.
+                    // Two paths can reach the same head via different old
+                    // rounds. Schedule its current round, preserving the
+                    // direct reads that nested_converged checks.
+                    let current = state.head(key);
+                    heads.insert(key, current.working.iteration);
+                    iteration = iteration.max(current.working.iteration);
+                    if key != me {
+                        todo.push(current);
                     }
                 }
             }
-            heads.extend(&missing);
         }
         (iteration, heads.contains(&me))
     }
@@ -445,10 +464,8 @@ impl VersionStore {
         }
         let state = self.state.lock();
         nested.all(|h| {
-            state
-                .private
-                .get(&h.database_key_index)
-                .is_none_or(|a| a.working.cycle_converged)
+            let working = &state.head(h.database_key_index).working;
+            working.cycle_converged && state.heads_current(&working.cycle_heads)
         })
     }
 
@@ -466,12 +483,7 @@ impl VersionStore {
         // participant. A stale read requires re-execution, but advancing
         // the head here would mix two rounds in that caller. Advance
         // nested heads together at the outer iteration boundary.
-        let reuse = heads.iter().all(|head| {
-            state
-                .private
-                .get(&head.database_key_index)
-                .is_some_and(|current| current.working.iteration == head.iteration)
-        });
+        let reuse = state.heads_current(heads);
         Some((Self::fetched(&state, active.clone()), reuse))
     }
 
