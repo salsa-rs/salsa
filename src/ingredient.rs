@@ -58,6 +58,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// tree, as most other fine-grained dependencies are covered by the inputs.
     ///
     /// Note that any ingredients returned by this function must be persistable.
+    /// Returns whether the serialized edges completely describe the dependency.
     ///
     /// # Safety
     ///
@@ -69,7 +70,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         edge: QueryEdge,
         serialized_edges: &mut FxIndexSet<QueryEdge>,
         visited_edges: &mut FxHashSet<QueryEdge>,
-    );
+    ) -> bool;
 
     /// Returns the function-specific interface for this ingredient, if any.
     #[doc(hidden)]

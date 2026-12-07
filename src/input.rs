@@ -322,7 +322,7 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
         _edge: QueryEdge,
         _serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         panic!("nothing should ever depend on an input struct directly")
     }
 

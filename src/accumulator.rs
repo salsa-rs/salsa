@@ -117,7 +117,7 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
         _edge: QueryEdge,
         _serialized_edges: &mut FxIndexSet<QueryEdge>,
         _visited_edges: &mut FxHashSet<QueryEdge>,
-    ) {
+    ) -> bool {
         panic!("nothing should ever depend on an accumulator directly")
     }
 
