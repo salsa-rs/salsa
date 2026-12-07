@@ -178,7 +178,7 @@ impl ActiveQuery {
         let record_input = record_input || accumulated_inputs.is_any();
 
         if !cycle_heads.is_empty() {
-            self.link_member(revisions.cycle_member());
+            self.link_member(revisions.cycle_member(), true);
         } else if record_input {
             if let Some(pending) = self
                 .cycle_member
@@ -192,7 +192,7 @@ impl ActiveQuery {
                 {
                     self.input_outputs.insert(field);
                 } else if projection.is_none() || !pending.is_local_projection(revisions) {
-                    pending.link(self.input_outputs.len(), None);
+                    pending.link(self.input_outputs.len(), None, false);
                 }
             } else {
                 self.input_outputs.insert(QueryEdge::input(input));
@@ -238,10 +238,10 @@ impl ActiveQuery {
     }
 
     #[inline(never)]
-    fn link_member(&mut self, member: Option<&Member>) {
+    fn link_member(&mut self, member: Option<&Member>, current: bool) {
         self.cycle_member
             .get_or_insert_default()
-            .link(self.input_outputs.len(), member);
+            .link(self.input_outputs.len(), member, current);
     }
 
     pub(crate) fn continue_member(&mut self, previous: &QueryRevisions) {
@@ -256,7 +256,7 @@ impl ActiveQuery {
     }
 
     pub(super) fn add_nested_head_read(&mut self, previous: &QueryRevisions) {
-        self.link_member(previous.cycle_member());
+        self.link_member(previous.cycle_member(), false);
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();

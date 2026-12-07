@@ -9,8 +9,10 @@
 //! verification fails conservatively. Histories can be extended only in
 //! their creation revision; deep verification reads them in a later revision.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
+
+use thin_vec::ThinVec;
 
 use crate::database::RawDatabase;
 use crate::hash::FxIndexSet;
@@ -22,7 +24,7 @@ use crate::{DatabaseKeyIndex, Revision};
 #[derive(Default, Debug)]
 pub(crate) struct Pending {
     member: Option<Member>,
-    links: Vec<(usize, Read)>,
+    links: Vec<(usize, Read, u32)>,
     pub(crate) has_provisional_fields: bool,
     // Only needed during this execution, to recognize projections of
     // the most recently created struct.
@@ -59,12 +61,18 @@ impl Pending {
         !self.has_provisional_fields && self.member.is_none() && self.links.is_empty()
     }
 
-    pub(crate) fn link(&mut self, index: usize, member: Option<&Member>) {
+    pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
         self.has_provisional_fields |=
             member.is_some_and(|m| m.record.has_provisional_fields.load(Ordering::Relaxed));
+        let seq = if current {
+            member.map_or(0, |m| m.sequence)
+        } else {
+            0
+        };
         let read = match member {
             Some(member) => {
-                if let Some((_, Read::Member(last, n))) = self.links.last()
+                if let Some((_, Read::Member(last, n), seen)) = self.links.last()
+                    && *seen == seq
                     && last.as_ptr() == Arc::as_ptr(&member.record)
                     && *n == member.read_count
                 {
@@ -74,7 +82,7 @@ impl Pending {
             }
             None => Read::Untracked,
         };
-        self.links.push((index, read));
+        self.links.push((index, read, seq));
     }
 
     pub(crate) fn reuse(&mut self, member: &Member) {
@@ -98,7 +106,23 @@ impl Pending {
                 .store(true, Ordering::Relaxed);
         }
         let mut state = member.record.pending.lock();
-        let reads = &mut state.reads;
+        state.seq = state
+            .seq
+            .checked_add(1)
+            .expect("too many member executions");
+        member.sequence = state.seq;
+        state.children.clear();
+        for (_, read, seq) in &self.links {
+            if *seq != 0
+                && let Read::Member(child, _) = read
+                && child.as_ptr() != Arc::as_ptr(&member.record)
+            {
+                state.children.push(Publish::Member(child.clone(), *seq));
+            }
+        }
+        let State {
+            reads, children, ..
+        } = &mut *state;
         debug_assert!(member.record.frozen.get().is_none());
         let previous_len = reads.len();
         if previous_len == 0 {
@@ -123,15 +147,16 @@ impl Pending {
         let mut links = self.links.drain(..).peekable();
         let mut has_output = false;
         for (index, edge) in edges.iter().enumerate() {
-            while let Some((_, link)) = links.next_if(|(at, _)| *at == index) {
+            while let Some((_, link, _)) = links.next_if(|(at, _, _)| *at == index) {
                 record(link);
             }
             record(Read::External(*edge));
             if edge.kind() == QueryEdgeKind::Output {
+                children.push(Publish::Output(edge.key()));
                 has_output = true;
             }
         }
-        for (_, link) in links {
+        for (_, link, _) in links {
             record(link);
         }
         if !has_output {
@@ -160,14 +185,24 @@ impl PartialEq for Read {
         }
     }
 }
-#[derive(Debug, Default)]
-struct State {
-    reads: Vec<Read>,
+/// The final execution can publish child executions and specified values.
+#[derive(Debug)]
+enum Publish {
+    Member(Weak<Record>, u32),
+    Output(DatabaseKeyIndex),
 }
 
 #[derive(Debug, Default)]
+struct State {
+    seq: u32,
+    children: ThinVec<Publish>,
+    reads: Vec<Read>,
+}
+
+#[derive(Debug)]
 struct Record {
     pending: Mutex<State>,
+    published: AtomicU32,
     has_provisional_fields: AtomicBool,
     frozen: OnceLock<Box<[Read]>>,
 }
@@ -192,6 +227,19 @@ pub(crate) struct Member {
     record: Arc<Record>,
     /// Provisional readers can depend on the reads recorded up to this point.
     read_count: u32,
+    /// Publication must distinguish executions even if their read counts match.
+    sequence: u32,
+}
+
+impl Default for Record {
+    fn default() -> Self {
+        Self {
+            pending: Mutex::default(),
+            published: AtomicU32::new(0),
+            has_provisional_fields: AtomicBool::new(false),
+            frozen: OnceLock::default(),
+        }
+    }
 }
 
 /// Keep one owning pointer and cursor per record, in discovery order.
@@ -226,6 +274,55 @@ impl Visited {
 }
 
 impl Member {
+    pub(crate) fn published(&self) -> bool {
+        self.record.published.load(Ordering::Acquire) == self.sequence
+    }
+
+    /// Select the participants read by the converged execution. A branch
+    /// can leave an earlier value in a memo slot. Its iteration number can
+    /// coincide with a completed head that never read it. Compare the exact
+    /// generation observed by the producer before marking a member final.
+    pub(crate) fn publish(&self, zalsa: &Zalsa) {
+        let children = {
+            let mut state = self.record.pending.lock();
+            if state.seq != self.sequence || self.published() {
+                return;
+            }
+            self.record
+                .published
+                .store(self.sequence, Ordering::Release);
+            std::mem::take(&mut state.children)
+        };
+        if children.is_empty() {
+            return;
+        }
+        let mut queue = children;
+        let mut assignments = Vec::new();
+        while let Some(target) = queue.pop() {
+            let (target, seq) = match target {
+                Publish::Member(child, seq) => (child, seq),
+                Publish::Output(key) => {
+                    assignments.push(key);
+                    continue;
+                }
+            };
+            let Some(record) = target.upgrade() else {
+                continue;
+            };
+            let mut state = record.pending.lock();
+            if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
+                continue;
+            }
+            queue.extend(std::mem::take(&mut state.children));
+            record.published.store(seq, Ordering::Release);
+        }
+        // An assignment has no execution of its own. Check its stamps
+        // once all heads are published, while they identify this run.
+        for key in assignments {
+            super::maybe_changed_after::promote_assignment(zalsa, key);
+        }
+    }
+
     pub(crate) fn verify(
         &self,
         db: RawDatabase<'_>,

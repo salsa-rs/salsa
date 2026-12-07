@@ -10,6 +10,7 @@ mod cancellation_token_recomputes;
 mod cycle_a_t1_b_t2;
 mod cycle_a_t1_b_t2_fallback;
 mod cycle_ab_peeping_c;
+mod cycle_fallback_partial_publication;
 mod cycle_iteration_mismatch;
 mod cycle_merge_after_panic;
 mod cycle_nested_deep;

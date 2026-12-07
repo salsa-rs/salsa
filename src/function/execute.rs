@@ -122,6 +122,11 @@ where
             memo_ingredient_index,
         );
 
+        if !memo.header.may_be_provisional()
+            && let Some(m) = memo.header.revisions.cycle_member()
+        {
+            m.publish(zalsa);
+        }
         if claim_guard.complete() {
             None
         } else {
@@ -326,6 +331,13 @@ where
                 C::values_equal(&new_value, last_provisional_value)
             };
 
+            // An owner waiting on one of our participants can resume
+            // with a path that ends at our seed. Even if the fallback
+            // value converged, publication through that participant would
+            // miss this execution. Take a round under the shared claim.
+            let owner_handoff = C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate
+                && outer_cycle.is_some_and(|owner| !owner.on_stack);
+            let outer_cycle = outer_cycle.map(|owner| owner.key);
             let new_cycle_heads = active_query.take_cycle_heads();
             assert_no_new_cycle_heads(&cycle_heads, new_cycle_heads, database_key_index);
 
@@ -350,7 +362,7 @@ where
                 outer_cycle,
                 iteration,
                 cycle_iteration,
-                value_converged,
+                value_converged && !owner_handoff,
             ) {
                 Ok(completed_query) => {
                     break (new_value, completed_query);
@@ -436,7 +448,7 @@ enum QueryExecutionOutcome<'db> {
     CycleHead {
         active_query: ActiveQueryGuard<'db>,
         cycle_heads: CycleHeads,
-        outer_cycle: Option<DatabaseKeyIndex>,
+        outer_cycle: Option<OuterCycle>,
         cycle_iteration: IterationStamp,
     },
 }
@@ -540,7 +552,7 @@ fn try_complete_query<'db>(
         return QueryExecutionOutcome::Participant {
             active_query,
             cycle_heads,
-            outer_cycle,
+            outer_cycle: outer_cycle.key,
         };
     }
 
@@ -642,6 +654,12 @@ impl<C: Configuration> Drop for PoisonProvisionalIfPanicking<'_, C> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct OuterCycle {
+    key: DatabaseKeyIndex,
+    on_stack: bool,
+}
+
 /// Returns the key of any potential outer cycle head or `None` if there is no outer cycle.
 ///
 /// That is, any query that's currently blocked on the result computed by this query (claiming it results in a cycle).
@@ -650,7 +668,7 @@ fn outer_cycle(
     zalsa_local: &ZalsaLocal,
     cycle_heads: &CycleHeads,
     current_key: DatabaseKeyIndex,
-) -> Option<DatabaseKeyIndex> {
+) -> Option<OuterCycle> {
     // First, look for the outer most cycle head on the same thread.
     // Using the outer most over the inner most should reduce the need
     // for transitive transfers.
@@ -663,7 +681,10 @@ fn outer_cycle(
             })
             .map(|active_query| active_query.database_key_index)
     }) {
-        return Some(same_thread);
+        return Some(OuterCycle {
+            key: same_thread,
+            on_stack: true,
+        });
     }
 
     // Check for any outer cycle head running on a different thread.
@@ -684,7 +705,10 @@ fn outer_cycle(
                 ClaimResult::Cycle { inner: false }
             )
         })
-        .map(|head| head.database_key_index)
+        .map(|head| OuterCycle {
+            key: head.database_key_index,
+            on_stack: false,
+        })
 }
 
 /// Ensure that we resolve the latest cycle heads from any provisional value this query depended on during execution.
@@ -945,18 +969,6 @@ fn try_complete_cycle_head(
             "{me:?}: execute: fixpoint iteration has a final value after {max_iteration:?} iterations",
             max_iteration = max_iteration.iteration()
         );
-
-        // Set the nested cycles as verified. This is necessary because
-        // `validate_provisional` doesn't follow cycle heads recursively (and the memos now depend on all cycle heads).
-        for head in cycle_heads.iter_not_eq(me) {
-            let function = zalsa
-                .lookup_ingredient(head.database_key_index.ingredient_index())
-                .as_function()
-                .expect("cycle heads must be function ingredients");
-            if let Some(memo) = function.memo(zalsa, head.database_key_index.key_index()) {
-                memo.header().finalize_cycle_head();
-            }
-        }
 
         *completed_query.revisions.verified_final.get_mut() = true;
 

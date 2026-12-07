@@ -641,10 +641,6 @@ impl memo::MemoHeader {
             .set_iteration_count(database_key_index, iteration);
     }
 
-    fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
-    }
-
     fn cycle_converged(&self) -> bool {
         self.revisions.cycle_converged()
     }
