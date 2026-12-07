@@ -768,17 +768,17 @@ impl VersionStore {
             return false;
         };
         if target.key_index() != entry.key_index() {
-            let mut reached = false;
-            if !self.verify_reads(db, zalsa, selected, true, |key| {
-                reached |= key.key_index() == target.key_index()
-            }) {
-                return false;
-            }
-            if !reached && !self.reach_key(db, zalsa, decision, target.key_index()) {
-                return false;
+            let argument = target.key_index();
+            match self.verify_reads(db, zalsa, selected, Some(argument), |_| {}) {
+                Walk::FoundArgument => {}
+                Walk::Verified if self.reach_key(db, zalsa, decision, argument) => {}
+                _ => return false,
             }
         }
-        self.verify_reads(db, zalsa, decision, false, |_| {})
+        matches!(
+            self.verify_reads(db, zalsa, decision, None, |_| {}),
+            Walk::Verified
+        )
     }
 
     /// A member can reach only an initializer of a nested head. A later
@@ -823,10 +823,12 @@ impl VersionStore {
             }
             if let Some(versions) = pending.remove(&argument) {
                 for version in versions {
-                    if !self
-                        .verify_reads(db, zalsa, version, true, |key| ready.push(key.key_index()))
-                    {
-                        return false;
+                    match self.verify_reads(db, zalsa, version, Some(target), |key| {
+                        ready.push(key.key_index())
+                    }) {
+                        Walk::Verified => {}
+                        Walk::FoundArgument => return true,
+                        Walk::Changed => return false,
                     }
                 }
             }
@@ -839,59 +841,75 @@ impl VersionStore {
         db: crate::database::RawDatabase<'_>,
         zalsa: &Zalsa,
         root: VersionId,
-        witness: bool,
+        argument: Option<crate::Id>,
         mut visit: impl FnMut(DatabaseKeyIndex),
-    ) -> bool {
+    ) -> Walk {
         use crate::zalsa_local::QueryEdgeKind;
         let now = zalsa.current_revision();
-        let mut push = |stack: &mut smallvec::SmallVec<[_; 4]>, id| {
-            let Some((key, memo)) = self.get(id) else {
-                return false;
-            };
-            visit(key);
-            let (verified_at, origin) = memo.parts();
-            let since = verified_at.load();
-            if since != now {
-                // This search runs before the decision has checked its
-                // inputs. Validating a reader of a tracked output here
-                // can read-lock the old fields even if the decision will
-                // change or drop them. Establish the key by execution.
-                if witness && !origin.tracked_struct_ids().is_empty() {
-                    return false;
-                }
-                let QueryOriginRef::Derived(edges) = origin.origin() else {
-                    return false;
+        let mut stack = smallvec::SmallVec::<[_; 4]>::new();
+        let mut next = Some(root);
+        let mut saw_outputs = false;
+        loop {
+            if let Some(id) = next.take() {
+                let Some((key, memo)) = self.get(id) else {
+                    return Walk::Changed;
                 };
-                stack.push((key, verified_at, since, edges.iter()));
-            }
-            true
-        };
-        let mut stack = smallvec::SmallVec::new();
-        if !push(&mut stack, root) {
-            return false;
-        }
-        while let Some((key, verified_at, since, edges)) = stack.last_mut() {
-            if let Some(edge) = edges.next() {
-                if let Some(id) = edge.version() {
-                    if !push(&mut stack, id) {
-                        return false;
-                    }
-                } else if edge.kind() == QueryEdgeKind::Output {
-                    edge.key().mark_validated_output(zalsa, *key);
-                } else if !edge
-                    .key()
-                    .maybe_changed_after(db, zalsa, *since)
-                    .is_unchanged()
-                {
-                    return false;
+                if Some(key.key_index()) == argument {
+                    return Walk::FoundArgument;
                 }
-            } else {
+                visit(key);
+                let (verified_at, origin) = memo.parts();
+                saw_outputs |= argument.is_some() && !origin.tracked_struct_ids().is_empty();
+                let since = verified_at.load();
+                if since != now {
+                    let QueryOriginRef::Derived(edges) = origin.origin() else {
+                        return Walk::Changed;
+                    };
+                    stack.push((key, verified_at, since, edges.iter()));
+                }
+            }
+            let Some((key, verified_at, since, edges)) = stack.last_mut() else {
+                return Walk::Verified;
+            };
+            let Some(edge) = edges.next() else {
                 verified_at.store(now);
                 stack.pop();
+                continue;
+            };
+            if let Some(id) = edge.version() {
+                next = Some(id);
+            } else if edge.kind() == QueryEdgeKind::Output {
+                if argument.is_some() {
+                    return Walk::Changed;
+                }
+                edge.key().mark_validated_output(zalsa, *key);
+            } else {
+                let input = edge.key();
+                // A function lookup can lock a tracked argument's fields.
+                // During argument discovery the decision hasn't checked
+                // whether the producer still emits those fields. We can
+                // check leaf stamps and traverse exact reads up to the
+                // decision's argument before touching such a reader.
+                if saw_outputs
+                    && zalsa
+                        .lookup_ingredient(input.ingredient_index())
+                        .as_function()
+                        .is_some()
+                {
+                    return Walk::Changed;
+                }
+                if !input.maybe_changed_after(db, zalsa, *since).is_unchanged() {
+                    return Walk::Changed;
+                }
             }
         }
-        true
     }
+}
+
+enum Walk {
+    Verified,
+    FoundArgument,
+    Changed,
 }
 
 impl MemoHeader {

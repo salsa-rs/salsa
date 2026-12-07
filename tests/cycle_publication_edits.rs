@@ -14,12 +14,12 @@ mod fallback_after_equal_read {
         1
     }
 
-    #[salsa::tracked(returns(copy), cycle_result=|_,_,_|1)]
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1)]
     fn head(db: &dyn Database, i: Input) -> u32 {
         member(db, i)
     }
 
-    #[salsa::tracked(returns(copy), cycle_result=|_,_,_|{1})]
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1)]
     fn member(db: &dyn Database, i: Input) -> u32 {
         side(db, i);
         head(db, i) + 2
@@ -39,6 +39,10 @@ mod fallback_after_equal_read {
 mod fallback_with_output {
     use salsa::{Database, DatabaseImpl, Setter};
 
+    thread_local! {
+        static BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     #[salsa::input]
     struct Input {
         #[returns(copy)]
@@ -51,13 +55,15 @@ mod fallback_with_output {
         value: u32,
     }
 
-    #[salsa::tracked(returns(copy), cycle_result = |_,_,_,_| 1)]
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _, _| 1)]
     fn head(db: &dyn Database, i: Input, _tag: ()) -> u32 {
+        BODIES.set(BODIES.get() + 1);
         member(db, i)
     }
 
-    #[salsa::tracked(returns(copy), cycle_result = |_,_,_| {  1 })]
+    #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 1)]
     fn member(db: &dyn Database, i: Input) -> u32 {
+        BODIES.set(BODIES.get() + 1);
         Output::new(db, i.value(db));
         head(db, i, ()) + 2
     }
@@ -70,12 +76,18 @@ mod fallback_with_output {
         assert_eq!(head(&db, i, ()), 1);
         assert_eq!(member(&db, i), 1);
         y.set_value(&mut db).to(1);
+        BODIES.set(0);
         assert_eq!(member(&db, i), 1);
+        assert_eq!(BODIES.get(), 0);
     }
 }
 
 mod output_reader {
     use salsa::{Database, Setter};
+
+    thread_local! {
+        static BODIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
 
     #[salsa::input]
     struct I {
@@ -99,6 +111,7 @@ mod output_reader {
 
     #[salsa::tracked(returns(copy),cycle_initial=|_,_,_,_,_|false)]
     fn node(db: &dyn Database, i: I, is_a: bool) -> bool {
+        BODIES.set(BODIES.get() + 1);
         let seed = i.seed(db);
         let child = node(db, i, !is_a);
         let v = if is_a { seed } else { child };
@@ -132,7 +145,9 @@ mod output_reader {
             assert!(node(&db, x, true));
             assert!(member(&db, x));
             x.set_spare(&mut db).to(true);
+            BODIES.set(0);
             assert!(member(&db, x));
+            assert_eq!(BODIES.get(), 0);
         }
     }
 }
