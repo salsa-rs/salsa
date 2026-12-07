@@ -1096,6 +1096,14 @@ where
 
 #[inline]
 fn acquire_read_lock(updated_at: &OptionalAtomicRevision, current_revision: Revision) {
+    if updated_at.load() != Some(current_revision) {
+        acquire_read_lock_slow(updated_at, current_revision);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn acquire_read_lock_slow(updated_at: &OptionalAtomicRevision, current_revision: Revision) {
     loop {
         match updated_at.load() {
             None => panic!(
