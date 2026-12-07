@@ -1102,7 +1102,6 @@ fn acquire_read_lock(updated_at: &OptionalAtomicRevision, current_revision: Revi
 }
 
 #[cold]
-#[inline(never)]
 fn acquire_read_lock_slow(updated_at: &OptionalAtomicRevision, current_revision: Revision) {
     loop {
         match updated_at.load() {
