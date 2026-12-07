@@ -363,9 +363,13 @@ impl<C: Configuration> Memo<C> {
 
     /// Returns `true` if this memo should be serialized.
     pub(super) fn should_serialize(&self) -> bool {
-        // TODO: Serialization is a good opportunity to prune old query results based on
-        // the `verified_at` revision.
-        self.value.is_some() && !self.header.may_be_provisional()
+        if self.value.is_none() {
+            return false;
+        }
+        // The root may have completed while this member still has
+        // its provisional header.
+        self.header.promote_if_published();
+        !self.header.may_be_provisional()
     }
 
     pub(super) fn tracing_debug(&self) -> impl std::fmt::Debug + use<'_, C> {

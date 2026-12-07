@@ -5,6 +5,9 @@
 //! Consequently, these links form a DAG even in a recursive query. They own only
 //! dependency metadata, so replacing a memo can release its value as usual.
 
+#[cfg(feature = "persistence")]
+pub(crate) mod persistence;
+
 use smallvec::SmallVec;
 use std::fmt;
 use std::sync::{Arc, OnceLock, Weak};
