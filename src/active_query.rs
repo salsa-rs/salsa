@@ -1,3 +1,4 @@
+use crate::function::cycle_graph::Pending;
 use std::{fmt, ops};
 
 use crate::Revision;
@@ -52,6 +53,7 @@ pub(crate) struct ActiveQuery {
     /// Map from tracked struct keys (which include the hash + disambiguator) to their
     /// final id.
     tracked_struct_ids: IdentityMap,
+    cycle_outputs: CycleOutputs,
 
     /// Stores the values accumulated to the given ingredient.
     /// The type of accumulated value is erased but known to the ingredient.
@@ -65,9 +67,27 @@ pub(crate) struct ActiveQuery {
 
     /// Provisional cycle results that this query depends on.
     cycle_heads: CycleHeads,
+    cycle_member: Option<Box<Pending>>,
+}
+
+/// How IDs from earlier cycle executions were seeded into this frame.
+#[derive(Debug, PartialEq, Eq)]
+enum CycleOutputs {
+    None,
+    /// Matching identities can reuse their IDs with updated fields.
+    Reusable,
+    /// Earlier rounds own these IDs. New structs get later disambiguators.
+    Reserved,
 }
 
 impl ActiveQuery {
+    pub(super) fn seed_tracked_struct_ids(&mut self, ids: &[(Identity, Id)], from_cycle: bool) {
+        if from_cycle {
+            self.cycle_outputs = CycleOutputs::Reusable;
+        }
+        self.tracked_struct_ids.seed(ids);
+    }
+
     pub(super) fn seed_iteration(
         &mut self,
         durability: Durability,
@@ -91,6 +111,42 @@ impl ActiveQuery {
             .mark_all_active(active_tracked_ids.iter().copied());
         self.disambiguator_map
             .seed(active_tracked_ids.iter().map(|(id, _)| id));
+        if !active_tracked_ids.is_empty() {
+            self.cycle_outputs = CycleOutputs::Reserved;
+        }
+    }
+
+    pub(crate) fn tracked_output_stamp(&mut self, now: Revision) -> Stamp {
+        let mut stamp = self.stamp();
+        if self.cycle_outputs == CycleOutputs::Reserved || !self.cycle_heads.is_empty() {
+            // A new solve may supply different provisional values or take
+            // fewer rounds. With reserved identities, even an output created
+            // before the back edge can be unique to this round. Replaying its
+            // accessor could lock a slot its creator needs to update or discard.
+            self.cycle_member
+                .get_or_insert_default()
+                .has_provisional_fields = true;
+            // The seed can omit reads that lower durability in later rounds.
+            stamp.durability = Durability::MIN;
+            stamp.changed_at = now;
+        } else if self.cycle_outputs == CycleOutputs::Reusable {
+            // A previous round can have stored a different field value for
+            // this identity even when the new inputs were all backdated.
+            // update_fields stamps only the fields that actually change.
+            stamp.changed_at = now;
+        }
+        stamp
+    }
+
+    pub(crate) fn record_local_fields(&mut self, identity: Identity, id: Id, count: usize) {
+        if let Some(pending) = self
+            .cycle_member
+            .as_mut()
+            .filter(|p| p.has_provisional_fields)
+        {
+            let ingredient = identity.ingredient_index();
+            pending.local_fields = Some((id, ingredient.successor(0)..ingredient.successor(count)));
+        }
     }
 
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -111,6 +167,7 @@ impl ActiveQuery {
 
     pub(super) fn add_read(
         &mut self,
+        projection: Option<&crate::zalsa::Zalsa>,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
@@ -124,13 +181,33 @@ impl ActiveQuery {
         #[cfg(feature = "persistence")]
         let record_input = true;
         #[cfg(not(feature = "persistence"))]
-        let record_input =
-            revisions.durability != Durability::NEVER_CHANGE || !cycle_heads.is_empty();
+        let record_input = revisions.durability != Durability::NEVER_CHANGE;
         #[cfg(feature = "accumulator")]
         let record_input = record_input || accumulated_inputs.is_any();
 
-        if record_input {
+        if !cycle_heads.is_empty() {
+            if revisions.has_provisional_fields() {
+                self.cycle_member
+                    .get_or_insert_default()
+                    .has_provisional_fields = true;
+            }
             self.input_outputs.insert(QueryEdge::input(input));
+        } else if record_input {
+            if let Some(pending) = self
+                .cycle_member
+                .as_mut()
+                .filter(|p| p.has_provisional_fields)
+            {
+                // Keep the independent field if the call has just one.
+                if let Some(field) = projection.and_then(|zalsa| revisions.sole_input_field(zalsa))
+                {
+                    self.input_outputs.insert(field);
+                } else if projection.is_none() || !pending.is_local_projection(revisions) {
+                    self.input_outputs.insert(QueryEdge::input(input));
+                }
+            } else {
+                self.input_outputs.insert(QueryEdge::input(input));
+            }
         }
 
         self.cycle_heads.extend(cycle_heads);
@@ -149,6 +226,13 @@ impl ActiveQuery {
         self.durability = self.durability.min(durability);
         self.add_changed_at(revision);
 
+        if self
+            .cycle_member
+            .as_ref()
+            .is_some_and(|p| p.local_field(input))
+        {
+            return;
+        }
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
             self.input_outputs.insert(QueryEdge::input(input));
         }
@@ -216,6 +300,8 @@ impl ActiveQuery {
             disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
             cycle_heads: Default::default(),
+            cycle_outputs: CycleOutputs::None,
+            cycle_member: None,
             #[cfg(feature = "accumulator")]
             accumulated: Default::default(),
             #[cfg(feature = "accumulator")]
@@ -238,6 +324,8 @@ impl ActiveQuery {
             ref mut disambiguator_map,
             ref mut tracked_struct_ids,
             ref mut cycle_heads,
+            cycle_outputs: _,
+            ref mut cycle_member,
             #[cfg(feature = "accumulator")]
             ref mut accumulated,
             #[cfg(feature = "accumulator")]
@@ -259,6 +347,9 @@ impl ActiveQuery {
             cycle_heads,
             iteration,
             cycle_query,
+            cycle_member
+                .take()
+                .is_some_and(|p| p.has_provisional_fields),
         );
         // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
         // This preserves the dependency order of `drain(..)` while using a plain slice iterator
@@ -293,7 +384,9 @@ impl ActiveQuery {
             untracked_read: _,
             disambiguator_map,
             tracked_struct_ids,
+            cycle_outputs: _,
             cycle_heads,
+            cycle_member,
             #[cfg(feature = "accumulator")]
             accumulated,
             #[cfg(feature = "accumulator")]
@@ -303,6 +396,7 @@ impl ActiveQuery {
         disambiguator_map.clear();
         tracked_struct_ids.clear();
         *cycle_heads = Default::default();
+        *cycle_member = None;
         #[cfg(feature = "accumulator")]
         std::mem::swap(accumulated, discarded);
     }
@@ -316,16 +410,20 @@ impl ActiveQuery {
             untracked_read,
             disambiguator_map,
             tracked_struct_ids,
+            cycle_outputs: _,
             cycle_heads,
+            cycle_member,
             #[cfg(feature = "accumulator")]
             accumulated,
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
         } = self;
+        debug_assert!(cycle_member.is_none());
         *database_key_index = new_database_key_index;
         *durability = Durability::MAX;
         *changed_at = Revision::start();
         *untracked_read = false;
+        self.cycle_outputs = CycleOutputs::None;
         debug_assert!(
             input_outputs.is_empty(),
             "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"

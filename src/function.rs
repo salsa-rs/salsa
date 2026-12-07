@@ -27,6 +27,7 @@ use crate::{Cycle, Id, Revision};
 #[cfg(feature = "accumulator")]
 mod accumulated;
 mod backdate;
+pub(crate) mod cycle_graph;
 mod delete;
 mod diff_outputs;
 mod eviction;
@@ -76,6 +77,9 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    /// Whether a creator can override this function with a specified value.
+    const IS_SPECIFIABLE: bool = true;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to

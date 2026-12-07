@@ -38,6 +38,13 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
 
+    /// For an input field, the revision of its last write. Checking it is
+    /// side-effect free, even for repeated reads within a cycle history.
+    #[doc(hidden)]
+    fn input_field_changed_at(&self, _zalsa: &Zalsa, _id: Id) -> Option<Revision> {
+        None
+    }
+
     /// Has the value for `input` in this ingredient changed after `revision`?
     ///
     /// # Safety

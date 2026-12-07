@@ -333,6 +333,7 @@ macro_rules! setup_tracked_fn {
 
                 type Eviction = $Eviction;
 
+                const IS_SPECIFIABLE: bool = $is_specifiable;
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
 
                 $($values_equal)+
