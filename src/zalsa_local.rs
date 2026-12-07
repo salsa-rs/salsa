@@ -17,9 +17,7 @@ use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
-};
+use crate::active_query::{ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryStack};
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
@@ -1932,14 +1930,22 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Invoked when the query has successfully completed execution.
-    fn complete(self, iteration: IterationStamp) -> CompletedQuery {
+    fn complete(
+        self,
+        iteration: IterationStamp,
+        detached: Option<(DetachedInputOutputs, &crate::hash::FxIndexSet<QueryEdge>)>,
+    ) -> CompletedQuery {
         let query = self.local_state.with_query_stack_mut(|stack| {
-            stack.pop_into_revisions(
+            let frame = stack.pop_active_query(
                 self.database_key_index,
-                iteration,
                 #[cfg(debug_assertions)]
                 self.push_len,
-            )
+            );
+            let flattened = detached.map(|(inputs, flattened)| {
+                frame.restore_input_outputs(inputs);
+                flattened
+            });
+            frame.complete(iteration, flattened)
         });
         std::mem::forget(self);
         query
@@ -1950,27 +1956,7 @@ impl<'me> ActiveQueryGuard<'me> {
     /// query's execution.
     #[inline]
     pub(crate) fn pop(self, iteration: IterationStamp) -> CompletedQuery {
-        self.complete(iteration)
-    }
-
-    fn pop_detached_completion(
-        self,
-        iteration: IterationStamp,
-        detached_input_outputs: DetachedInputOutputs,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let completion = self.local_state.with_query_stack_mut(move |stack| {
-            stack.pop_detached_completion(
-                self.database_key_index,
-                iteration,
-                detached_input_outputs,
-                force_extra,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-        });
-        std::mem::forget(self);
-        completion
+        self.complete(iteration, None)
     }
 }
 
@@ -1984,16 +1970,13 @@ impl DetachedQuery<'_> {
         self.input_outputs.input_outputs()
     }
 
-    pub(crate) fn pop_completion(
+    pub(crate) fn pop_cycle(
         self,
         iteration: IterationStamp,
-        force_extra: bool,
-    ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
-        guard.pop_detached_completion(iteration, input_outputs, force_extra)
+        flattened: &crate::hash::FxIndexSet<QueryEdge>,
+    ) -> CompletedQuery {
+        self.guard
+            .complete(iteration, Some((self.input_outputs, flattened)))
     }
 }
 

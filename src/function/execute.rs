@@ -948,8 +948,8 @@ pub(super) fn complete_cycle_query(
     );
 
     seen.clear();
-    let completion = detached_query.pop_completion(iteration, true);
-    let completed_query = completion.finish(&mut flattened);
+    let completed_query = detached_query.pop_cycle(iteration, &flattened);
+    crate::active_query::clear_input_outputs(&mut flattened);
     #[cfg(feature = "accumulator")]
     assert!(
         completed_query
