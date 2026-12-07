@@ -10,6 +10,7 @@
 //! verification fails conservatively. Histories can be extended only in
 //! their creation revision; deep verification reads them in a later revision.
 
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -17,6 +18,7 @@ use thin_vec::ThinVec;
 
 use crate::database::RawDatabase;
 use crate::hash::FxIndexSet;
+use crate::revision::AtomicRevision;
 use crate::sync::Mutex;
 use crate::zalsa::Zalsa;
 use crate::zalsa_local::{QueryEdge, QueryEdgeKind};
@@ -122,10 +124,14 @@ impl Pending {
             }
         }
         let State {
-            reads, children, ..
+            reads,
+            index,
+            children,
+            ..
         } = &mut *state;
         debug_assert!(member.record.frozen.get().is_none());
         let previous_len = reads.len();
+        let mut expected = 0;
         if previous_len == 0 {
             // Member links can be self-reads, which we discard below. Do not
             // allocate until we have at least one retained dependency.
@@ -138,8 +144,34 @@ impl Pending {
                 return;
             }
 
-            if previous_len == 0 || !reads.contains(&read) {
+            if previous_len == 0 {
                 reads.push(read);
+            } else if reads.get(expected) == Some(&read) {
+                expected += 1;
+            } else if reads.len() < 16 {
+                if let Some(i) = reads.iter().position(|v| *v == read) {
+                    expected = i + 1;
+                } else {
+                    reads.push(read);
+                }
+            } else {
+                let index = index.get_or_insert_with(|| {
+                    let mut table = hashbrown::HashTable::with_capacity(reads.len());
+                    for (i, current) in reads.iter().enumerate() {
+                        table.insert_unique(crate::hash::hash(current), i, |&j| {
+                            crate::hash::hash(&reads[j])
+                        });
+                    }
+                    Box::new(table)
+                });
+                let hash = crate::hash::hash(&read);
+                if let Some(&i) = index.find(hash, |&i| reads[i] == read) {
+                    expected = i + 1;
+                } else {
+                    let i = reads.len();
+                    reads.push(read);
+                    index.insert_unique(hash, i, |&j| crate::hash::hash(&reads[j]));
+                }
             }
         };
         if untracked {
@@ -186,6 +218,17 @@ impl PartialEq for Read {
         }
     }
 }
+impl Eq for Read {}
+impl Hash for Read {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        match self {
+            Self::Member(link, n) => (link.as_ptr(), n).hash(h),
+            Self::External(key) => key.hash(h),
+            Self::Untracked => 0u8.hash(h),
+        }
+    }
+}
+
 /// The final execution can publish child executions and specified values.
 #[derive(Debug)]
 enum Publish {
@@ -196,9 +239,14 @@ enum Publish {
 #[derive(Debug, Default)]
 struct State {
     root: Option<Weak<Record>>,
+    verified_prefix: Option<(Revision, u32)>,
     seq: u32,
     children: ThinVec<Publish>,
     reads: Vec<Read>,
+    // Build the index on the first out-of-order read of a large history.
+    // Keep it until publication so adding one new input per round has
+    // amortized constant cost.
+    index: Option<Box<hashbrown::HashTable<usize>>>,
 }
 
 #[derive(Debug)]
@@ -207,11 +255,26 @@ struct Record {
     published: AtomicU32,
     has_provisional_fields: AtomicBool,
     frozen: OnceLock<Box<[Read]>>,
+    verified_at: AtomicRevision,
+    failed_at: AtomicRevision,
 }
 
 impl Record {
     fn root_ptr(&self) -> *const Record {
         self.pending.lock().root.as_ref().map_or(self, Weak::as_ptr)
+    }
+
+    fn verified_prefix(&self, now: Revision) -> usize {
+        match self.pending.lock().verified_prefix {
+            Some((revision, len)) if revision == now => len as usize,
+            _ => 0,
+        }
+    }
+
+    fn mark_verified_prefix(&self, now: Revision, len: usize) {
+        let mut state = self.pending.lock();
+        let prefix = (now, u32::try_from(len).unwrap());
+        state.verified_prefix = Some(state.verified_prefix.map_or(prefix, |old| old.max(prefix)));
     }
 
     fn reads(&self) -> &[Read] {
@@ -222,8 +285,10 @@ impl Record {
         // Under Shuttle, taking this lock can yield to a reader that
         // would then wait on the same uninstrumented OnceLock.
         let mut pending = self.pending.lock();
-        self.frozen
-            .get_or_init(|| std::mem::take(&mut pending.reads).into_iter().collect())
+        self.frozen.get_or_init(|| {
+            pending.index = None;
+            std::mem::take(&mut pending.reads).into_iter().collect()
+        })
     }
 }
 
@@ -244,6 +309,8 @@ impl Default for Record {
             published: AtomicU32::new(0),
             has_provisional_fields: AtomicBool::new(false),
             frozen: OnceLock::default(),
+            verified_at: AtomicRevision::from(Revision::start()),
+            failed_at: AtomicRevision::from(Revision::start()),
         }
     }
 }
@@ -265,7 +332,7 @@ impl Visited {
             .copied()
     }
 
-    fn insert(&mut self, record: Arc<Record>) -> usize {
+    fn insert(&mut self, record: Arc<Record>, now: Revision) -> usize {
         if let Some(index) = self.find(&record) {
             return index;
         }
@@ -274,7 +341,8 @@ impl Visited {
             .insert_unique(crate::hash::hash(&Arc::as_ptr(&record)), index, |&i| {
                 crate::hash::hash(&Arc::as_ptr(&self.records[i].0))
             });
-        self.records.push((record, 0));
+        let cursor = record.verified_prefix(now);
+        self.records.push((record, cursor));
         index
     }
 }
@@ -309,6 +377,7 @@ impl Member {
             if state.seq != self.sequence || self.published() {
                 return;
             }
+            state.index = None;
             state.root = None;
             self.record
                 .published
@@ -336,6 +405,7 @@ impl Member {
             if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
                 continue;
             }
+            state.index = None;
             // The reader can finish before the head observes a new input.
             // Include that input when verifying from the reader's memo.
             state.root = Some(root.clone());
@@ -356,7 +426,7 @@ impl Member {
         previous: Revision,
         executor: DatabaseKeyIndex,
     ) -> bool {
-        self.visit(|edge, visited| {
+        self.visit(zalsa.current_revision(), |edge, visited| {
             let key = edge.key();
             if edge.kind() == QueryEdgeKind::Output {
                 key.mark_validated_output(zalsa, executor);
@@ -417,21 +487,52 @@ impl Member {
         complete
     }
 
-    fn visit(&self, visit: impl FnMut(QueryEdge, &Visited) -> bool) -> bool {
+    fn visit(&self, now: Revision, visit: impl FnMut(QueryEdge, &Visited) -> bool) -> bool {
+        if self.record.verified_at.load() == now {
+            return true;
+        }
+        if self.record.failed_at.load() == now {
+            return false;
+        }
+
+        // Each worker keeps its tentative results private until the complete
+        // graph succeeds. No locks are held while following an edge.
         let mut visited = Visited::default();
-        visited.insert(self.record.clone());
+        visited.insert(self.record.clone(), now);
         let root = self.record.pending.lock().root.as_ref().map(Weak::upgrade);
         if let Some(root) = root {
             let Some(root) = root else {
                 return false;
             };
-            visited.insert(root);
+            if root.verified_at.load() != now {
+                visited.insert(root, now);
+            }
         }
-        Self::visit_graph(&mut visited, visit)
+        let result = Self::visit_graph(&mut visited, now, visit);
+        // A prefix can have been explored in full before a late input
+        // changes. Other members could otherwise repeat the same prefix
+        // under each of their claims. On failure, conservatively
+        // invalidate the histories whose reads we already examined.
+        let root = self.record.root_ptr();
+        for (record, cursor) in visited.records {
+            if result {
+                if cursor == record.reads().len() && record.root_ptr() == root {
+                    record.verified_at.store(now);
+                } else {
+                    // A historical read can be shared by many participants.
+                    // Reuse its checked prefix without certifying later reads.
+                    record.mark_verified_prefix(now, cursor);
+                }
+            } else if cursor > 0 {
+                record.failed_at.store(now);
+            }
+        }
+        result
     }
 
     fn visit_graph(
         visited: &mut Visited,
+        now: Revision,
         mut visit: impl FnMut(QueryEdge, &Visited) -> bool,
     ) -> bool {
         let mut stack = Vec::new();
@@ -467,7 +568,13 @@ impl Member {
                         let Some(child) = link.upgrade() else {
                             return false;
                         };
-                        let index = visited.insert(child);
+                        if child.verified_at.load() == now {
+                            continue;
+                        }
+                        if child.failed_at.load() == now {
+                            return false;
+                        }
+                        let index = visited.insert(child, now);
                         called_head |= index == 1;
                         if visited.records[index].1 < limit {
                             stack.push((index, limit));
@@ -504,6 +611,82 @@ fn ready(key: DatabaseKeyIndex, zalsa: &Zalsa) -> bool {
         || zalsa
             .lookup_ingredient(slot)
             .ready_for_validation(zalsa, key.key_index())
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use crate::{Id, IngredientIndex};
+
+    /// A shared seed can read many inputs before a later flag disables
+    /// recursion for all its participants. In the new revision each
+    /// participant's proof encounters the flag after the shared prefix.
+    #[test]
+    fn failed_proofs_examine_a_shared_prefix_once() {
+        let now = Revision::start().next();
+        let field = |i| {
+            QueryEdge::input(DatabaseKeyIndex::new(
+                IngredientIndex::new(0),
+                Id::from_bits(i),
+            ))
+        };
+        let seed = Member::default();
+        seed.record
+            .frozen
+            .set(Box::new([Read::External(field(1))]))
+            .unwrap();
+        let mut checked = 0;
+        for _ in 0..2 {
+            let participant = Member::default();
+            participant
+                .record
+                .frozen
+                .set(Box::new([
+                    Read::Member(Arc::downgrade(&seed.record), 1),
+                    Read::External(field(2)),
+                ]))
+                .unwrap();
+            assert!(!participant.visit(now, |read, _| {
+                if read == field(1) {
+                    checked += 1;
+                    true
+                } else {
+                    false
+                }
+            }));
+        }
+        assert_eq!(checked, 1);
+    }
+
+    #[test]
+    fn shared_prefixes_are_checked_once_as_the_requested_length_grows() {
+        let now = Revision::start().next();
+        let seed = Member::default();
+        let edge = QueryEdge::input(DatabaseKeyIndex::new(
+            IngredientIndex::new(0),
+            Id::from_bits(1),
+        ));
+        let reads = std::iter::repeat_n(Read::External(edge), 128)
+            .chain([Read::Untracked])
+            .collect();
+        seed.record.frozen.set(reads).unwrap();
+        let mut checked = 0;
+        for len in 1..=128 {
+            let participant = Member::default();
+            participant
+                .record
+                .frozen
+                .set(Box::new([Read::Member(Arc::downgrade(&seed.record), len)]))
+                .unwrap();
+            assert!(participant.visit(now, |_, _| {
+                checked += 1;
+                true
+            }));
+            assert_eq!(checked, len);
+        }
+        // The untracked suffix is still dirty even after all those reads.
+        assert!(!seed.visit(now, |_, _| true));
+    }
 }
 
 /// Retains the identity of the allocation, not its dependency graph.
