@@ -80,6 +80,15 @@ where
         };
 
         if let Some(old_memo) = opt_old_memo {
+            // A different entry or a cycle exit can change the result while
+            // all reads on the new path are older than the last verification.
+            // Report the change now unless equality and durability allow the
+            // usual cutoff below.
+            if completed_query.revisions.was_in_cycle() || old_memo.header.revisions.was_in_cycle()
+            {
+                completed_query.revisions.changed_at = zalsa.current_revision();
+            }
+
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
             // "backdate" its `changed_at` revision to be the same as the

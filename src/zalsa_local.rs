@@ -454,6 +454,10 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    pub(crate) fn was_in_cycle(&self) -> bool {
+        self.origin_and_extra.versioned().is_some()
+    }
+
     /// Returns the semantic origin of this query.
     #[inline]
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
