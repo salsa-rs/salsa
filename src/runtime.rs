@@ -245,6 +245,7 @@ impl Runtime {
         }
     }
 
+    #[inline]
     pub(crate) fn load_cancellation_flag(&self) -> bool {
         self.revision_cancelled.load(Ordering::Acquire)
     }

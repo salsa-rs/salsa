@@ -78,6 +78,7 @@ impl CancellationToken {
         previous_disabled_bit & Self::DISABLED_MASK != 0
     }
 
+    #[inline]
     fn should_trigger_local_cancellation(&self) -> bool {
         self.0.load(Ordering::Relaxed) == Self::CANCELLED_MASK
     }
