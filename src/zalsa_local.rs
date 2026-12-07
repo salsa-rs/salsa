@@ -651,6 +651,8 @@ enum CycleRetry {
     /// Iteration of a nested head that returned without converging.
     /// An enclosing head normally advances it before re-entry.
     UnconvergedHead(u8),
+    /// The outer head repeated its value after a round with a nested head.
+    RepeatedOuterValue,
 }
 
 impl QueryRevisionsExtraInner {
@@ -802,6 +804,15 @@ impl QueryRevisions {
             Some(extra) => extra.cycle_converged,
             None => false,
         }
+    }
+
+    pub(crate) fn set_repeated_outer_value(&mut self) {
+        self.origin_and_extra.extra_mut().unwrap().retry = CycleRetry::RepeatedOuterValue;
+    }
+
+    pub(crate) fn repeated_outer_value(&self) -> bool {
+        self.extra()
+            .is_some_and(|e| e.retry == CycleRetry::RepeatedOuterValue)
     }
 
     pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {

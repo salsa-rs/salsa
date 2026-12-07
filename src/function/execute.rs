@@ -208,6 +208,7 @@ where
         let _poison_guard =
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
+        let mut value_before_nested_round = None;
         let (new_value, completed_query) = loop {
             let active_query = claim_guard.zalsa_local().push_query(database_key_index);
 
@@ -228,7 +229,7 @@ where
                     .map(|memo| &memo.header),
             );
 
-            let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
+            let (mut active_query, mut cycle_heads, outer_cycle, mut cycle_iteration) =
                 match try_complete_query(zalsa, active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
                         break (new_value, completed_query);
@@ -326,7 +327,20 @@ where
             let new_cycle_heads = active_query.take_cycle_heads();
             assert_no_new_cycle_heads(&cycle_heads, new_cycle_heads, database_key_index);
 
-            let completed_query = match try_complete_cycle_head(
+            // If the enclosing solve is oscillating, distinguish a new nested head's
+            // result from its initializer. A sibling that observed the seed must
+            // re-execute when the outer query fetches it after this head returns.
+            if !value_converged
+                && last_provisional_memo_opt.is_none()
+                && outer_cycle.is_some_and(|outer| outer_repeated_value(zalsa, outer))
+            {
+                cycle_iteration = cycle_iteration
+                    .increment_iteration()
+                    .expect("too many cycle iterations");
+                cycle_heads.update_iteration_count_mut(database_key_index, cycle_iteration);
+            }
+
+            let mut completed_query = match try_complete_cycle_head(
                 active_query,
                 claim_guard,
                 cycle_heads,
@@ -344,6 +358,22 @@ where
                     completed_query
                 }
             };
+
+            // A changing branch can promote a participant to a head in one round
+            // and demote it in the next. If the outer value goes A -> B -> A,
+            // another promotion can repeat the same sequence of seed reads.
+            if !value_converged
+                && value_before_nested_round.is_some_and(|v| C::values_equal(v, &new_value))
+            {
+                completed_query.revisions.set_repeated_outer_value();
+            }
+            let heads = completed_query.revisions.cycle_heads();
+            value_before_nested_round =
+                if !value_converged && heads.iter_not_eq(database_key_index).next().is_some() {
+                    last_provisional_memo_opt.and_then(Memo::value)
+                } else {
+                    None
+                };
 
             let new_memo = self.insert_memo(
                 zalsa,
@@ -973,6 +1003,15 @@ fn try_complete_cycle_head(
     *completed_query.revisions.verified_final.get_mut() = false;
 
     Err((completed_query, iteration))
+}
+
+fn outer_repeated_value(zalsa: &Zalsa, outer: DatabaseKeyIndex) -> bool {
+    zalsa
+        .lookup_ingredient(outer.ingredient_index())
+        .as_function()
+        .expect("cycle heads must be function ingredients")
+        .memo(zalsa, outer.key_index())
+        .is_some_and(|memo| memo.header().revisions.repeated_outer_value())
 }
 
 fn assert_no_new_cycle_heads(
