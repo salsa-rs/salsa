@@ -143,6 +143,7 @@ where
     ) -> Option<VerifyResult> {
         enum ColdResult<'db> {
             Retry,
+            Deferred,
             Verified(VerifyResult),
             Reexecute {
                 claim_guard: ClaimGuard<'db>,
@@ -211,7 +212,7 @@ where
                 Reexecution::Defer => false,
             };
             if !can_execute {
-                return ColdResult::Verified(VerifyResult::changed());
+                return ColdResult::Deferred;
             }
             ColdResult::Reexecute {
                 claim_guard,
@@ -241,6 +242,14 @@ where
         };
         match result {
             ColdResult::Retry => None,
+            ColdResult::Deferred => {
+                // Stop re-execution throughout this publication's proof.
+                // If the dependency later backdates, re-executing its
+                // caller on this uncertainty alone could erase a change
+                // that an older observer has yet to see.
+                zalsa_local.defer_reexecution();
+                Some(VerifyResult::changed())
+            }
             ColdResult::Verified(result) => Some(result),
             ColdResult::Reexecute {
                 claim_guard,

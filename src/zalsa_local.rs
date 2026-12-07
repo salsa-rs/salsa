@@ -110,6 +110,11 @@ impl ZalsaLocal {
         self.reexecution.get()
     }
 
+    pub(crate) fn defer_reexecution(&self) {
+        debug_assert!(self.reexecution() != Reexecution::Allow);
+        self.reexecution.set(Reexecution::Defer);
+    }
+
     pub(crate) fn with_reexecution<T>(&self, mode: Reexecution, verify: impl FnOnce() -> T) -> T {
         struct Reset<'a>(&'a Cell<Reexecution>, Reexecution);
         impl Drop for Reset<'_> {
