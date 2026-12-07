@@ -68,11 +68,13 @@ impl ActiveQuery {
     pub(super) fn seed_iteration(&mut self, id: VersionId, previous: &QueryRevisions) {
         assert!(self.input_outputs.is_empty());
 
-        // Inheriting an assignment consumes the execution that made it.
-        // Check that execution's reads before marking the inherited
-        // output valid, even if the body reads the previous value later.
+        // Inherited assignments and tracked identities both depend on
+        // the previous execution. Check it before marking an assignment
+        // valid or locking an argument created with a later disambiguator:
+        // if the solve now ends earlier, that argument must be deleted.
+        let active_tracked_ids = previous.tracked_struct_ids();
         let mut outputs = previous.origin().edges().iter_outputs().peekable();
-        if outputs.peek().is_some() {
+        if !active_tracked_ids.is_empty() || outputs.peek().is_some() {
             self.input_outputs.insert(QueryEdge::exact(id));
             self.input_outputs.extend(outputs);
         }
@@ -80,7 +82,6 @@ impl ActiveQuery {
         self.changed_at = self.changed_at.max(previous.changed_at);
         self.untracked_read |= previous.is_derived_untracked();
 
-        let active_tracked_ids = previous.tracked_struct_ids();
         // Mark all tracked structs from the previous iteration as active and reserve
         // their identities so that newly created structs receive later disambiguators.
         self.tracked_struct_ids
