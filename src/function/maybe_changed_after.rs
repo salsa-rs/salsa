@@ -1,6 +1,6 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
+use crate::cycle::{CycleHeads, ProvisionalStatus};
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
@@ -150,7 +150,6 @@ where
             },
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn inner<'db>(
             sync_table: &'db SyncTable,
             zalsa: &'db Zalsa,
@@ -159,7 +158,6 @@ where
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
-            cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let claim_guard = match sync_table.try_claim(
                 zalsa,
@@ -200,7 +198,6 @@ where
             if old_header.verify_memo(
                 db,
                 &claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
@@ -248,7 +245,6 @@ where
             memo_slot,
             database_key_index,
             revision,
-            C::CYCLE_STRATEGY,
         ) {
             ColdResult::Retry => None,
             ColdResult::Verified(result) => Some(result),
@@ -314,12 +310,13 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
         let zalsa_local = claim_guard.zalsa_local();
         let database_key_index = claim_guard.database_key_index();
+
+        self.promote_if_published();
 
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
@@ -342,7 +339,6 @@ impl MemoHeader {
             self.deep_verify_memo(
                 db,
                 claim_guard,
-                cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
             )
@@ -355,8 +351,7 @@ impl MemoHeader {
     ///
     /// In general, a provisional memo (from cycle iteration) does not verify. Since we don't
     /// eagerly finalize all provisional memos in cycle iteration, we have to lazily check here
-    /// (via `validate_provisional`) whether a may-be-provisional memo should actually be verified
-    /// final, because its cycle heads are all now final.
+    /// whether this exact execution participated in the converged round.
     #[inline]
     pub(super) fn shallow_verify_memo(
         &self,
@@ -429,7 +424,6 @@ impl MemoHeader {
         database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
-        self.promote_if_published();
         if !self.may_be_provisional() {
             return true;
         }
@@ -481,7 +475,6 @@ impl MemoHeader {
         &self,
         db: crate::database::RawDatabase<'_>,
         claim_guard: &ClaimGuard<'_>,
-        cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
         let zalsa = claim_guard.zalsa();
@@ -503,13 +496,11 @@ impl MemoHeader {
                     return VerifyResult::changed();
                 }
 
-                // A query without cycle handling can be reached during
-                // execution of a new cycle. It must join that iteration.
-                if cycle_recovery_strategy == CycleRecoveryStrategy::Panic
-                    && self.was_cycle_participant()
-                {
-                    return VerifyResult::changed();
-                }
+                // Completing a derived query with provisional reads records an
+                // execution even if the query itself has no recovery callback.
+                debug_assert!(
+                    !self.was_cycle_participant() || self.revisions.executions().is_some()
+                );
 
                 let verified_at = self.verified_at.load();
 

@@ -56,6 +56,38 @@ fn participant_depends_on_read_from_first_round() {
     assert_eq!(head(&db, input), 0);
 }
 
+#[test]
+fn published_participant_without_recovery_reuses_its_execution() {
+    use common::LogDatabase;
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn head(db: &dyn Database, input: Input) -> u32 {
+        participant(db, input).max(input.late(db))
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn participant(db: &dyn Database, input: Input) -> u32 {
+        head(db, input)
+    }
+
+    let mut db = common::ExecuteValidateLoggerDatabase::default();
+    let input = Input::new(&db, 0, 1);
+    assert_eq!(head(&db, input), 1);
+    assert_eq!(participant(&db, input), 1);
+
+    db.synthetic_write(salsa::Durability::LOW);
+    db.clear_logs();
+    assert_eq!(participant(&db, input), 1);
+    db.assert_logs(expect_test::expect![[r#"
+        [
+            "salsa_event(DidValidateMemoizedValue { database_key: participant(Id(0)) })",
+        ]"#]]);
+
+    input.set_late(&mut db).to(2);
+    assert_eq!(head(&db, input), 2);
+    assert_eq!(participant(&db, input), 2);
+}
+
 #[salsa::interned]
 struct Key<'db> {
     value: u32,
