@@ -1287,10 +1287,15 @@ where
         // Either acquire load independently establishes that initialization and memo cleanup
         // finished: a current revision prevents reuse until the next revision, and a
         // non-reusable durability prevents reuse permanently. No atomic snapshot is needed.
+        if C::REVISIONS != IMMORTAL && self.lru.last_interned_at.load() < current_revision {
+            self.assert_not_reusable();
+        }
+    }
+
+    #[cold]
+    fn assert_not_reusable(&self) {
         assert!(
-            C::REVISIONS == IMMORTAL
-                || self.lru.last_interned_at.load() >= current_revision
-                || !is_reusable::<C>(self.durability.load()),
+            !is_reusable::<C>(self.durability.load()),
             "Data for reusable `{}` was not interned in the latest revision for its durability.",
             C::DEBUG_NAME,
         );
