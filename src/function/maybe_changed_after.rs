@@ -6,6 +6,7 @@ use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
@@ -423,6 +424,7 @@ impl MemoHeader {
         database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
+        self.promote_if_published();
         if !self.may_be_provisional() {
             return true;
         }
@@ -446,19 +448,21 @@ impl MemoHeader {
         );
 
         let verified_at = self.verified_at.load();
-        validate_provisional(
-            zalsa,
-            database_key_index,
-            &self.revisions,
-            verified_at,
-            cycle_heads,
-        ) || validate_same_iteration(
-            zalsa,
-            zalsa_local,
-            database_key_index,
-            verified_at,
-            cycle_heads,
-        )
+        (self.revisions.executions().is_none()
+            && validate_assignment(
+                zalsa,
+                database_key_index,
+                &self.revisions,
+                verified_at,
+                cycle_heads,
+            ))
+            || validate_same_iteration(
+                zalsa,
+                zalsa_local,
+                database_key_index,
+                verified_at,
+                cycle_heads,
+            )
     }
 
     /// VerifyResult::Unchanged if the memo's value and `changed_at` time is up-to-date in the
@@ -621,59 +625,74 @@ fn deep_verify_edges(
     result
 }
 
+pub(super) fn promote_assignment(zalsa: &Zalsa, key: DatabaseKeyIndex) {
+    let Some(memo) = zalsa
+        .lookup_ingredient(key.ingredient_index())
+        .as_function()
+        .and_then(|function| function.memo(zalsa, key.key_index()))
+    else {
+        return;
+    };
+    let header = memo.header();
+    if header.may_be_provisional() && matches!(header.origin(), QueryOriginRef::Assigned(_)) {
+        validate_assignment(
+            zalsa,
+            key,
+            &header.revisions,
+            header.verified_at.load(),
+            header.cycle_heads(),
+        );
+    }
+}
+
 /// Check if this memo's cycle heads have all been finalized. If so, mark it verified final and
 /// return true, if not return false.
-fn validate_provisional(
+fn validate_assignment(
     zalsa: &Zalsa,
     database_key_index: DatabaseKeyIndex,
     memo_revisions: &QueryRevisions,
     memo_verified_at: Revision,
     cycle_heads: &CycleHeads,
 ) -> bool {
-    crate::tracing::trace!("{database_key_index:?}: validate_provisional({database_key_index:?})",);
+    crate::tracing::trace!("{database_key_index:?}: validate_assignment({database_key_index:?})",);
 
-    // Test if our cycle heads (with the same revision) are now finalized.
+    let mut root = None;
+    // An assigned value has no execution of its own. Its recorded heads
+    // must all belong to the same committed run at their original stamps.
+    // Check publication directly, including heads that no caller has
+    // fetched (and thus promoted) since convergence.
     for cycle_head in cycle_heads {
-        let Some(provisional_status) = zalsa
-            .lookup_ingredient(cycle_head.database_key_index.ingredient_index())
+        let key = cycle_head.database_key_index;
+        let Some(memo) = zalsa
+            .lookup_ingredient(key.ingredient_index())
             .as_function()
-            .and_then(|function| {
-                function.provisional_status(zalsa, cycle_head.database_key_index.key_index())
-            })
+            .and_then(|function| function.memo(zalsa, key.key_index()))
         else {
             return false;
         };
-
-        match provisional_status {
-            ProvisionalStatus::Provisional { .. } | ProvisionalStatus::Poisoned { .. } => {
-                return false;
-            }
-            ProvisionalStatus::Final {
-                iteration,
-                verified_at,
-                ..
-            } => {
-                // Only consider the cycle head if it is from the same revision as the memo
-                if verified_at != memo_verified_at {
-                    return false;
-                }
-
-                // It's important to also account for the iteration for the case where:
-                // thread 1: `b` -> `a` (but only in the first iteration)
-                //               -> `c` -> `b`
-                // thread 2: `a` -> `b`
-                //
-                // If we don't account for the iteration, then `a` (from iteration 0) will be finalized
-                // because its cycle head `b` is now finalized, but `b` never pulled `a` in the last iteration.
-                if iteration != cycle_head.iteration.load() {
-                    return false;
-                }
-            }
+        let header = memo.header();
+        // Thread 1 can take b -> a in the first round and b -> c -> b
+        // in the last, while thread 2 takes a -> b. Finalizing b in the
+        // same revision does not certify a value that depended on b's
+        // first round. Its recorded iteration must also match.
+        if header.verified_at.load() != memo_verified_at
+            || header.revisions.iteration() != cycle_head.iteration.load()
+        {
+            return false;
         }
+        let Some(committed) = header
+            .revisions
+            .executions()
+            .and_then(|run| run.step.published_root())
+        else {
+            return false;
+        };
+        if root.as_ref().is_some_and(|r| !Arc::ptr_eq(r, &committed)) {
+            return false;
+        }
+        root = Some(committed);
     }
-    // Relaxed is sufficient here because there are no other writes we need to ensure have
-    // happened before marking this memo as verified-final.
-    memo_revisions.verified_final.store(true, Ordering::Relaxed);
+    memo_revisions.verified_final.store(true, Ordering::Release);
     true
 }
 

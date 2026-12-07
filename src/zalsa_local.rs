@@ -1643,6 +1643,9 @@ struct AssignedOriginAndExtra {
     index: Id,
 }
 
+/// A versioned memo retains both the direct execution and the proof of
+/// convergence. Its published step holds only a weak link back to this
+/// proof so that the historical steps cannot form an ownership cycle.
 #[repr(C)]
 struct VersionedOriginAndExtra {
     extra: QueryRevisionsExtraInner,
@@ -1668,6 +1671,9 @@ impl VersionedProof {
         }
     }
 }
+
+#[cfg(all(target_pointer_width = "64", not(feature = "persistence")))]
+const _: () = assert!(size_of::<VersionedProof>() == size_of::<Executions>());
 
 /// Owns one allocation containing a header followed by an inline slice:
 ///

@@ -6,7 +6,6 @@ use std::any::Any;
 use std::fmt;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::database::RawDatabase;
@@ -607,7 +606,7 @@ impl memo::MemoHeader {
         let iteration = self.revisions.iteration();
         let verified_at = self.verified_at.load();
 
-        if self.revisions.verified_final.load(Ordering::Acquire) {
+        if !self.may_be_provisional() {
             ProvisionalStatus::Final {
                 iteration,
                 verified_at,
@@ -628,10 +627,6 @@ impl memo::MemoHeader {
     ) {
         self.revisions
             .set_iteration_count(database_key_index, iteration);
-    }
-
-    fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
     }
 
     fn cycle_converged(&self) -> bool {

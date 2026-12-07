@@ -279,7 +279,13 @@ impl ActiveQuery {
                 OriginAndExtra::derived(edges, Default::default())
             };
             let panic_only = !cycle_query && !verified_final;
-            let step = Step::new(direct, std::mem::take(reads), durability, panic_only);
+            let step = Step::new(
+                Some(self.database_key_index.key_index()),
+                direct,
+                std::mem::take(reads),
+                durability,
+                panic_only,
+            );
             OriginAndExtra::from_step(step, extra)
         } else if untracked_read {
             OriginAndExtra::derived_untracked(edges, extra)

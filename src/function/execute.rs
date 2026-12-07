@@ -149,7 +149,8 @@ where
         if !memo.header.may_be_provisional()
             && let Some(run) = memo.header.revisions.executions()
         {
-            run.step.publish();
+            run.step
+                .publish(|key| super::maybe_changed_after::promote_assignment(zalsa, key));
         }
 
         if claim_guard.complete() {
@@ -988,18 +989,6 @@ fn try_complete_cycle_head(
             "{me:?}: execute: fixpoint iteration has a final value after {max_iteration:?} iterations",
             max_iteration = max_iteration.iteration()
         );
-
-        // Set the nested cycles as verified. This is necessary because
-        // `validate_provisional` doesn't follow cycle heads recursively (and the memos now depend on all cycle heads).
-        for head in cycle_heads.iter_not_eq(me) {
-            let function = zalsa
-                .lookup_ingredient(head.database_key_index.ingredient_index())
-                .as_function()
-                .expect("cycle heads must be function ingredients");
-            if let Some(memo) = function.memo(zalsa, head.database_key_index.key_index()) {
-                memo.header().finalize_cycle_head();
-            }
-        }
 
         *completed_query.revisions.verified_final.get_mut() = true;
 

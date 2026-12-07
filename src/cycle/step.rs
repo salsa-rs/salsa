@@ -80,14 +80,28 @@ struct Read {
     step: Arc<Step>,
 }
 
-/// The dependency history for a memo.
+/// The execution that produced a memo and the converged execution that can
+/// validate it. The memo keeps the root alive after promotion, so that the
+/// steps themselves need only weak back pointers.
 pub(crate) struct Executions {
     pub(crate) step: Arc<Step>,
+    committed: OnceLock<Arc<Step>>,
 }
 
 impl Executions {
     pub(crate) fn new(step: Arc<Step>) -> Self {
-        Self { step }
+        Self {
+            step,
+            committed: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn promote_if_published(&self) -> bool {
+        let Some(root) = self.step.published_root() else {
+            return false;
+        };
+        self.committed.get_or_init(|| root);
+        true
     }
 
     pub(crate) fn run_token(&self) -> RunToken {
@@ -101,6 +115,8 @@ impl Executions {
     }
 
     pub(crate) fn run_id(&self) -> usize {
+        // A participant can still be waiting for lazy promotion. After
+        // deserialization only the memo's committed root is populated.
         self.step.committed.get().map_or_else(
             || Arc::as_ptr(self.root()).addr(),
             |root| root.as_ptr().addr(),
@@ -108,7 +124,7 @@ impl Executions {
     }
 
     pub(crate) fn root(&self) -> &Arc<Step> {
-        &self.step
+        self.committed.get().unwrap_or(&self.step)
     }
 
     pub(crate) fn verify(
@@ -134,10 +150,22 @@ impl Executions {
             if !seen.insert(edge) {
                 return true;
             }
+            // Entering through another participant can reach a historical
+            // query before the caller that interned its argument. Its memo
+            // table is in a reusable slot. Re-execute from this entry to
+            // establish the key's lifetime before accessing that table.
+            let slot = zalsa.ingredient_index(key.key_index());
+            if slot != key.ingredient_index()
+                && !zalsa
+                    .lookup_ingredient(slot)
+                    .ready_for_validation(zalsa, key.key_index())
+            {
+                return false;
+            }
             key.maybe_changed_after(db, zalsa, verified_at)
                 .is_unchanged()
         };
-        let verify = || root.verify(zalsa.current_revision(), check);
+        let verify = || root.verify(&self.step, zalsa.current_revision(), check);
         // While verifying a history that ran through a member
         // without cycle recovery, re-executing a dirty input
         // could encounter that member on the verification stack
@@ -152,6 +180,7 @@ impl Executions {
 }
 
 pub(crate) struct Step {
+    argument: Option<crate::Id>,
     committed: OnceLock<Weak<Step>>,
     origin: OriginAndExtra,
     reads: Reads,
@@ -173,6 +202,7 @@ impl fmt::Debug for Step {
 
 impl Step {
     pub(crate) fn new(
+        argument: Option<crate::Id>,
         origin: OriginAndExtra,
         mut reads: Reads,
         durability: Durability,
@@ -186,9 +216,10 @@ impl Step {
             reads.skip_duplicate_feedback(origin.origin());
         }
         Arc::new(Self {
-            committed: OnceLock::new(),
+            argument,
             specifies,
             panic_only_member,
+            committed: OnceLock::new(),
             origin,
             reads,
             durability,
@@ -200,7 +231,8 @@ impl Step {
     /// Publish exactly the executions that contributed to the converged
     /// round. Feedback edges point at earlier rounds and are relevant to
     /// verification, but cannot make the earlier value final.
-    pub(crate) fn publish(self: &Arc<Self>) {
+    pub(crate) fn publish(self: &Arc<Self>, on_output: impl Fn(crate::DatabaseKeyIndex)) {
+        let mut outputs = Vec::new();
         let root = Arc::downgrade(self);
         let mut queue = SmallVec::<[&Step; 8]>::new();
         queue.push(self);
@@ -208,12 +240,25 @@ impl Step {
             if step.committed.get().is_some() || step.committed.set(root.clone()).is_err() {
                 continue;
             }
+            if step.specifies {
+                outputs.extend(step.origin().outputs());
+            }
             for read in &step.reads.0 {
                 if read.kind == ReadKind::Current {
                     queue.push(&read.step);
                 }
             }
         }
+        // Assigned memos have no step of their own. Check their stamps
+        // once all the participating heads have been published, before
+        // another revision can advance their verification times.
+        for output in outputs {
+            on_output(output);
+        }
+    }
+
+    pub(crate) fn published_root(&self) -> Option<Arc<Step>> {
+        self.committed.get()?.upgrade()
     }
 
     pub(crate) fn origin(&self) -> QueryOriginRef<'_> {
@@ -228,7 +273,7 @@ impl Step {
     /// bounds the native stack even for histories spanning many iterations.
     /// Cache success on immutable steps so that shared subgraphs are checked
     /// once across requests for different participants.
-    fn verify(&self, now: Revision, mut check: impl FnMut(QueryEdge) -> bool) -> bool {
+    fn verify(&self, own: &Self, now: Revision, mut check: impl FnMut(QueryEdge) -> bool) -> bool {
         if self.verified_at.load() == now {
             return true;
         }
@@ -238,10 +283,26 @@ impl Step {
         if self.specifies || self.dirty_at.load() == now {
             return false;
         }
+        // This member may have created an interned key before calling
+        // the original head. Check its reads first, then the full run
+        // (which can depend on inputs read after this member returned).
         let mut stack = Vec::new();
         stack.push(Frame::new(self));
+        if !std::ptr::eq(own, self) && own.verified_at.load() != now {
+            stack.push(Frame::new(own));
+        }
+        // A call made by this member can supply the publishing head's
+        // argument. Without one its creator could still be stale.
+        let supplies_argument = |step: &Step| {
+            std::ptr::eq(step, self) || self.argument.is_some_and(|id| step.argument == Some(id))
+        };
+        let mut supplied = supplies_argument(own);
         while let Some(frame) = stack.last_mut() {
+            if !supplied && std::ptr::eq(frame.step, self) {
+                return false;
+            }
             if let Some(read) = frame.next_read() {
+                supplied |= supplies_argument(read);
                 if read.verified_at.load() != now {
                     stack.push(Frame::new(read));
                 }
