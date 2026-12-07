@@ -252,6 +252,10 @@ impl ActiveQuery {
 
     pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {
         self.continue_member(previous);
+        self.add_nested_head_read(previous);
+    }
+
+    pub(super) fn add_nested_head_read(&mut self, previous: &QueryRevisions) {
         self.link_member(previous.cycle_member());
         self.durability = self.durability.min(previous.durability);
         self.changed_at = self.changed_at.max(previous.changed_at);

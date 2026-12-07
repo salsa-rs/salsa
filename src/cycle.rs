@@ -407,11 +407,9 @@ impl CycleHeads {
             true
         } else {
             let existing_iteration = existing.iteration.load_mut();
-            assert_eq!(
-                existing_iteration, iteration,
-                "Can't merge cycle heads {:?} with different iterations ({existing_iteration:?}, {iteration:?})",
-                existing.database_key_index
-            );
+            existing
+                .iteration
+                .set_iteration(existing_iteration.min(iteration));
             false
         }
     }
@@ -574,9 +572,5 @@ impl<'db> ProvisionalStatus<'db> {
                 empty_cycle_heads()
             }
         }
-    }
-
-    pub(crate) const fn is_provisional(&self) -> bool {
-        matches!(self, ProvisionalStatus::Provisional { .. })
     }
 }

@@ -167,8 +167,8 @@ struct State {
 
 #[derive(Debug, Default)]
 struct Record {
-    has_provisional_fields: AtomicBool,
     pending: Mutex<State>,
+    has_provisional_fields: AtomicBool,
     frozen: OnceLock<Box<[Read]>>,
 }
 

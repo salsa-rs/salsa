@@ -171,6 +171,36 @@ where
                     }
 
                     iteration = previous_iteration.iteration;
+
+                    // Validation can leave a nested head behind when the
+                    // enclosing solve completes without using it again.
+                    // Its participants observed the old seed. Advance their
+                    // stamp before using its result in a new solve.
+                    if previous_iteration.reuse_as_provisional
+                        && old_memo
+                            .header
+                            .cycle_heads()
+                            .iter_not_eq(database_key_index)
+                            .any(|head| {
+                                let key = head.database_key_index;
+                                let function = zalsa
+                                    .lookup_ingredient(key.ingredient_index())
+                                    .as_function()
+                                    .unwrap();
+                                matches!(
+                                    function.provisional_status(zalsa, key.key_index()),
+                                    Some(ProvisionalStatus::Final { .. })
+                                )
+                            })
+                    {
+                        iteration = iteration
+                            .increment_iteration()
+                            .expect("too many cycle iterations");
+                        old_memo
+                            .header
+                            .revisions
+                            .set_iteration_count(database_key_index, iteration);
+                    }
                 }
                 None => opt_old_memo = None,
             }
@@ -179,6 +209,7 @@ where
         let _poison_guard =
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
+        let mut value_before_nested_round = None;
         let (new_value, completed_query) = loop {
             let active_query = claim_guard.zalsa_local().push_query(database_key_index);
 
@@ -199,7 +230,7 @@ where
                     .map(|memo| &memo.header),
             );
 
-            let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
+            let (mut active_query, mut cycle_heads, outer_cycle, mut cycle_iteration) =
                 match try_complete_query(zalsa, active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
                         break (new_value, completed_query);
@@ -298,7 +329,20 @@ where
             let new_cycle_heads = active_query.take_cycle_heads();
             assert_no_new_cycle_heads(&cycle_heads, new_cycle_heads, database_key_index);
 
-            let completed_query = match try_complete_cycle_head(
+            // If the enclosing solve is oscillating, distinguish a new nested head's
+            // result from its initializer. A sibling that observed the seed must
+            // re-execute when the outer query fetches it after this head returns.
+            if !value_converged
+                && last_provisional_memo_opt.is_none()
+                && outer_cycle.is_some_and(|outer| outer_repeated_value(zalsa, outer))
+            {
+                cycle_iteration = cycle_iteration
+                    .increment_iteration()
+                    .expect("too many cycle iterations");
+                cycle_heads.update_iteration_count_mut(database_key_index, cycle_iteration);
+            }
+
+            let mut completed_query = match try_complete_cycle_head(
                 active_query,
                 claim_guard,
                 cycle_heads,
@@ -316,6 +360,22 @@ where
                     completed_query
                 }
             };
+
+            // A changing branch can promote a participant to a head in one round
+            // and demote it in the next. If the outer value goes A -> B -> A,
+            // another promotion can repeat the same sequence of seed reads.
+            if !value_converged
+                && value_before_nested_round.is_some_and(|v| C::values_equal(v, &new_value))
+            {
+                completed_query.revisions.set_repeated_outer_value();
+            }
+            let heads = completed_query.revisions.cycle_heads();
+            value_before_nested_round =
+                if !value_converged && heads.iter_not_eq(database_key_index).next().is_some() {
+                    last_provisional_memo_opt.and_then(Memo::value)
+                } else {
+                    None
+                };
 
             let new_memo = self.insert_memo(
                 zalsa,
@@ -665,7 +725,6 @@ fn collect_all_cycle_heads(
             return (IterationStamp::default(), true);
         }
 
-        let mut max_iteration = IterationStamp::default();
         let mut depends_on_self = false;
 
         let function = zalsa
@@ -691,7 +750,15 @@ fn collect_all_cycle_heads(
         // A query should only ever depend on other heads that are provisional.
         // If this invariant is violated, it means that this query participates in a cycle,
         // but it wasn't executed in the last iteration of said cycle.
-        assert!(provisional_status.is_provisional());
+        // An earlier round may have recorded a lower stamp, so advance
+        // the entire run from at least this head's live iteration number.
+        let ProvisionalStatus::Provisional {
+            iteration: mut max_iteration,
+            ..
+        } = provisional_status
+        else {
+            panic!("expected a provisional cycle head");
+        };
 
         for (head, known_head) in provisional_status.cycle_heads().left_join(query_heads) {
             let iteration = head.iteration.load();
@@ -703,12 +770,12 @@ fn collect_all_cycle_heads(
 
             let key = head.database_key_index;
             match missing_heads.entry(key) {
-                Entry::Occupied(entry) => {
-                    assert_eq!(
-                        *entry.get(),
-                        iteration,
-                        "different iterations for cycle head {key:?}"
-                    );
+                Entry::Occupied(mut entry) => {
+                    // Different nested heads may have carried this
+                    // transitive head across different rounds. Keep
+                    // the earliest stamp: if it is stale, the run
+                    // still requires a new round before publication.
+                    *entry.get_mut() = (*entry.get()).min(iteration);
                     continue;
                 }
                 Entry::Vacant(entry) => {
@@ -796,6 +863,32 @@ fn try_complete_cycle_head(
     let me = active_query.database_key_index;
     let zalsa = claim_guard.zalsa();
 
+    // A cross-thread cycle can observe a nested head's seed without
+    // observing its execution. Deciding convergence reads the latest
+    // execution of that head, which can have further inputs. Link to
+    // those reads, but don't promote the nested execution unless the
+    // body actually used its result in the final round.
+    let mut nested_converged = true;
+    if outer_cycle.is_none() {
+        for head in cycle_heads.iter_not_eq(me) {
+            let key = head.database_key_index;
+            let function = zalsa
+                .lookup_ingredient(key.ingredient_index())
+                .as_function()
+                .expect("cycle heads must be function ingredients");
+            if let Some(memo) = function.memo(zalsa, key.key_index()) {
+                let revisions = &memo.header().revisions;
+                if !memo.header().cycle_converged()
+                    || revisions.iteration() != head.iteration.load()
+                {
+                    tracing::debug!("inner cycle {key:?} has not converged");
+                    nested_converged = false;
+                }
+                active_query.report_nested_head_read(revisions);
+            }
+        }
+    }
+
     let mut completed_query = active_query.pop_cycle(iteration);
 
     // It's important to force a re-execution of the cycle if `changed_at` or `durability` has changed
@@ -806,7 +899,21 @@ fn try_complete_cycle_head(
         && last_provisional_revisions.is_derived_untracked()
             == completed_query.revisions.is_derived_untracked();
 
-    let this_converged = value_converged && metadata_converged;
+    // When validation starts a nested cycle, the first execution of the
+    // outer head can omit that cycle. Its next execution can encounter
+    // the same inner stamp again, and reuse a participant that read the
+    // earlier provisional value. Keep the inner head unconverged until
+    // a full iteration has advanced its participants to a fresh stamp.
+    let this_converged = value_converged
+        && metadata_converged
+        && !last_provisional_revisions.reenters_unconverged_iteration()
+        && cycle_heads
+            .iter()
+            .find(|h| h.database_key_index == me)
+            .unwrap()
+            .iteration
+            .load()
+            == last_provisional_revisions.iteration();
 
     if let Some(outer_cycle) = outer_cycle {
         tracing::info!(
@@ -831,24 +938,7 @@ fn try_complete_cycle_head(
 
     // This is the outermost cycle, drive the cycle forward:
     // ..test if all inner cycles have converged as well.
-    let converged = this_converged
-        && cycle_heads.iter_not_eq(me).all(|head| {
-            let database_key_index = head.database_key_index;
-            let function = zalsa
-                .lookup_ingredient(database_key_index.ingredient_index())
-                .as_function()
-                .expect("cycle heads must be function ingredients");
-
-            let converged = function
-                .memo(zalsa, database_key_index.key_index())
-                .is_none_or(|memo| memo.header().cycle_converged());
-
-            if !converged {
-                tracing::debug!("inner cycle {database_key_index:?} has not converged",);
-            }
-
-            converged
-        });
+    let converged = this_converged && nested_converged;
 
     if converged {
         tracing::debug!(
@@ -919,6 +1009,15 @@ fn try_complete_cycle_head(
     *completed_query.revisions.verified_final.get_mut() = false;
 
     Err((completed_query, iteration))
+}
+
+fn outer_repeated_value(zalsa: &Zalsa, outer: DatabaseKeyIndex) -> bool {
+    zalsa
+        .lookup_ingredient(outer.ingredient_index())
+        .as_function()
+        .expect("cycle heads must be function ingredients")
+        .memo(zalsa, outer.key_index())
+        .is_some_and(|memo| memo.header().revisions.repeated_outer_value())
 }
 
 fn assert_no_new_cycle_heads(
