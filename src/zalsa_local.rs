@@ -326,6 +326,13 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
+        #[cfg(not(any(feature = "accumulator", feature = "persistence")))]
+        if revisions.durability == Durability::NEVER_CHANGE && cycle_heads.is_empty() {
+            if revisions.changed_at != Revision::start() {
+                self.with_active_query_mut(|query| query.add_changed_at(revisions.changed_at));
+            }
+            return;
+        }
         self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
     }
 
