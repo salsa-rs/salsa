@@ -4,7 +4,6 @@
 use std::any::Any;
 use std::sync::{Arc, Weak};
 
-use super::maybe_changed_after::VerifyFor;
 use super::memo::MemoHeader;
 use super::{Configuration, IngredientImpl, Memo};
 use crate::DatabaseKeyIndex;
@@ -95,25 +94,19 @@ impl Publication {
         db: crate::database::RawDatabase<'_>,
         zalsa: &Zalsa,
         local: &ZalsaLocal,
-        purpose: VerifyFor,
     ) -> bool {
-        // A dirty read can re-enter a skipped frame as a head. When
-        // fetching a different member or already executing a body, it
-        // can also join incompatible rounds. Restart from the caller.
-        let mode = if local.active_query().is_some()
-            || (matches!(purpose, VerifyFor::Fetch) && self.selected != self.commit.decision)
+        // Only the original top-level entry has the deciding frame on
+        // the stack. There it is safe to replay through recoverable
+        // claims up to the next publication. With a different entry or
+        // a nested solve, a dirty dependency can skip a recovery frame
+        // or merge rounds. Let the actual caller restart the solve.
+        let mode = if self.selected == self.commit.decision
+            && local.reexecution() == Reexecution::Allow
+            && local.active_query().is_none()
         {
-            Reexecution::Defer
+            Reexecution::RecoverableOnly
         } else {
-            match local.reexecution() {
-                // The first proof may replay through recoverable claims.
-                Reexecution::Allow => Reexecution::RecoverableOnly,
-                // A logical read of another publication starts an independent
-                // validation with its own recoverable claim. Preserve its
-                // dependency-driven solve order (cycle_displaced_memo).
-                Reexecution::RecoverableOnly => Reexecution::Independent,
-                mode => mode,
-            }
+            Reexecution::Defer
         };
         local.with_reexecution(mode, || {
             zalsa

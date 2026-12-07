@@ -91,8 +91,8 @@ impl CancellationToken {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reexecution {
     Allow,
+    /// Stop at an ordinary claim or a separately published solve.
     RecoverableOnly,
-    Independent,
     Defer,
 }
 

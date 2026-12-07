@@ -14,12 +14,6 @@ use crate::zalsa_local::{
 };
 use crate::{Id, Revision};
 
-#[derive(Clone, Copy)]
-pub(super) enum VerifyFor {
-    Fetch,
-    ChangeCheck,
-}
-
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
 pub enum VerifyResult {
@@ -200,7 +194,6 @@ where
 
             if old_header.verify_memo(
                 db,
-                VerifyFor::ChangeCheck,
                 &claim_guard,
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
@@ -212,7 +205,12 @@ where
                 });
             }
 
-            if zalsa_local.reexecution() == Reexecution::Defer {
+            let can_execute = match zalsa_local.reexecution() {
+                Reexecution::Allow => true,
+                Reexecution::RecoverableOnly => old_header.revisions.publication().is_none(),
+                Reexecution::Defer => false,
+            };
+            if !can_execute {
                 return ColdResult::Verified(VerifyResult::changed());
             }
             ColdResult::Reexecute {
@@ -309,7 +307,6 @@ impl MemoHeader {
     pub(super) fn verify_memo(
         &self,
         db: crate::database::RawDatabase<'_>,
-        purpose: VerifyFor,
         claim_guard: &ClaimGuard<'_>,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -325,7 +322,6 @@ impl MemoHeader {
             ShallowUpdate::Invalid => false,
             ShallowUpdate::No => self.deep_verify_memo(
                 db,
-                purpose,
                 claim_guard,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -410,7 +406,6 @@ impl MemoHeader {
     fn deep_verify_memo(
         &self,
         db: crate::database::RawDatabase<'_>,
-        purpose: VerifyFor,
         claim_guard: &ClaimGuard<'_>,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -426,7 +421,7 @@ impl MemoHeader {
                 );
 
                 let result = if let Some(publication) = self.revisions.publication() {
-                    publication.verify(db, zalsa, claim_guard.zalsa_local(), purpose)
+                    publication.verify(db, zalsa, claim_guard.zalsa_local())
                 } else {
                     deep_verify_edges(
                         db,
