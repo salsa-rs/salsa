@@ -386,3 +386,58 @@ mod nested_rounds {
         assert!(b(&db, i));
     }
 }
+
+// Reduced from history 165720. The second outer round reads the participant
+// before it reclaims the nested head that the participant already observed.
+mod reclaim_after_read {
+    use salsa::{Database, Setter};
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        linked: bool,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn outer(db: &dyn Database, i: Input) -> bool {
+        if outer(db, i) {
+            participant(db, i);
+            nested(db, i);
+        }
+        true
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn nested(db: &dyn Database, i: Input) -> bool {
+        outer(db, i);
+        participant(db, i);
+        true
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn participant(db: &dyn Database, i: Input) -> bool {
+        link(db, i);
+        nested(db, i);
+        true
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| false)]
+    fn link(db: &dyn Database, i: Input) -> bool {
+        if i.linked(db) {
+            nested(db, i);
+        }
+        true
+    }
+
+    #[test]
+    fn reclaim_preserves_the_round_already_read_by_the_caller() {
+        let mut db = salsa::DatabaseImpl::new();
+        let i = Input::new(&db, false);
+        assert!(outer(&db, i));
+        i.set_linked(&mut db).to(true);
+        assert!(outer(&db, i));
+
+        let fresh = salsa::DatabaseImpl::new();
+        assert!(outer(&fresh, Input::new(&fresh, true)));
+    }
+}

@@ -326,7 +326,7 @@ mod reentered_head {
     }
 
     #[test]
-    fn transferred_head_catches_up_before_reading_its_members() {
+    fn reentering_a_nested_cycle_after_adding_back_edges() {
         let mut db = salsa::DatabaseImpl::default();
         let input = Input::new(&db, 0, 0);
         // Cache the inner <-> inner_body cycle once outer advances from false to true.
