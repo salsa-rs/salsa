@@ -172,11 +172,13 @@ where
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle { .. } => {
-                    return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsa_local,
-                        database_key_index,
-                        cycle_recovery_strategy,
-                    ));
+                    // A cycle on an old verification path tells us the
+                    // dependency needs a fresh execution. Only a back
+                    // edge on the new path needs cycle recovery.
+                    crate::tracing::debug!(
+                        "hit cycle at {database_key_index:?} in `maybe_changed_after`, returning changed",
+                    );
+                    return ColdResult::Verified(VerifyResult::changed());
                 }
             };
 
@@ -201,8 +203,7 @@ where
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
-                // Validation can recursively execute a dependency which
-                // reads this key, replacing the memo we just validated.
+                // Reentrant execution during verification can replace the memo.
                 if !memo_slot
                     .get_erased()
                     .is_some_and(|m| std::ptr::eq(m.header(), old_header))
@@ -222,7 +223,7 @@ where
             // If the memo is not provisional, the generic continuation can check whether it has
             // an old value and re-execute. The result may equal the old value and be backdated, in
             // which case the new memo has not logically changed.
-            if !old_header.may_be_provisional() {
+            if !zalsa_local.execution_deferred() && !old_header.may_be_provisional() {
                 ColdResult::Reexecute {
                     claim_guard,
                     old_memo,
@@ -232,6 +233,11 @@ where
             }
         }
 
+        // A historical dependency can be visited before the member
+        // that originally called it has a claim. A new backedge would
+        // then select this dependency as its head. If this query has
+        // no recovery, let the actual caller execute dirty inputs.
+        let _defer = zalsa_local.defer_under_claim(C::CYCLE_STRATEGY);
         match inner(
             &self.sync_table,
             zalsa,
@@ -494,6 +500,20 @@ impl MemoHeader {
                 let verified_at = self.verified_at.load();
 
                 if let Some(member) = self.revisions.cycle_member() {
+                    // Re-executing an external query under an old claim can
+                    // select a participant as the head of an artificial cycle.
+                    // If some member lacks recovery, force execution from
+                    // the real entry point whenever a dependency is dirty.
+                    let local = claim_guard.zalsa_local();
+                    // Entering through a different member or under an active
+                    // caller can change which head owns the next round. A dirty
+                    // input executed here could leave participants stamped with
+                    // the validating head's seed before its body starts. Let the
+                    // current entry establish its heads when it executes.
+                    let defer = member.has_panic_member()
+                        || self.was_cycle_participant()
+                        || local.with_query_stack(|stack| !stack.is_empty());
+                    let _history = local.verify_history(defer);
                     let valid = member.verify(db, zalsa, verified_at, database_key_index);
                     if valid {
                         self.mark_outputs_as_verified(zalsa, database_key_index);
@@ -536,34 +556,6 @@ impl MemoHeader {
                 // Untracked inputs? Have to assume that it changed.
                 VerifyResult::changed()
             }
-        }
-    }
-}
-
-fn maybe_changed_after_cold_cycle(
-    zalsa_local: &ZalsaLocal,
-    database_key_index: DatabaseKeyIndex,
-    cycle_recovery_strategy: CycleRecoveryStrategy,
-) -> VerifyResult {
-    match cycle_recovery_strategy {
-        CycleRecoveryStrategy::Panic => {
-            let stack = zalsa_local.query_stack_keys();
-            panic!(
-                "dependency graph cycle when validating {database_key_index:#?}, \
-                set cycle_fn/cycle_initial to fixpoint iterate.\n\
-                Query stack:\n{stack:#?}",
-            );
-        }
-        // We traverse the observed slices of provisional dependencies without calling the queries.
-        // That means, if we hit this path, then some query introduced a new cycle that didn't exist
-        // in the previous revision. We have to consider this query changed so that we ultimately
-        // insert the fixpoint initial value in `fetch_cold_cycle`.
-        CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
-            crate::tracing::debug!(
-                "hit cycle at {database_key_index:?} in `maybe_changed_after`,  returning changed",
-            );
-
-            VerifyResult::changed()
         }
     }
 }

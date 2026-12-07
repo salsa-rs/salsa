@@ -97,6 +97,11 @@ where
             }
         };
 
+        if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Panic
+            && let Some(member) = completed_query.revisions.cycle_member()
+        {
+            member.mark_panic_member();
+        }
         if let Some(old_memo) = opt_old_memo {
             // A different entry or a cycle exit can change the result while
             // all reads on the new path are older than the last verification.

@@ -19,7 +19,9 @@ use crate::accumulator::{
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
 use crate::active_query::{ActiveQuery, CompletedQuery, QueryStack};
-use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
+use crate::cycle::{
+    AtomicIterationStamp, CycleHeads, CycleRecoveryStrategy, IterationStamp, empty_cycle_heads,
+};
 use crate::durability::Durability;
 use crate::function::cycle_graph::Member;
 use crate::key::DatabaseKeyIndex;
@@ -48,9 +50,19 @@ pub struct ZalsaLocal {
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
+    verification: Cell<Verification>,
     // Keep the ordinary fetch path to a single flag check.
     rebuilding_fallback: Cell<bool>,
     rebuilding_runs: RefCell<crate::hash::FxHashSet<usize>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verification {
+    Normal,
+    /// Checking a completed fixpoint through its recorded reads.
+    History,
+    /// A dirty read must return to its caller for execution.
+    Deferred,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -96,6 +108,7 @@ impl ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
+            verification: Cell::new(Verification::Normal),
             rebuilding_fallback: Cell::new(false),
             rebuilding_runs: RefCell::default(),
         }
@@ -135,6 +148,35 @@ impl ZalsaLocal {
         revisions
             .fallback_run_id()
             .is_some_and(|id| self.rebuilding_runs.borrow().contains(&id))
+    }
+
+    pub(crate) fn execution_deferred(&self) -> bool {
+        self.verification.get() == Verification::Deferred
+    }
+
+    pub(crate) fn verify_history(&self, defer: bool) -> impl Drop + '_ {
+        struct Reset<'a>(&'a Cell<Verification>, Verification);
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.1);
+            }
+        }
+
+        let next = if defer || self.execution_deferred() {
+            Verification::Deferred
+        } else {
+            Verification::History
+        };
+        Reset(&self.verification, self.verification.replace(next))
+    }
+
+    pub(crate) fn defer_under_claim(
+        &self,
+        strategy: CycleRecoveryStrategy,
+    ) -> Option<impl Drop + '_> {
+        (strategy == CycleRecoveryStrategy::Panic
+            && self.verification.get() == Verification::History)
+            .then(|| self.verify_history(true))
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {

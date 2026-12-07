@@ -28,6 +28,7 @@ use crate::{DatabaseKeyIndex, Revision};
 pub(crate) struct Pending {
     member: Option<Member>,
     links: Vec<(usize, Read, u32)>,
+    panic_member: bool,
     pub(crate) has_provisional_fields: bool,
     // Only needed during this execution, to recognize projections of
     // the most recently created struct.
@@ -67,6 +68,7 @@ impl Pending {
     pub(crate) fn link(&mut self, index: usize, member: Option<&Member>, current: bool) {
         self.has_provisional_fields |=
             member.is_some_and(|m| m.record.has_provisional_fields.load(Ordering::Relaxed));
+        self.panic_member |= member.is_some_and(Member::has_panic_member);
         let seq = if current {
             member.map_or(0, |m| m.sequence)
         } else {
@@ -107,6 +109,9 @@ impl Pending {
                 .record
                 .has_provisional_fields
                 .store(true, Ordering::Relaxed);
+        }
+        if std::mem::take(&mut self.panic_member) {
+            member.mark_panic_member();
         }
         let mut state = member.record.pending.lock();
         state.seq = state
@@ -253,6 +258,7 @@ struct State {
 struct Record {
     pending: Mutex<State>,
     published: AtomicU32,
+    panic_member: AtomicBool,
     has_provisional_fields: AtomicBool,
     frozen: OnceLock<Box<[Read]>>,
     verified_at: AtomicRevision,
@@ -307,6 +313,7 @@ impl Default for Record {
         Self {
             pending: Mutex::default(),
             published: AtomicU32::new(0),
+            panic_member: AtomicBool::new(false),
             has_provisional_fields: AtomicBool::new(false),
             frozen: OnceLock::default(),
             verified_at: AtomicRevision::from(Revision::start()),
@@ -348,6 +355,14 @@ impl Visited {
 }
 
 impl Member {
+    pub(crate) fn mark_panic_member(&self) {
+        self.record.panic_member.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_panic_member(&self) -> bool {
+        self.record.panic_member.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn run_token(&self) -> RunToken {
         RunToken(
             self.record
@@ -410,6 +425,9 @@ impl Member {
             // Include that input when verifying from the reader's memo.
             state.root = Some(root.clone());
             queue.extend(std::mem::take(&mut state.children));
+            if self.has_panic_member() {
+                record.panic_member.store(true, Ordering::Relaxed);
+            }
             record.published.store(seq, Ordering::Release);
         }
         // An assignment has no execution of its own. Check its stamps
