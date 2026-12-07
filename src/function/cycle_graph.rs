@@ -2,7 +2,8 @@
 //!
 //! Each member owns its own reads, including the ones seen on the way to
 //! convergence. Reading another provisional member links to that member's
-//! history up to the read that produced its provisional value.
+//! history. This lets a reader that returns before the head finishes see the
+//! reads that established the fixed point, too.
 //!
 //! A query's current memo owns the member. Links are weak because the graph
 //! is cyclic. If an execution has been replaced and its history dropped,
@@ -335,7 +336,8 @@ impl Member {
             if state.seq != seq || record.published.load(Ordering::Acquire) == seq {
                 continue;
             }
-            // Give each participant the same identity for fallback reconstruction.
+            // The reader can finish before the head observes a new input.
+            // Include that input when verifying from the reader's memo.
             state.root = Some(root.clone());
             queue.extend(std::mem::take(&mut state.children));
             record.published.store(seq, Ordering::Release);
@@ -354,7 +356,7 @@ impl Member {
         previous: Revision,
         executor: DatabaseKeyIndex,
     ) -> bool {
-        self.visit(|edge| {
+        self.visit(|edge, visited| {
             let key = edge.key();
             if edge.kind() == QueryEdgeKind::Output {
                 key.mark_validated_output(zalsa, executor);
@@ -371,6 +373,22 @@ impl Member {
             }
             if !ready(key, zalsa) {
                 return false;
+            }
+            // A participant can be read provisionally and later by its
+            // ordinary key. If this traversal already includes its exact
+            // history in the same run, the root will reach its final prefix.
+            // Claiming the key again here can create a validation cycle.
+            if visited.records.len() > 1
+                && let Some(memo) = ingredient
+                    .as_function()
+                    .and_then(|f| f.memo(zalsa, key.key_index()))
+                && let Some(member) = memo.header().revisions.cycle_member()
+                && member.published()
+                && memo.header().revisions.changed_at <= previous
+                && visited.find(&member.record).is_some()
+                && self.record.root_ptr() == member.record.root_ptr()
+            {
+                return true;
             }
             key.maybe_changed_after(db, zalsa, previous).is_unchanged()
         })
@@ -389,7 +407,7 @@ impl Member {
     /// Its ordinary origin can retain external reads and outputs. A missing
     /// link requires executing the query after the next relevant write.
     pub(crate) fn visit_for_serialization(&self, mut visit: impl FnMut(QueryEdge)) -> bool {
-        let mut complete = true;
+        let mut complete = self.record.pending.lock().root.is_none();
         for read in self.snapshot().iter() {
             match read {
                 Read::External(edge) => visit(*edge),
@@ -399,46 +417,72 @@ impl Member {
         complete
     }
 
-    fn visit(&self, visit: impl FnMut(QueryEdge) -> bool) -> bool {
+    fn visit(&self, visit: impl FnMut(QueryEdge, &Visited) -> bool) -> bool {
         let mut visited = Visited::default();
         visited.insert(self.record.clone());
+        let root = self.record.pending.lock().root.as_ref().map(Weak::upgrade);
+        if let Some(root) = root {
+            let Some(root) = root else {
+                return false;
+            };
+            visited.insert(root);
+        }
         Self::visit_graph(&mut visited, visit)
     }
 
-    fn visit_graph(visited: &mut Visited, mut visit: impl FnMut(QueryEdge) -> bool) -> bool {
+    fn visit_graph(
+        visited: &mut Visited,
+        mut visit: impl FnMut(QueryEdge, &Visited) -> bool,
+    ) -> bool {
         let mut stack = Vec::new();
         // Replay only the direct reads that had happened at a member when
         // its provisional result was observed. Traversing its whole suffix
         // here might visit an interned key before its creator is validated.
-        stack.push((0, visited.records[0].0.reads().len()));
-        while let Some(&(index, limit)) = stack.last() {
-            let (record, cursor) = &mut visited.records[index];
-            if *cursor >= limit {
-                stack.pop();
-                continue;
-            }
-            let Some(read) = record.reads().get(*cursor) else {
+        // Only the requested member and its publishing head need full
+        // histories. A suffix appended after a provisional read may
+        // depend on the very query we are currently validating.
+        let entries = visited.records.len();
+        let mut called_head = false;
+        for next in 0..entries {
+            // The publishing head can use a tracked struct passed to
+            // its original caller. It is safe to replay those reads
+            // when a verified call also supplies the head's argument.
+            if next != 0 && !called_head {
                 return false;
-            };
-            *cursor += 1;
-            match read {
-                Read::Member(link, limit) => {
-                    let limit = *limit as usize;
-                    let Some(child) = link.upgrade() else {
-                        return false;
-                    };
-                    let index = visited.insert(child);
-                    if visited.records[index].1 < limit {
-                        stack.push((index, limit));
-                    }
+            }
+            stack.push((next, visited.records[next].0.reads().len()));
+            while let Some(&(index, limit)) = stack.last() {
+                let (record, cursor) = &mut visited.records[index];
+                if *cursor >= limit {
+                    stack.pop();
+                    continue;
                 }
-                Read::External(edge) => {
-                    // Output validation is the responsibility of the owner.
-                    if (index == 0 || edge.kind() == QueryEdgeKind::Input) && !visit(*edge) {
-                        return false;
+                let Some(read) = record.reads().get(*cursor) else {
+                    return false;
+                };
+                *cursor += 1;
+                match read {
+                    Read::Member(link, limit) => {
+                        let limit = *limit as usize;
+                        let Some(child) = link.upgrade() else {
+                            return false;
+                        };
+                        let index = visited.insert(child);
+                        called_head |= index == 1;
+                        if visited.records[index].1 < limit {
+                            stack.push((index, limit));
+                        }
                     }
+                    Read::External(edge) => {
+                        // Output validation is the responsibility of the owner.
+                        if (index == 0 || edge.kind() == QueryEdgeKind::Input)
+                            && !visit(*edge, visited)
+                        {
+                            return false;
+                        }
+                    }
+                    Read::Untracked => return false,
                 }
-                Read::Untracked => return false,
             }
         }
         true

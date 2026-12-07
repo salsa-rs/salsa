@@ -9,6 +9,10 @@ pub(crate) struct Signal {
 }
 
 impl Signal {
+    pub(crate) fn reset(&self) {
+        *self.value.lock().unwrap() = 0;
+    }
+
     pub(crate) fn signal(&self, stage: usize) {
         // When running with shuttle we want to explore as many possible
         // executions, so we avoid signals entirely.

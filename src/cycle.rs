@@ -33,7 +33,8 @@
 //!
 //! When `qa` converges, it publishes the executions of `qb` and `qc` used in its
 //! final round. Their memos can be marked final on a later access if they still
-//! represent those executions.
+//! represent those executions. In a later revision, verification from `qb` or
+//! `qc` must also account for inputs that `qa` read after they returned.
 //!
 //! In nested cycle cases, the inner cycles are iterated as part of the outer cycle iteration. This helps
 //! to significantly reduce the number of iterations needed to reach a fixpoint. For nested cycles,
