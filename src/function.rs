@@ -76,6 +76,9 @@ pub unsafe trait Configuration: Any {
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
 
+    /// Whether a creator can override this function with a specified value.
+    const IS_SPECIFIABLE: bool = true;
+
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to
     /// the older one.

@@ -35,7 +35,10 @@ where
 
         self.eviction.record_use(id);
 
+        // A specified value can replace a derived memo even if none
+        // of its original inputs change.
         zalsa_local.report_tracked_read(
+            (!C::IS_SPECIFIABLE).then_some(zalsa),
             database_key_index,
             &memo.header.revisions,
             memo.header.cycle_heads(),

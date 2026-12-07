@@ -138,7 +138,7 @@ impl Executions {
         verified_at: Revision,
     ) -> bool {
         let root = self.root();
-        if root.untracked() {
+        if root.untracked() || root.field_reads == FieldReads::RequiresExecution {
             return false;
         }
         let mut seen = crate::hash::FxHashSet::default();
@@ -181,6 +181,19 @@ impl Executions {
     }
 }
 
+/// Whether this execution (or a provisional read it inherits) exposed
+/// tracked fields derived from a seed. A pure projection adds no independent
+/// inputs. Another query can both inspect the output and read other inputs,
+/// so run its producer again before looking up the query.
+#[derive(Debug, Default, Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+#[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum FieldReads {
+    #[default]
+    None,
+    Exposed,
+    RequiresExecution,
+}
+
 pub(crate) struct Step {
     argument: Option<crate::Id>,
     committed: OnceLock<Weak<Step>>,
@@ -191,6 +204,7 @@ pub(crate) struct Step {
     dirty_at: AtomicRevision,
     specifies: bool,
     panic_only_member: bool,
+    pub(crate) field_reads: FieldReads,
 }
 
 impl fmt::Debug for Step {
@@ -209,6 +223,7 @@ impl Step {
         mut reads: Reads,
         durability: Durability,
         panic_only_member: bool,
+        field_reads: FieldReads,
     ) -> Arc<Self> {
         let panic_only_member =
             panic_only_member || reads.0.iter().any(|r| r.step.panic_only_member);
@@ -221,6 +236,7 @@ impl Step {
             argument,
             specifies,
             panic_only_member,
+            field_reads,
             committed: OnceLock::new(),
             origin,
             reads,

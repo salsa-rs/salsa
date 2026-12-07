@@ -398,6 +398,7 @@ impl ZalsaLocal {
     #[inline(always)]
     pub(crate) fn report_tracked_read(
         &self,
+        projection: Option<&Zalsa>,
         input: DatabaseKeyIndex,
         revisions: &QueryRevisions,
         cycle_heads: &CycleHeads,
@@ -410,7 +411,9 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads, kind));
+        self.with_active_query_mut(|query| {
+            query.add_read(projection, input, revisions, cycle_heads, kind)
+        });
     }
 
     /// Register that the active query reads the given input.
@@ -456,18 +459,28 @@ impl ZalsaLocal {
     pub(crate) fn identify_tracked_struct(
         &self,
         key: IdentityHash,
+        field_count: usize,
+        current_revision: Revision,
     ) -> (Stamp, Identity, Option<Id>) {
         self.with_active_query_mut(|query| {
+            // Identity fields can also come from a provisional read. Looking
+            // up a memo keyed by this ID would lock it before its creator
+            // can replace it with the ID for the final identity.
+            let stamp = query.tracked_output_stamp(current_revision);
             let identity = Identity::new(key, query.disambiguate(key));
             let existing_id = query.tracked_struct_ids_mut().reuse(&identity);
-            (query.stamp(), identity, existing_id)
+            if let Some(id) = existing_id {
+                query.record_local_fields(identity, id, field_count);
+            }
+            (stamp, identity, existing_id)
         })
         .expect("cannot create a tracked struct disambiguator outside of a tracked function")
     }
 
     #[track_caller]
-    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id) {
+    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id, field_count: usize) {
         self.with_active_query_mut(|query| {
+            query.record_local_fields(identity, id, field_count);
             query.tracked_struct_ids_mut().insert(identity, id);
         })
         .expect("cannot store a tracked struct ID outside of a tracked function");
@@ -540,6 +553,32 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    /// A call on a provisional argument can still have a permanent input.
+    /// If that field is the call's only dependency, the caller can record
+    /// the field in place of the call, avoiding a lookup of the old argument.
+    pub(crate) fn sole_input_field(&self, zalsa: &Zalsa) -> Option<QueryEdge> {
+        if self.executions().is_some() || !self.tracked_struct_ids().is_empty() {
+            return None;
+        }
+        #[cfg(feature = "accumulator")]
+        if self.accumulated_including_inputs().is_any() {
+            return None;
+        }
+        let QueryOriginRef::Derived(edges) = self.origin() else {
+            return None;
+        };
+        let mut edges = edges.iter();
+        let edge = edges.next()?;
+        if edge.kind() != QueryEdgeKind::Input || edges.next().is_some() {
+            return None;
+        }
+        let key = edge.key();
+        zalsa
+            .lookup_ingredient(key.ingredient_index())
+            .input_field_changed_at(zalsa, key.key_index())?;
+        Some(edge)
+    }
+
     pub(crate) fn restored(&self) -> Option<&RunToken> {
         match &self.origin_and_extra.versioned()?.proof {
             VersionedProof::Restored(m) => Some(&m.token),
@@ -2191,14 +2230,16 @@ impl<'me> ActiveQueryGuard<'me> {
     }
 
     /// Initialize the tracked struct ids with the values from the prior execution.
-    pub(crate) fn seed_tracked_struct_ids(&self, tracked_struct_ids: &[(Identity, Id)]) {
+    pub(crate) fn seed_tracked_struct_ids(
+        &self,
+        tracked_struct_ids: &[(Identity, Id)],
+        from_cycle: bool,
+    ) {
         if tracked_struct_ids.is_empty() {
             return;
         }
 
-        self.with_frame_mut(|frame| {
-            frame.tracked_struct_ids_mut().seed(tracked_struct_ids);
-        })
+        self.with_frame_mut(|frame| frame.seed_tracked_struct_ids(tracked_struct_ids, from_cycle))
     }
 
     /// Append the given `outputs` to the query's output list.
