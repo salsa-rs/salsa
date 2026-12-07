@@ -585,6 +585,7 @@ impl QueryRevisionsExtra {
                 tracked_struct_ids,
                 iteration: iteration.into(),
                 cycle_converged: false,
+                retry: CycleRetry::None,
             })
         };
 
@@ -639,6 +640,17 @@ struct QueryRevisionsExtraInner {
     /// This value is always `false` for other queries.
     #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_converged: bool,
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    retry: CycleRetry,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CycleRetry {
+    #[default]
+    None,
+    /// Iteration of a nested head that returned without converging.
+    /// An enclosing head normally advances it before re-entry.
+    UnconvergedHead(u8),
 }
 
 impl QueryRevisionsExtraInner {
@@ -650,6 +662,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads: CycleHeads::default(),
             iteration: IterationStamp::default().into(),
             cycle_converged: false,
+            retry: CycleRetry::None,
         }
     }
 
@@ -662,6 +675,7 @@ impl QueryRevisionsExtraInner {
             cycle_heads,
             iteration: _,
             cycle_converged: _,
+            retry: _,
         } = self;
 
         #[cfg(feature = "accumulator")]
@@ -792,8 +806,18 @@ impl QueryRevisions {
 
     pub(crate) fn set_cycle_converged(&mut self, cycle_converged: bool) {
         if let Some(extra) = self.origin_and_extra.extra_mut() {
-            extra.cycle_converged = cycle_converged
+            extra.cycle_converged = cycle_converged;
+            extra.retry = if cycle_converged {
+                CycleRetry::None
+            } else {
+                CycleRetry::UnconvergedHead(extra.iteration.load().iteration())
+            };
         }
+    }
+
+    pub(crate) fn needs_iteration(&self) -> bool {
+        self.extra()
+            .is_some_and(|e| e.retry == CycleRetry::UnconvergedHead(e.iteration.load().iteration()))
     }
 
     pub(crate) fn iteration(&self) -> IterationStamp {
