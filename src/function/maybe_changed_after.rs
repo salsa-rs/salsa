@@ -96,10 +96,10 @@ where
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
         let memo_slot = self.memo_slot(zalsa, id, memo_ingredient_index);
-        let database_key_index = self.database_key_index(id);
         loop {
             crate::tracing::debug!(
-                "{database_key_index:?}: maybe_changed_after(revision = {revision:?})"
+                "{database_key_index:?}: maybe_changed_after(revision = {revision:?})",
+                database_key_index = self.database_key_index(id)
             );
 
             // Check if we have a verified version: this is the hot path.
@@ -108,21 +108,26 @@ where
                 return VerifyResult::changed();
             };
 
-            if let Some(result) = memo.header().maybe_changed_after_hot(
+            let header = memo.header();
+            if self.shallow_verify_final_memo(
                 zalsa,
-                database_key_index,
-                revision,
+                id,
+                header,
                 #[cfg(feature = "detailed-trace")]
                 memo.has_value(),
             ) {
-                return result;
+                return if header.revisions.changed_at > revision {
+                    VerifyResult::changed()
+                } else {
+                    VerifyResult::unchanged_for_memo(&header.revisions)
+                };
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
                 zalsa,
                 zalsa_local,
                 db,
-                database_key_index,
+                self.database_key_index(id),
                 revision,
                 &memo_slot,
             ) {
@@ -261,35 +266,37 @@ where
             }
         }
     }
-}
 
-impl MemoHeader {
-    fn maybe_changed_after_hot(
+    /// Try to reuse a final memo without claiming the query. Only advancing
+    /// `verified_at` needs the key for the validation event and tracked outputs.
+    #[inline]
+    pub(super) fn shallow_verify_final_memo(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
-        revision: Revision,
+        id: Id,
+        header: &MemoHeader,
         #[cfg(feature = "detailed-trace")] has_value: bool,
-    ) -> Option<VerifyResult> {
-        let can_shallow_update = self.shallow_verify_memo(
+    ) -> bool {
+        let update = header.shallow_verify_memo(
             zalsa,
-            database_key_index,
+            #[cfg(feature = "detailed-trace")]
+            self.database_key_index(id),
             #[cfg(feature = "detailed-trace")]
             has_value,
         );
-        if can_shallow_update.yes() && !self.may_be_provisional() {
-            self.update_shallow(zalsa, database_key_index, can_shallow_update);
 
-            Some(if self.revisions.changed_at > revision {
-                VerifyResult::changed()
-            } else {
-                VerifyResult::unchanged_for_memo(&self.revisions)
-            })
-        } else {
-            None
+        if !update.yes() || header.may_be_provisional() {
+            return false;
         }
-    }
 
+        if update != ShallowUpdate::Verified {
+            header.update_shallow(zalsa, self.database_key_index(id), update);
+        }
+        true
+    }
+}
+
+impl MemoHeader {
     /// Returns whether this memo is still valid in the current revision.
     pub(super) fn verify_memo(
         &self,
@@ -304,6 +311,7 @@ impl MemoHeader {
 
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
+            #[cfg(feature = "detailed-trace")]
             database_key_index,
             #[cfg(feature = "detailed-trace")]
             has_value,
@@ -331,18 +339,17 @@ impl MemoHeader {
         }
     }
 
-    /// `Some` if the memo's value and `changed_at` time is still valid in this revision.
+    /// Checks whether the memo is current or can be verified by durability alone.
     /// Does only a shallow O(1) check, doesn't walk the dependencies.
     ///
     /// In general, a provisional memo (from cycle iteration) does not verify. Since we don't
-    /// eagerly finalize all provisional memos in cycle iteration, we have to lazily check here
-    /// (via `validate_provisional`) whether a may-be-provisional memo should actually be verified
-    /// final, because its cycle heads are all now final.
+    /// eagerly finalize all provisional memos in cycle iteration, the caller with a claim
+    /// checks whether the memo's cycle heads are all now final before applying the update.
     #[inline]
     pub(super) fn shallow_verify_memo(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
+        #[cfg(feature = "detailed-trace")] database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> ShallowUpdate {
         #[cfg(feature = "detailed-trace")]
@@ -358,7 +365,12 @@ impl MemoHeader {
             return ShallowUpdate::Verified;
         }
 
-        self.shallow_verify_memo_cold(zalsa, database_key_index, verified_at)
+        self.shallow_verify_memo_cold(
+            zalsa,
+            #[cfg(feature = "detailed-trace")]
+            database_key_index,
+            verified_at,
+        )
     }
 
     #[cold]
@@ -366,10 +378,11 @@ impl MemoHeader {
     fn shallow_verify_memo_cold(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
+        #[cfg(feature = "detailed-trace")] database_key_index: DatabaseKeyIndex,
         verified_at: Revision,
     ) -> ShallowUpdate {
         let last_changed = zalsa.last_changed_revision(self.revisions.durability);
+        #[cfg(feature = "detailed-trace")]
         crate::tracing::trace!(
             "{database_key_index:?}: check_durability({database_key_index:#?}, last_changed={:?} <= verified_at={:?}) = {:?}",
             last_changed,
@@ -384,8 +397,7 @@ impl MemoHeader {
         }
     }
 
-    #[inline]
-    pub(super) fn update_shallow(
+    fn update_shallow(
         &self,
         zalsa: &Zalsa,
         database_key_index: DatabaseKeyIndex,
