@@ -54,7 +54,7 @@ where
         if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
             return memo;
         }
-        self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
+        self.refresh_memo_cold(db, zalsa, zalsa_local, id, slot)
     }
 
     #[cold]
@@ -64,15 +64,15 @@ where
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: Id,
-        slot: &MemoSlot<'db>,
+        slot: MemoSlot<'db>,
     ) -> &'db Memo<C> {
         loop {
-            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
+            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, &slot) {
                 return memo;
             }
 
             // A different thread may have finished the query while we waited.
-            if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
+            if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
                 return memo;
             }
         }
