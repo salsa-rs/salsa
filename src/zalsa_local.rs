@@ -70,12 +70,13 @@ impl CancellationToken {
 
     #[inline]
     fn set_cancellation_disabled(&self, disabled: bool) -> bool {
-        let previous_disabled_bit = if disabled {
-            self.0.fetch_or(Self::DISABLED_MASK, Ordering::Relaxed)
-        } else {
-            self.0.fetch_and(!Self::DISABLED_MASK, Ordering::Relaxed)
-        };
-        previous_disabled_bit & Self::DISABLED_MASK != 0
+        // Only the owning database handle changes the disabled bit. Toggling
+        // just that bit preserves concurrent cancellation requests.
+        let was_disabled = self.0.load(Ordering::Relaxed) & Self::DISABLED_MASK != 0;
+        if was_disabled != disabled {
+            self.0.fetch_xor(Self::DISABLED_MASK, Ordering::Relaxed);
+        }
+        was_disabled
     }
 
     #[inline]

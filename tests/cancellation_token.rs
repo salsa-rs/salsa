@@ -48,6 +48,14 @@ fn cancel_after_cycle_panic(db: &dyn Database) -> u32 {
     uncancelled_query(db)
 }
 
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
+fn cancel_before_nested_cycle_panic(db: &dyn Database) -> u32 {
+    db.cancellation_token().cancel();
+    let panic = catch_unwind(AssertUnwindSafe(|| panicking_cycle_query(db))).unwrap_err();
+    assert_eq!(panic.downcast_ref::<&str>(), Some(&"boom"));
+    uncancelled_query(db)
+}
+
 static BARRIER: Barrier = Barrier::new(2);
 static BARRIER2: Barrier = Barrier::new(2);
 
@@ -167,6 +175,16 @@ fn cancellation_is_restored_after_cycle_panic() {
     let db = common::LoggerDatabase::default();
     let result = Cancelled::catch(|| cancel_after_cycle_panic(&db));
     assert!(matches!(result, Err(Cancelled::Local)), "{result:?}");
+}
+
+#[test]
+fn nested_cycle_panic_defers_cancellation_until_outer_query_returns() {
+    let db = common::LoggerDatabase::default();
+    salsa::attach(&db, || {
+        assert_eq!(cancel_before_nested_cycle_panic(&db), 1);
+        let result = Cancelled::catch(|| uncancelled_query(&db));
+        assert!(matches!(result, Err(Cancelled::Local)), "{result:?}");
+    });
 }
 
 #[test]
