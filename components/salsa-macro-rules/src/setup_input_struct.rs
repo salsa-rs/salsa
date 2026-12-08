@@ -272,7 +272,7 @@ macro_rules! setup_input_struct {
                         $Db: ?Sized + $zalsa::Database,
                     {
                         let (zalsa, zalsa_local) = db.zalsas();
-                        let fields = $Configuration::ingredient_(zalsa).field(
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::field(
                             zalsa,
                             zalsa_local,
                             self,

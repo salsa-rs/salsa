@@ -843,15 +843,14 @@ where
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
     pub fn tracked_field<'db>(
-        &'db self,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         s: C::Struct<'db>,
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
-        let field_ingredient_index = self.ingredient_index.successor(relative_tracked_index);
-        let data = Self::data_raw(zalsa.table(), id);
+        let (ingredient_index, data) = zalsa.table().get_raw_with_ingredient_index::<Value<C>>(id);
+        let field_ingredient_index = ingredient_index.successor(relative_tracked_index);
 
         // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
         let fields = unsafe { Self::lock_fields(data, zalsa.current_revision()) };

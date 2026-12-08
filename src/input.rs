@@ -226,15 +226,14 @@ impl<C: Configuration> IngredientImpl<C> {
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
     pub fn field<'db>(
-        &'db self,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
         id: C::Struct,
         field_index: usize,
     ) -> &'db C::Fields {
-        let field_ingredient_index = self.ingredient_index.successor(field_index);
         let id = id.as_id();
-        let value = Self::data(zalsa, id);
+        let (ingredient_index, value) = zalsa.table().get_with_ingredient_index::<Value<C>>(id);
+        let field_ingredient_index = ingredient_index.successor(field_index);
         let durability = value.durabilities[field_index];
         let revision = value.revisions[field_index];
         zalsa_local.report_tracked_read_simple(
