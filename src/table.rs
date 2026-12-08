@@ -196,9 +196,15 @@ impl Table {
     ///
     /// If `id` is out of bounds or the does not have the type `T`.
     pub(crate) fn get<T: Slot>(&self, id: Id) -> &T {
+        self.get_with_ingredient_index(id).1
+    }
+
+    /// Returns the owning ingredient index together with the result of [`Self::get`].
+    #[inline]
+    pub(crate) fn get_with_ingredient_index<T: Slot>(&self, id: Id) -> (IngredientIndex, &T) {
         let (page, slot) = split_id(id);
         let page_ref = self.page::<T>(page);
-        &page_ref.data()[slot.0]
+        (page_ref.0.ingredient, &page_ref.data()[slot.0])
     }
 
     /// Get a raw pointer to the data for `id`, which must have been allocated from this table.
@@ -211,9 +217,21 @@ impl Table {
     ///
     /// See [`Page::get_raw`][].
     pub(crate) fn get_raw<T: Slot>(&self, id: Id) -> *mut T {
+        self.get_raw_with_ingredient_index(id).1
+    }
+
+    /// Returns the owning ingredient index together with the result of [`Self::get_raw`].
+    #[inline]
+    pub(crate) fn get_raw_with_ingredient_index<T: Slot>(
+        &self,
+        id: Id,
+    ) -> (IngredientIndex, *mut T) {
         let (page, slot) = split_id(id);
         let page_ref = self.page::<T>(page);
-        page_ref.page_data()[slot.0].get().cast::<T>()
+        (
+            page_ref.0.ingredient,
+            page_ref.page_data()[slot.0].get().cast::<T>(),
+        )
     }
 
     /// Returns the number of pages that have been allocated.
