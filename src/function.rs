@@ -231,10 +231,18 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 /// * the `specify` method, which can only be used when the key is an entity created by the active query.
 ///   It sets the value of the function imperatively, so that when later fetches occur, they'll return this value.
 /// * the `store` method, which can only be invoked with an `&mut` reference, and is to set input fields.
-// Keep `index` and `memo_ingredient_indices` next to `view_caster`
-// because a memo hit reads all three.
+// Put `eviction` first to avoid padding before highly aligned policies like SIEVE.
+// A memo hit reads the `OnceLock` state in `view_caster`, `index`, and `memo_ingredient_indices`.
+// With `sync_table` before `view_caster`, those reads fit on one cache line for
+// 64-byte-aligned ingredients on x86-64, even with a supertype's two-word memo index map.
 #[repr(C)]
 pub struct IngredientImpl<C: Configuration> {
+    /// Eviction policy - type determined by Configuration.
+    /// Used to find memos to throw out when we have too many memoized values.
+    eviction: C::Eviction,
+
+    sync_table: SyncTable,
+
     /// A downcaster to `C::DbView`.
     ///
     /// # Safety
@@ -253,12 +261,6 @@ pub struct IngredientImpl<C: Configuration> {
     /// [`crate::memo_ingredient_indices::MemoIngredientIndices`], depending on whether the
     /// tracked function's struct is a plain salsa struct or an enum `#[derive(Supertype)]`.
     memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
-
-    /// Eviction policy - type determined by Configuration.
-    /// Used to find memos to throw out when we have too many memoized values.
-    eviction: C::Eviction,
-
-    sync_table: SyncTable,
 
     /// When `fetch` and friends execute, they return a reference to the
     /// value stored in the memo. Its lifetime is tied to the `&self`
