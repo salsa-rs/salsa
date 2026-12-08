@@ -91,6 +91,8 @@ pub struct JarImpl<C: Configuration> {
 ///
 /// It used to store interned structs but also to store the ID fields of a tracked struct.
 /// Interned values are garbage collected and their memory reused based on an LRU heuristic.
+// Keep `shift` next to `shards` because `intern_id` reads both to select the shard.
+#[repr(C)]
 pub struct IngredientImpl<C: Configuration> {
     /// Index of this ingredient in the database (used to construct database-IDs, etc).
     ingredient_index: IngredientIndex,
