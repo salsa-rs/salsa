@@ -89,23 +89,14 @@ where
 
         memo.value.as_ref()?;
 
-        let database_key_index = self.database_key_index(id);
-
-        let can_shallow_update = memo.header.shallow_verify_memo(
+        self.shallow_verify_final_memo(
             zalsa,
-            database_key_index,
+            id,
+            &memo.header,
             #[cfg(feature = "detailed-trace")]
             true,
-        );
-
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
-            memo.header
-                .update_shallow(zalsa, database_key_index, can_shallow_update);
-
-            Some(memo)
-        } else {
-            None
-        }
+        )
+        .then_some(memo)
     }
 
     fn fetch_cold<'db>(
