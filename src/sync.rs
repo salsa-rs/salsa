@@ -1,5 +1,15 @@
 pub use shim::*;
 
+/// Taking an owned `Thread` to read its ID increments and decrements its
+/// reference count. Each worker only needs to do that the first time.
+#[inline]
+pub(crate) fn current_thread_id() -> thread::ThreadId {
+    crate::sync::thread_local! {
+        static ID: thread::ThreadId = thread::current().id();
+    }
+    ID.with(|id| *id)
+}
+
 pub(crate) fn max_parallelism() -> usize {
     static MAX_PARALLELISM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
 
