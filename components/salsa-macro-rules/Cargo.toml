@@ -8,7 +8,11 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Declarative macros for the salsa crate"
 
-[dependencies]
+# Salsa 0.28.0–0.28.7 pins salsa-macros but allows newer salsa-macro-rules.
+# Pin the same crate so Cargo rejects mismatched versions without building
+# the proc macros for this crate. Remove this constraint in 0.29.
+[target.'cfg(false)'.dependencies]
+salsa-macros = { version = "=0.28.7", path = "../salsa-macros" }
 
 [features]
 accumulator = []
