@@ -109,7 +109,7 @@ pub struct IngredientImpl<C: Configuration> {
     /// A queue of recent revisions in which values were interned.
     revision_queue: RevisionQueue,
 
-    memo_table_types: Arc<MemoTableTypes>,
+    memo_table_types: MemoTableTypes,
 
     _marker: PhantomData<fn() -> C>,
 }
@@ -363,7 +363,7 @@ where
         Self {
             ingredient_index,
             hasher: FxBuildHasher,
-            memo_table_types: Arc::new(MemoTableTypes::default()),
+            memo_table_types: MemoTableTypes::default(),
             revision_queue: RevisionQueue::new(C::REVISIONS),
             shift,
             shards,
@@ -1179,12 +1179,12 @@ where
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         &self.memo_table_types
     }
 
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
-        &mut self.memo_table_types
+    fn initialize_memo_types(&mut self, types: MemoTableTypes) {
+        self.memo_table_types.initialize(types);
     }
 
     /// Returns memory usage information about any interned values.

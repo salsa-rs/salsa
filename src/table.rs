@@ -9,8 +9,8 @@ use std::slice;
 use memo::MemoTable;
 use rustc_hash::FxHashMap;
 
-use crate::sync::atomic::{AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex};
+use crate::sync::Mutex;
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes, MemoTableWithTypesMut};
 use crate::{Id, IngredientIndex, Revision};
 
@@ -19,6 +19,7 @@ pub(crate) mod memo;
 const PAGE_LEN_BITS: usize = 7;
 const PAGE_LEN_MASK: usize = PAGE_LEN - 1;
 const PAGE_LEN: usize = 1 << PAGE_LEN_BITS;
+const _: () = assert!(PAGE_LEN <= u32::MAX as usize);
 const MAX_PAGES: usize = Id::MAX_USIZE / PAGE_LEN;
 
 /// A typed [`Page`] view.
@@ -124,7 +125,7 @@ struct Page {
     ingredient: IngredientIndex,
 
     /// Number of elements of `data` that are initialized.
-    allocated: AtomicUsize,
+    allocated: AtomicU32,
 
     /// The potentially uninitialized data of this page. As we initialize new entries, we increment `allocated`.
     /// This is a box allocated `PageData<SlotType>`
@@ -136,7 +137,7 @@ struct Page {
     // FIXME: Move this into SlotVTable once const stable
     slot_type_id: TypeId,
 
-    memo_types: Arc<MemoTableTypes>,
+    memo_types: MemoTableTypes,
 }
 
 // SAFETY: `Page` is `Send` as we make sure to only ever store `Slot` types in it which
@@ -249,7 +250,7 @@ impl Table {
         let mut page_fills: FxHashMap<IngredientIndex, Vec<usize>> = FxHashMap::default();
 
         for (_, page) in self.pages.iter() {
-            let fill = page.allocated.load(Ordering::Acquire);
+            let fill = page.allocated.load(Ordering::Acquire) as usize;
             if fill > 0 {
                 page_fills.entry(page.ingredient).or_default().push(fill);
             }
@@ -290,7 +291,7 @@ impl Table {
         &mut self,
         page_idx: PageIndex,
         ingredient: IngredientIndex,
-        memo_types: &Arc<MemoTableTypes>,
+        memo_types: &MemoTableTypes,
     ) {
         let page = self.pages.get_mut(page_idx.0);
 
@@ -298,7 +299,7 @@ impl Table {
             Some(page) => {
                 // Initialize the page if was created using `push_uninit_page`.
                 if page.slot_type_id == TypeId::of::<DummySlot>() {
-                    *page = Page::new::<T>(ingredient, memo_types.clone());
+                    *page = Page::new::<T>(ingredient, memo_types.shared());
                 }
 
                 // Ensure the page has the correct type.
@@ -313,7 +314,7 @@ impl Table {
                     self.push_uninit_page();
                 }
 
-                let allocated_idx = self.push_page::<T>(ingredient, memo_types.clone());
+                let allocated_idx = self.push_page::<T>(ingredient, memo_types.shared());
                 assert_eq!(
                     allocated_idx, page_idx,
                     "allocated index does not match requested index"
@@ -327,7 +328,7 @@ impl Table {
     pub(crate) fn push_page<T: Slot>(
         &self,
         ingredient: IngredientIndex,
-        memo_types: Arc<MemoTableTypes>,
+        memo_types: MemoTableTypes,
     ) -> PageIndex {
         PageIndex::new(self.pages.push(Page::new::<T>(ingredient, memo_types)))
     }
@@ -340,7 +341,7 @@ impl Table {
         // that were not serialized should be negligible.
         PageIndex::new(self.pages.push(Page::new::<DummySlot>(
             IngredientIndex::new(0),
-            Arc::new(MemoTableTypes::default()),
+            MemoTableTypes::default(),
         )))
     }
 
@@ -442,7 +443,7 @@ impl Table {
     pub(crate) fn fetch_or_push_page<T: Slot>(
         &self,
         ingredient: IngredientIndex,
-        memo_types: impl FnOnce() -> Arc<MemoTableTypes>,
+        memo_types: impl FnOnce() -> MemoTableTypes,
     ) -> PageIndex {
         if let Some(page) = self.take_non_full_page(ingredient) {
             return page;
@@ -500,7 +501,7 @@ impl Iterator for ErasedSlots<'_> {
                     (
                         PageIndex::new(page_index),
                         page,
-                        0..page.allocated.load(Ordering::Acquire),
+                        0..page.allocated.load(Ordering::Acquire) as usize,
                     )
                 })
             });
@@ -512,14 +513,14 @@ impl Iterator for ErasedSlots<'_> {
 impl<'db, T: Slot> PageView<'db, T> {
     #[inline]
     fn page_data(&self) -> &'db [PageDataEntry<T>] {
-        let len = self.0.allocated.load(Ordering::Acquire);
+        let len = self.0.allocated.load(Ordering::Acquire) as usize;
         // SAFETY: `len` is the initialized length of the page
         unsafe { slice::from_raw_parts(self.0.data.cast::<PageDataEntry<T>>().as_ptr(), len) }
     }
 
     #[inline]
     fn data(&self) -> &'db [T] {
-        let len = self.0.allocated.load(Ordering::Acquire);
+        let len = self.0.allocated.load(Ordering::Acquire) as usize;
         // SAFETY: `len` is the initialized length of the page
         unsafe { slice::from_raw_parts(self.0.data.cast::<T>().as_ptr(), len) }
     }
@@ -535,7 +536,7 @@ impl<'db, T: Slot> PageView<'db, T> {
     where
         V: FnOnce(Id) -> T,
     {
-        let index = self.0.allocated.load(Ordering::Acquire);
+        let index = self.0.allocated.load(Ordering::Acquire) as usize;
         if index >= PAGE_LEN {
             return Err(value);
         }
@@ -555,7 +556,9 @@ impl<'db, T: Slot> PageView<'db, T> {
         let value = unsafe { (*entry.get()).assume_init_ref() };
 
         // Update the length now that we have initialized the value.
-        self.0.allocated.store(index + 1, Ordering::Release);
+        self.0
+            .allocated
+            .store((index + 1) as u32, Ordering::Release);
 
         Ok((id, value))
     }
@@ -563,7 +566,7 @@ impl<'db, T: Slot> PageView<'db, T> {
 
 impl Page {
     #[inline]
-    fn new<T: Slot>(ingredient: IngredientIndex, memo_types: Arc<MemoTableTypes>) -> Self {
+    fn new<T: Slot>(ingredient: IngredientIndex, memo_types: MemoTableTypes) -> Self {
         #[cfg(not(feature = "shuttle"))]
         let data: Box<PageData<T>> =
             Box::new([const { UnsafeCell::new(MaybeUninit::uninit()) }; PAGE_LEN]);
@@ -581,7 +584,7 @@ impl Page {
             memo_types,
             slot_vtable: SlotVTable::of::<T>(),
             slot_type_id: TypeId::of::<T>(),
-            allocated: AtomicUsize::new(0),
+            allocated: AtomicU32::new(0),
             data: NonNull::from(Box::leak(data)).cast::<()>(),
         }
     }
@@ -592,7 +595,7 @@ impl Page {
     ///
     /// If slot is out of bounds
     fn get(&self, slot: SlotIndex) -> *mut () {
-        let len = self.allocated.load(Ordering::Acquire);
+        let len = self.allocated.load(Ordering::Acquire) as usize;
         assert!(
             slot.0 < len,
             "out of bounds access `{slot:?}` (maximum slot `{len}`)"
@@ -629,7 +632,7 @@ fn type_assert_failed<T: 'static>(page: &Page) -> ! {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        let len = *self.allocated.get_mut();
+        let len = *self.allocated.get_mut() as usize;
         // SAFETY: We supply the data pointer and the initialized length
         unsafe { (self.slot_vtable.drop_impl)(self.data.as_ptr(), len, &self.memo_types) };
     }

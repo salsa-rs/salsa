@@ -4,7 +4,6 @@ use std::fmt;
 use crate::database::RawDatabase;
 use crate::function::{FunctionIngredientRef, VerifyResult};
 use crate::hash::{FxHashSet, FxIndexSet};
-use crate::sync::Arc;
 use crate::table::Table;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_mut_ptr, transmute_data_ptr};
@@ -122,14 +121,12 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         );
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes>;
+    fn memo_table_types(&self) -> &MemoTableTypes;
 
-    /// Used to register memo types during database initialization.
-    ///
-    /// Once a page clones this `Arc`, the ingredient must keep pointing to the
-    /// same type table for the page's lifetime. `Arc::get_mut` prevents changing
-    /// the shared table, but this reference also permits replacing the `Arc`.
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes>;
+    /// Called after all jars are registered, before allocating any pages.
+    fn initialize_memo_types(&mut self, _types: MemoTableTypes) {
+        unreachable!("this ingredient does not allocate pages")
+    }
 
     fn fmt_index(&self, index: Id, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt_index(self.debug_name(), index, fmt)

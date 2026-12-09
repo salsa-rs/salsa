@@ -16,9 +16,8 @@ use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::{self, MemoIngredientMap};
 use crate::salsa_struct::SalsaStructInDb;
-use crate::sync::Arc;
 use crate::table::Table;
-use crate::table::memo::{MemoSlot, MemoTableTypes};
+use crate::table::memo::{MemoEntryType, MemoSlot, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::QueryEdge;
@@ -183,6 +182,10 @@ impl<'db> FunctionIngredientRef<'db> {
         self.ingredient.memo(zalsa, input)
     }
 
+    pub(crate) fn memo_entry_type(&self) -> MemoEntryType {
+        self.ingredient.memo_entry_type()
+    }
+
     pub(crate) fn sync_table(&self) -> &'db SyncTable {
         self.ingredient.sync_table()
     }
@@ -204,6 +207,8 @@ impl<'db> FunctionIngredientRef<'db> {
 
 pub(crate) trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
+
+    fn memo_entry_type(&self) -> MemoEntryType;
 
     fn sync_table(&self) -> &SyncTable;
 
@@ -368,6 +373,10 @@ impl<C> FunctionIngredient for IngredientImpl<C>
 where
     C: Configuration,
 {
+    fn memo_entry_type(&self) -> MemoEntryType {
+        MemoEntryType::of::<Memo<C>>()
+    }
+
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
         // SAFETY: `self` is borrowed for `'db`, so `deleted_entries` retains every allocation
         // observed in this slot for that lifetime.
@@ -519,11 +528,7 @@ where
         JarKind::TrackedFn
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
-        unreachable!("function does not allocate pages")
-    }
-
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("function does not allocate pages")
     }
 

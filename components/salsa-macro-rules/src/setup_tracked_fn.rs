@@ -424,28 +424,16 @@ macro_rules! setup_tracked_fn {
                     };
 
                     $zalsa::macro_if! { $needs_interner =>
-                        let mut intern_ingredient = <$zalsa::interned::IngredientImpl<$Configuration>>::new(
+                        let intern_ingredient = <$zalsa::interned::IngredientImpl<$Configuration>>::new(
                             first_index.successor(0)
                         );
                     }
 
-                    let intern_ingredient_memo_types = $zalsa::macro_if! {
-                        if $needs_interner {
-                            Some($zalsa::Ingredient::memo_table_types_mut(&mut intern_ingredient))
-                        } else {
-                            None
-                        }
-                    };
-                    // SAFETY: We call with the correct memo types.
-                    let memo_ingredient_indices = unsafe {
-                        $zalsa::NewMemoIngredientIndices::create(
-                            zalsa,
-                            struct_index,
-                            first_index,
-                            $zalsa::function::MemoEntryType::of::<$zalsa::function::Memo<$Configuration>>(),
-                            intern_ingredient_memo_types,
-                        )
-                    };
+                    let memo_ingredient_indices = $zalsa::NewMemoIngredientIndices::create(
+                        zalsa,
+                        struct_index,
+                        first_index,
+                    );
 
                     let fn_ingredient = <$zalsa::function::IngredientImpl<$Configuration>>::new(
                         first_index,

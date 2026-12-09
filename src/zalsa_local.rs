@@ -145,7 +145,7 @@ impl ZalsaLocal {
             zalsa
                 .lookup_ingredient(ingredient)
                 .memo_table_types()
-                .clone()
+                .shared()
         };
 
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,

@@ -230,7 +230,7 @@ impl MemoTableWithTypesMut<'_> {
         let mut entries = unsafe { Box::from_raw(array) };
         let memos = entries
             .iter_mut()
-            .zip(&self.types.types)
+            .zip(self.types.types.iter())
             .enumerate()
             .filter_map(|(index, (entry, type_))| {
                 // SAFETY: The registered type matches and no readers remain.

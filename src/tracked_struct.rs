@@ -21,7 +21,6 @@ use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::{AtomicRevision, OptionalAtomicRevision};
 use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
-use crate::sync::Arc;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
@@ -203,7 +202,7 @@ where
     /// Store freed ids
     free_list: SegQueue<Id>,
 
-    memo_table_types: Arc<MemoTableTypes>,
+    memo_table_types: MemoTableTypes,
 }
 
 /// Defines the identity of a tracked struct.
@@ -483,7 +482,7 @@ where
             ingredient_index: index,
             phantom: PhantomData,
             free_list: Default::default(),
-            memo_table_types: Arc::new(MemoTableTypes::default()),
+            memo_table_types: MemoTableTypes::default(),
         }
     }
 
@@ -1001,12 +1000,12 @@ where
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         &self.memo_table_types
     }
 
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
-        &mut self.memo_table_types
+    fn initialize_memo_types(&mut self, types: MemoTableTypes) {
+        self.memo_table_types.initialize(types);
     }
 
     /// Returns memory usage information about any tracked structs.
