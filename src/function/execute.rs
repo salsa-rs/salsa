@@ -499,6 +499,7 @@ struct DisableLocalCancellationGuard<'a> {
 }
 
 impl<'a> DisableLocalCancellationGuard<'a> {
+    #[inline]
     fn new(zalsa_local: &'a ZalsaLocal) -> Self {
         Self {
             zalsa_local,
@@ -508,6 +509,7 @@ impl<'a> DisableLocalCancellationGuard<'a> {
 }
 
 impl Drop for DisableLocalCancellationGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
         self.zalsa_local
             .set_cancellation_disabled(self.was_disabled);
