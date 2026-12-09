@@ -379,8 +379,7 @@ impl ZalsaLocal {
         key: IdentityHash,
     ) -> (Stamp, Identity, Option<Id>) {
         self.with_active_query_mut(|query| {
-            let identity = Identity::new(key, query.disambiguate(key));
-            let existing_id = query.tracked_struct_ids_mut().reuse(&identity);
+            let (identity, existing_id) = query.tracked_struct_ids_mut().identify(key);
             (query.stamp(), identity, existing_id)
         })
         .expect("cannot create a tracked struct disambiguator outside of a tracked function")

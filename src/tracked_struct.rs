@@ -206,9 +206,8 @@ where
 }
 
 /// Defines the identity of a tracked struct.
-/// This is the key to a hashmap that is (initially)
-/// stored in the [`ActiveQuery`](`crate::active_query::ActiveQuery`)
-/// struct and later moved to the [`Memo`](`crate::function::memo::Memo`).
+/// The active query maps each identity to an ID. The memo retains the
+/// identity and ID pairs to seed the map on the next execution.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Identity {
@@ -265,7 +264,9 @@ pub struct IdentityHash {
     hash: u64,
 }
 
-/// A map from tracked struct [`Identity`] to their final [`Id`].
+/// Assigns disambiguators and maps tracked struct identities to their IDs.
+/// The entry at disambiguator zero also counts occurrences of the same
+/// [`IdentityHash`] in this execution. Only the identity and ID survive a drain.
 #[derive(Default, Debug)]
 pub(crate) struct IdentityMap {
     table: FxHashMap<Identity, TrackedEntry>,
@@ -279,10 +280,15 @@ impl IdentityMap {
         }
     }
 
-    // Mark all tracked structs in the map as created by the current query.
+    /// Keep the previous iteration's active IDs and reserve their disambiguators.
     pub(crate) fn mark_all_active(&mut self, items: impl IntoIterator<Item = (Identity, Id)>) {
         for (key, id) in items {
             self.insert_entry(key, id, true);
+            let first = Identity {
+                disambiguator: Disambiguator(0),
+                ..key
+            };
+            self.table.entry(first).or_default().next_disambiguator += 1;
         }
     }
 
@@ -292,16 +298,61 @@ impl IdentityMap {
     }
 
     fn insert_entry(&mut self, key: Identity, id: Id, active: bool) -> Option<Id> {
+        // Only the first entry has a counter to preserve. Seeding a fresh
+        // frame never needs to preserve a counter.
+        if active
+            && key.disambiguator == Disambiguator(0)
+            && let Some(entry) = self.table.get_mut(&key)
+        {
+            entry.active = true;
+            return entry.id.replace(id);
+        }
         self.table
-            .insert(key, TrackedEntry { id, active })
-            .map(|previous| previous.id)
+            .insert(
+                key,
+                TrackedEntry {
+                    id: Some(id),
+                    active,
+                    next_disambiguator: 0,
+                },
+            )
+            .and_then(|entry| entry.id)
+    }
+
+    /// Reserve the next identity and look up its ID from the previous execution.
+    pub(crate) fn identify(&mut self, key: IdentityHash) -> (Identity, Option<Id>) {
+        use hashbrown::hash_map::RawEntryMut;
+
+        let mut identity = Identity::new(key, Disambiguator(0));
+        let first = match self.table.raw_entry_mut().from_key(&identity) {
+            RawEntryMut::Occupied(entry) => entry.into_mut(),
+            RawEntryMut::Vacant(entry) => {
+                entry.insert(
+                    identity,
+                    TrackedEntry {
+                        next_disambiguator: 1,
+                        ..Default::default()
+                    },
+                );
+                return (identity, None);
+            }
+        };
+        let next = first.next_disambiguator;
+        first.next_disambiguator += 1;
+        if next == 0 {
+            first.active = first.id.is_some();
+            (identity, first.id)
+        } else {
+            identity.disambiguator = Disambiguator(next);
+            (identity, self.reuse(&identity))
+        }
     }
 
     /// Reuses an existing identity if it already exists in the map, marking it as active.
     ///
     /// Returns the existing ID, or `None` if no ID for the given identity exists.
     pub(crate) fn reuse(&mut self, key: &Identity) -> Option<Id> {
-        self.table.get_mut(key).map(|entry| {
+        self.table.get_mut(key).and_then(|entry| {
             entry.active = true;
             entry.id
         })
@@ -312,7 +363,8 @@ impl IdentityMap {
         self.table
             .iter()
             .find(|(identity, entry)| {
-                entry.id == key.key_index() && identity.ingredient_index() == key.ingredient_index()
+                entry.id == Some(key.key_index())
+                    && identity.ingredient_index() == key.ingredient_index()
             })
             .is_some_and(|(_, entry)| entry.active)
     }
@@ -332,10 +384,11 @@ impl IdentityMap {
         let mut active = ThinVec::with_capacity(self.table.len());
 
         for (identity, entry) in self.table.drain() {
+            let Some(id) = entry.id else { continue };
             if entry.active {
-                active.push((identity, entry.id));
+                active.push((identity, id));
             } else {
-                stale.push((identity, entry.id));
+                stale.push((identity, id));
             }
         }
 
@@ -358,10 +411,13 @@ impl IdentityMap {
 }
 
 /// A tracked struct entry stored in an [`IdentityMap`].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct TrackedEntry {
-    /// The current ID of the tracked struct.
-    id: Id,
+    /// The current ID, absent while the first struct is being allocated.
+    id: Option<Id>,
+
+    /// Next disambiguator for this identity hash, stored only in entry zero.
+    next_disambiguator: u32,
 
     /// Whether or not this tracked struct was created by the current query.
     ///
@@ -427,49 +483,6 @@ where
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "persistence", serde(transparent))]
 pub struct Disambiguator(u32);
-
-#[derive(Default, Debug)]
-pub(crate) struct DisambiguatorMap {
-    // we use a non-hasher hashmap here as our key contains its own hash (in a sense)
-    // so we use the raw entry api instead to avoid the overhead of hashing unnecessarily
-    map: hashbrown::HashMap<IdentityHash, Disambiguator, ()>,
-}
-
-impl DisambiguatorMap {
-    pub(crate) fn disambiguate(&mut self, key: IdentityHash) -> Disambiguator {
-        use hashbrown::hash_map::RawEntryMut;
-
-        let entry = self.map.raw_entry_mut().from_hash(key.hash, |k| *k == key);
-        let disambiguator = match entry {
-            RawEntryMut::Occupied(occupied) => occupied.into_mut(),
-            RawEntryMut::Vacant(vacant) => {
-                vacant
-                    .insert_with_hasher(key.hash, key, Disambiguator(0), |k| k.hash)
-                    .1
-            }
-        };
-        let result = *disambiguator;
-        disambiguator.0 += 1;
-        result
-    }
-
-    pub(crate) fn seed<'a>(&mut self, identities: impl Iterator<Item = &'a Identity>) {
-        for identity in identities {
-            self.disambiguate(IdentityHash {
-                ingredient_index: identity.ingredient_index,
-                hash: identity.hash,
-            });
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.map.clear()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-}
 
 impl<C> IngredientImpl<C>
 where
@@ -1186,8 +1199,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disambiguate_map_works() {
-        let mut d = DisambiguatorMap::default();
+    fn disambiguators_are_per_ingredient_and_hash() {
+        let mut d = IdentityMap::default();
         // set up all 4 permutations of differing field values
         let h1 = IdentityHash {
             ingredient_index: IngredientIndex::new(0),
@@ -1205,14 +1218,66 @@ mod tests {
             ingredient_index: IngredientIndex::new(1),
             hash: 1,
         };
-        assert_eq!(d.disambiguate(h1), Disambiguator(0));
-        assert_eq!(d.disambiguate(h1), Disambiguator(1));
-        assert_eq!(d.disambiguate(h2), Disambiguator(0));
-        assert_eq!(d.disambiguate(h2), Disambiguator(1));
-        assert_eq!(d.disambiguate(h3), Disambiguator(0));
-        assert_eq!(d.disambiguate(h3), Disambiguator(1));
-        assert_eq!(d.disambiguate(h4), Disambiguator(0));
-        assert_eq!(d.disambiguate(h4), Disambiguator(1));
+        assert_eq!(d.identify(h1).0.disambiguator, Disambiguator(0));
+        assert_eq!(d.identify(h1).0.disambiguator, Disambiguator(1));
+        assert_eq!(d.identify(h2).0.disambiguator, Disambiguator(0));
+        assert_eq!(d.identify(h2).0.disambiguator, Disambiguator(1));
+        assert_eq!(d.identify(h3).0.disambiguator, Disambiguator(0));
+        assert_eq!(d.identify(h3).0.disambiguator, Disambiguator(1));
+        assert_eq!(d.identify(h4).0.disambiguator, Disambiguator(0));
+        assert_eq!(d.identify(h4).0.disambiguator, Disambiguator(1));
+    }
+
+    #[test]
+    fn iteration_reserves_active_identities_and_reuses_the_next_stale_id() {
+        let hash = IdentityHash {
+            ingredient_index: IngredientIndex::new(0),
+            hash: 17,
+        };
+        let ids = [0, 1, 2, 3].map(|n| {
+            (
+                Identity::new(hash, Disambiguator(n)),
+                Id::from_bits(u64::from(n) + 1),
+            )
+        });
+        let mut map = IdentityMap::default();
+
+        // The previous iteration recreated the first two of four structs. A
+        // hash table drain can return disambiguator one before zero.
+        map.seed(&ids[2..]);
+        map.seed(&ids[..2]);
+        map.mark_all_active([ids[1], ids[0]]);
+        assert_eq!(map.identify(hash), (ids[2].0, Some(ids[2].1)));
+        let (active, stale) = map.drain();
+        assert_eq!(active.len(), 3);
+        assert_eq!(stale, [ids[3]]);
+
+        // A new revision starts at zero. Replacing that ID after a hash
+        // collision must preserve the counter for the next struct.
+        map.seed(&active);
+        assert_eq!(map.identify(hash), (ids[0].0, Some(ids[0].1)));
+        map.insert(ids[0].0, ids[0].1.next_generation().unwrap());
+        assert_eq!(map.identify(hash), (ids[1].0, Some(ids[1].1)));
+    }
+
+    #[test]
+    fn unfinished_tracked_struct_creation_reserves_an_identity_but_publishes_no_id() {
+        let hash = IdentityHash {
+            ingredient_index: IngredientIndex::new(0),
+            hash: 17,
+        };
+        let mut map = IdentityMap::default();
+        // Simulate a caught panic between identifying and storing a new struct.
+        let (zero, _) = map.identify(hash);
+        let (one, _) = map.identify(hash);
+        assert_eq!(one.disambiguator, Disambiguator(1));
+        let id = Id::from_bits(1);
+        map.insert(one, id);
+
+        let (active, stale) = map.drain();
+        assert_eq!(active.as_slice(), &[(one, id)]);
+        assert!(stale.is_empty());
+        assert_eq!(map.identify(hash), (zero, None));
     }
 
     #[test]
