@@ -10,7 +10,7 @@ use memo::MemoTable;
 use rustc_hash::FxHashMap;
 
 use crate::sync::Mutex;
-use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes, MemoTableWithTypesMut};
 use crate::{Id, IngredientIndex, Revision};
 
@@ -19,6 +19,7 @@ pub(crate) mod memo;
 const PAGE_LEN_BITS: usize = 7;
 const PAGE_LEN_MASK: usize = PAGE_LEN - 1;
 const PAGE_LEN: usize = 1 << PAGE_LEN_BITS;
+const _: () = assert!(PAGE_LEN <= u32::MAX as usize);
 const MAX_PAGES: usize = Id::MAX_USIZE / PAGE_LEN;
 
 /// A typed [`Page`] view.
@@ -124,7 +125,7 @@ struct Page {
     ingredient: IngredientIndex,
 
     /// Number of elements of `data` that are initialized.
-    allocated: AtomicUsize,
+    allocated: AtomicU32,
 
     /// The potentially uninitialized data of this page. As we initialize new entries, we increment `allocated`.
     /// This is a box allocated `PageData<SlotType>`
@@ -249,7 +250,7 @@ impl Table {
         let mut page_fills: FxHashMap<IngredientIndex, Vec<usize>> = FxHashMap::default();
 
         for (_, page) in self.pages.iter() {
-            let fill = page.allocated.load(Ordering::Acquire);
+            let fill = page.allocated.load(Ordering::Acquire) as usize;
             if fill > 0 {
                 page_fills.entry(page.ingredient).or_default().push(fill);
             }
@@ -500,7 +501,7 @@ impl Iterator for ErasedSlots<'_> {
                     (
                         PageIndex::new(page_index),
                         page,
-                        0..page.allocated.load(Ordering::Acquire),
+                        0..page.allocated.load(Ordering::Acquire) as usize,
                     )
                 })
             });
@@ -512,14 +513,14 @@ impl Iterator for ErasedSlots<'_> {
 impl<'db, T: Slot> PageView<'db, T> {
     #[inline]
     fn page_data(&self) -> &'db [PageDataEntry<T>] {
-        let len = self.0.allocated.load(Ordering::Acquire);
+        let len = self.0.allocated.load(Ordering::Acquire) as usize;
         // SAFETY: `len` is the initialized length of the page
         unsafe { slice::from_raw_parts(self.0.data.cast::<PageDataEntry<T>>().as_ptr(), len) }
     }
 
     #[inline]
     fn data(&self) -> &'db [T] {
-        let len = self.0.allocated.load(Ordering::Acquire);
+        let len = self.0.allocated.load(Ordering::Acquire) as usize;
         // SAFETY: `len` is the initialized length of the page
         unsafe { slice::from_raw_parts(self.0.data.cast::<T>().as_ptr(), len) }
     }
@@ -535,7 +536,7 @@ impl<'db, T: Slot> PageView<'db, T> {
     where
         V: FnOnce(Id) -> T,
     {
-        let index = self.0.allocated.load(Ordering::Acquire);
+        let index = self.0.allocated.load(Ordering::Acquire) as usize;
         if index >= PAGE_LEN {
             return Err(value);
         }
@@ -555,7 +556,9 @@ impl<'db, T: Slot> PageView<'db, T> {
         let value = unsafe { (*entry.get()).assume_init_ref() };
 
         // Update the length now that we have initialized the value.
-        self.0.allocated.store(index + 1, Ordering::Release);
+        self.0
+            .allocated
+            .store((index + 1) as u32, Ordering::Release);
 
         Ok((id, value))
     }
@@ -581,7 +584,7 @@ impl Page {
             memo_types,
             slot_vtable: SlotVTable::of::<T>(),
             slot_type_id: TypeId::of::<T>(),
-            allocated: AtomicUsize::new(0),
+            allocated: AtomicU32::new(0),
             data: NonNull::from(Box::leak(data)).cast::<()>(),
         }
     }
@@ -592,7 +595,7 @@ impl Page {
     ///
     /// If slot is out of bounds
     fn get(&self, slot: SlotIndex) -> *mut () {
-        let len = self.allocated.load(Ordering::Acquire);
+        let len = self.allocated.load(Ordering::Acquire) as usize;
         assert!(
             slot.0 < len,
             "out of bounds access `{slot:?}` (maximum slot `{len}`)"
@@ -629,7 +632,7 @@ fn type_assert_failed<T: 'static>(page: &Page) -> ! {
 
 impl Drop for Page {
     fn drop(&mut self) {
-        let len = *self.allocated.get_mut();
+        let len = *self.allocated.get_mut() as usize;
         // SAFETY: We supply the data pointer and the initialized length
         unsafe { (self.slot_vtable.drop_impl)(self.data.as_ptr(), len, &self.memo_types) };
     }

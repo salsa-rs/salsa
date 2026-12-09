@@ -29,7 +29,7 @@ pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 ///
 /// A page is a block of slots for one ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
-/// shared list of registered memo types. Insertion, lookup and page destruction use the
+/// shared slice of registered memo types. Insertion, lookup and page destruction use the
 /// page's `Arc`. Slot reuse and memory reporting use the ingredient's `Arc`.
 /// Both must point to the same immutable list for the lifetime of the page.
 #[derive(Default)]
@@ -144,16 +144,17 @@ impl Memo for DummyMemo {
     }
 }
 
-/// The immutable list of memo types shared by a key ingredient and its pages.
+/// A page stores both the pointer and the length of its ingredient's
+/// immutable type list, so memo lookup need not load a separate vector header.
 #[derive(Default)]
 pub struct MemoTableTypes {
-    types: crate::sync::Arc<Vec<MemoEntryType>>,
+    types: crate::sync::Arc<[MemoEntryType]>,
 }
 
 impl MemoTableTypes {
     pub(crate) fn new(types: impl Iterator<Item = MemoEntryType>) -> Self {
         Self {
-            types: crate::sync::Arc::new(types.collect()),
+            types: types.collect(),
         }
     }
 

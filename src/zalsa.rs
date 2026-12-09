@@ -219,7 +219,7 @@ impl Zalsa {
         }
 
         // The function indices for each key are already in memo-slot order.
-        // Build a single immutable list, shared with every page for that key.
+        // Build a single immutable slice, shared with every page for that key.
         for (key, functions) in zalsa.memo_ingredient_indices.iter().enumerate() {
             if functions.is_empty() {
                 continue;
