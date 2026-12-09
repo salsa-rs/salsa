@@ -10,7 +10,7 @@ use crate::ingredient::{Ingredient, Jar};
 use crate::plumbing::SalsaStructInDb;
 use crate::runtime::Runtime;
 use crate::table::Table;
-use crate::table::memo::MemoTableWithTypes;
+use crate::table::memo::{MemoTableTypes, MemoTableWithTypes};
 use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Database, Durability, Id, Revision};
@@ -216,6 +216,22 @@ impl Zalsa {
 
         for jar in jars {
             zalsa.insert_jar(jar);
+        }
+
+        // The function indices for each key are already in memo-slot order.
+        // Build a single immutable list, shared with every page for that key.
+        for (key, functions) in zalsa.memo_ingredient_indices.iter().enumerate() {
+            if functions.is_empty() {
+                continue;
+            }
+            let types = MemoTableTypes::new(functions.iter().map(|&function| {
+                zalsa
+                    .lookup_ingredient(function)
+                    .as_function()
+                    .expect("memo slots belong to function ingredients")
+                    .memo_entry_type()
+            }));
+            zalsa.ingredients_vec[key].initialize_memo_types(types);
         }
 
         zalsa

@@ -9,8 +9,8 @@ use std::slice;
 use memo::MemoTable;
 use rustc_hash::FxHashMap;
 
+use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicUsize, Ordering};
-use crate::sync::{Arc, Mutex};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes, MemoTableWithTypesMut};
 use crate::{Id, IngredientIndex, Revision};
 
@@ -136,7 +136,7 @@ struct Page {
     // FIXME: Move this into SlotVTable once const stable
     slot_type_id: TypeId,
 
-    memo_types: Arc<MemoTableTypes>,
+    memo_types: MemoTableTypes,
 }
 
 // SAFETY: `Page` is `Send` as we make sure to only ever store `Slot` types in it which
@@ -290,7 +290,7 @@ impl Table {
         &mut self,
         page_idx: PageIndex,
         ingredient: IngredientIndex,
-        memo_types: &Arc<MemoTableTypes>,
+        memo_types: &MemoTableTypes,
     ) {
         let page = self.pages.get_mut(page_idx.0);
 
@@ -298,7 +298,7 @@ impl Table {
             Some(page) => {
                 // Initialize the page if was created using `push_uninit_page`.
                 if page.slot_type_id == TypeId::of::<DummySlot>() {
-                    *page = Page::new::<T>(ingredient, memo_types.clone());
+                    *page = Page::new::<T>(ingredient, memo_types.shared());
                 }
 
                 // Ensure the page has the correct type.
@@ -313,7 +313,7 @@ impl Table {
                     self.push_uninit_page();
                 }
 
-                let allocated_idx = self.push_page::<T>(ingredient, memo_types.clone());
+                let allocated_idx = self.push_page::<T>(ingredient, memo_types.shared());
                 assert_eq!(
                     allocated_idx, page_idx,
                     "allocated index does not match requested index"
@@ -327,7 +327,7 @@ impl Table {
     pub(crate) fn push_page<T: Slot>(
         &self,
         ingredient: IngredientIndex,
-        memo_types: Arc<MemoTableTypes>,
+        memo_types: MemoTableTypes,
     ) -> PageIndex {
         PageIndex::new(self.pages.push(Page::new::<T>(ingredient, memo_types)))
     }
@@ -340,7 +340,7 @@ impl Table {
         // that were not serialized should be negligible.
         PageIndex::new(self.pages.push(Page::new::<DummySlot>(
             IngredientIndex::new(0),
-            Arc::new(MemoTableTypes::default()),
+            MemoTableTypes::default(),
         )))
     }
 
@@ -442,7 +442,7 @@ impl Table {
     pub(crate) fn fetch_or_push_page<T: Slot>(
         &self,
         ingredient: IngredientIndex,
-        memo_types: impl FnOnce() -> Arc<MemoTableTypes>,
+        memo_types: impl FnOnce() -> MemoTableTypes,
     ) -> PageIndex {
         if let Some(page) = self.take_non_full_page(ingredient) {
             return page;
@@ -563,7 +563,7 @@ impl<'db, T: Slot> PageView<'db, T> {
 
 impl Page {
     #[inline]
-    fn new<T: Slot>(ingredient: IngredientIndex, memo_types: Arc<MemoTableTypes>) -> Self {
+    fn new<T: Slot>(ingredient: IngredientIndex, memo_types: MemoTableTypes) -> Self {
         #[cfg(not(feature = "shuttle"))]
         let data: Box<PageData<T>> =
             Box::new([const { UnsafeCell::new(MaybeUninit::uninit()) }; PAGE_LEN]);

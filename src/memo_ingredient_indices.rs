@@ -1,5 +1,3 @@
-use crate::sync::Arc;
-use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::{Id, IngredientIndex};
 
@@ -49,34 +47,19 @@ impl IngredientIndices {
 }
 
 pub trait NewMemoIngredientIndices {
-    /// # Safety
-    ///
-    /// The memo types must be correct.
-    unsafe fn create(
+    fn create(
         zalsa: &mut Zalsa,
         struct_indices: IngredientIndices,
         ingredient: IngredientIndex,
-        memo_type: MemoEntryType,
-        intern_ingredient_memo_types: Option<&mut Arc<MemoTableTypes>>,
     ) -> Self;
 }
 
 impl NewMemoIngredientIndices for MemoIngredientIndices {
-    /// # Safety
-    ///
-    /// The memo types must be correct.
-    unsafe fn create(
+    fn create(
         zalsa: &mut Zalsa,
         struct_indices: IngredientIndices,
         ingredient: IngredientIndex,
-        memo_type: MemoEntryType,
-        _intern_ingredient_memo_types: Option<&mut Arc<MemoTableTypes>>,
     ) -> Self {
-        debug_assert!(
-            _intern_ingredient_memo_types.is_none(),
-            "intern ingredient can only have a singleton memo ingredient"
-        );
-
         let Some(&last) = struct_indices.indices.last() else {
             unreachable!("Attempting to construct struct memo mapping for non tracked function?")
         };
@@ -91,12 +74,6 @@ impl NewMemoIngredientIndices for MemoIngredientIndices {
             let memo_ingredient_index =
                 zalsa.next_memo_ingredient_index(struct_ingredient, ingredient);
             indices[struct_ingredient.as_u32() as usize] = memo_ingredient_index;
-
-            let (struct_ingredient, _) = zalsa.lookup_ingredient_mut(struct_ingredient);
-            let memo_types = Arc::get_mut(struct_ingredient.memo_table_types_mut())
-                .expect("memo tables are not shared until database initialization is complete");
-
-            memo_types.set(memo_ingredient_index, memo_type);
         }
 
         MemoIngredientIndices {
@@ -154,27 +131,12 @@ impl MemoIngredientMap for MemoIngredientSingletonIndex {
 
 impl NewMemoIngredientIndices for MemoIngredientSingletonIndex {
     #[inline]
-    unsafe fn create(
-        zalsa: &mut Zalsa,
-        indices: IngredientIndices,
-        ingredient: IngredientIndex,
-        memo_type: MemoEntryType,
-        intern_ingredient_memo_types: Option<&mut Arc<MemoTableTypes>>,
-    ) -> Self {
+    fn create(zalsa: &mut Zalsa, indices: IngredientIndices, ingredient: IngredientIndex) -> Self {
         let &[struct_ingredient] = &*indices.indices else {
             unreachable!("Attempting to construct struct memo mapping from enum?")
         };
 
         let memo_ingredient_index = zalsa.next_memo_ingredient_index(struct_ingredient, ingredient);
-        let memo_types = intern_ingredient_memo_types.unwrap_or_else(|| {
-            let (struct_ingredient, _) = zalsa.lookup_ingredient_mut(struct_ingredient);
-            struct_ingredient.memo_table_types_mut()
-        });
-
-        Arc::get_mut(memo_types)
-            .expect("memo tables are not shared until database initialization is complete")
-            .set(memo_ingredient_index, memo_type);
-
         Self(memo_ingredient_index)
     }
 }

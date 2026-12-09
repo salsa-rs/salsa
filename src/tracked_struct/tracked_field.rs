@@ -3,7 +3,6 @@ use std::marker::PhantomData;
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
-use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::tracked_struct::{Configuration, Value};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
@@ -111,11 +110,7 @@ where
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
-        unreachable!("tracked field does not allocate pages")
-    }
-
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("tracked field does not allocate pages")
     }
 
