@@ -265,8 +265,15 @@ pub struct IdentityHash {
 }
 
 /// Assigns disambiguators and maps tracked struct identities to their IDs.
-/// The entry at disambiguator zero also counts occurrences of the same
-/// [`IdentityHash`] in this execution. Only the identity and ID survive a drain.
+///
+/// When a query creates a tracked struct, Salsa hashes its identity fields.
+/// The first struct with a given [`IdentityHash`] gets disambiguator 0, the
+/// next gets 1, and so on. The entry for disambiguator 0 holds the counter.
+///
+/// When the query runs again in a new revision, Salsa seeds the map with the
+/// previous identities and IDs. The counters start at 0, so if the query
+/// recreates the structs with a given identity hash in the same relative
+/// order, each gets the same disambiguator as before.
 #[derive(Default, Debug)]
 pub(crate) struct IdentityMap {
     table: FxHashMap<Identity, TrackedEntry>,
