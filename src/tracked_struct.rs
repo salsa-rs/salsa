@@ -283,14 +283,21 @@ impl IdentityMap {
     /// Seeds the identity map with the IDs from a previous revision.
     pub(crate) fn seed(&mut self, source: &[(Identity, Id)]) {
         for &(key, id) in source {
-            self.insert_entry(key, id, false);
+            self.table.insert(
+                key,
+                TrackedEntry {
+                    id: Some(id),
+                    active: false,
+                    next_disambiguator: 0,
+                },
+            );
         }
     }
 
     /// Keep the previous iteration's active IDs and reserve their disambiguators.
     pub(crate) fn mark_all_active(&mut self, items: impl IntoIterator<Item = (Identity, Id)>) {
         for (key, id) in items {
-            self.insert_entry(key, id, true);
+            self.insert(key, id);
             let first = Identity {
                 disambiguator: Disambiguator(0),
                 ..key
@@ -299,16 +306,12 @@ impl IdentityMap {
         }
     }
 
-    /// Insert a tracked struct identity into the map with the given ID.
+    /// Record the ID of an active tracked struct.
+    #[inline]
     pub(crate) fn insert(&mut self, key: Identity, id: Id) -> Option<Id> {
-        self.insert_entry(key, id, true)
-    }
-
-    fn insert_entry(&mut self, key: Identity, id: Id, active: bool) -> Option<Id> {
-        // Only the first entry has a counter to preserve. Seeding a fresh
-        // frame never needs to preserve a counter.
-        if active
-            && key.disambiguator == Disambiguator(0)
+        // `identify` reserves disambiguators before we have an ID to store.
+        // Update entry zero in place to keep its `next_disambiguator`.
+        if key.disambiguator == Disambiguator(0)
             && let Some(entry) = self.table.get_mut(&key)
         {
             entry.active = true;
@@ -319,7 +322,7 @@ impl IdentityMap {
                 key,
                 TrackedEntry {
                     id: Some(id),
-                    active,
+                    active: true,
                     next_disambiguator: 0,
                 },
             )
