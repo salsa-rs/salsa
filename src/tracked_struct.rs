@@ -307,19 +307,9 @@ impl IdentityMap {
         }
     }
 
-    /// Store an allocated or updated ID in its reserved entry. Nested
-    /// creations may have grown the table, so look up the identity again.
-    #[inline]
-    pub(crate) fn set_id(&mut self, identity: Identity, id: Id) {
-        self.table
-            .get_mut(&identity)
-            .expect("identity was reserved when creating this tracked struct")
-            .id = Some(id);
-    }
-
     /// Reserve the next identity and look up its ID from the previous execution.
     #[inline]
-    pub(crate) fn identify(&mut self, key: IdentityHash) -> (Identity, Option<Id>) {
+    fn identify(&mut self, key: IdentityHash) -> (Identity, Option<Id>) {
         let mut identity = Identity::new(key, Disambiguator(0));
         let mut entry = self.table.entry_ref(&identity).or_default();
         let next = entry.next_disambiguator;
@@ -382,6 +372,52 @@ impl IdentityMap {
 
     pub(crate) fn clear(&mut self) {
         self.table.clear()
+    }
+}
+
+/// A tracked struct identity reserved in the active query. Updating or allocating
+/// the struct can run user code, so the entry holds no borrow of the query stack.
+/// Dropping it keeps the previous ID, if any, and leaves the disambiguator reserved.
+#[must_use]
+struct TrackedStructEntry {
+    identity: Identity,
+    existing_id: Option<Id>,
+    #[cfg(debug_assertions)]
+    query_key: DatabaseKeyIndex,
+}
+
+impl ZalsaLocal {
+    #[track_caller]
+    fn identify_tracked_struct(&self, key: IdentityHash) -> (Stamp, TrackedStructEntry) {
+        self.with_tracked_struct_ids(|ids, _query_key| {
+            let (identity, existing_id) = ids.identify(key);
+            TrackedStructEntry {
+                identity,
+                existing_id,
+                #[cfg(debug_assertions)]
+                query_key: _query_key,
+            }
+        })
+        .expect("cannot create a tracked struct disambiguator outside of a tracked function")
+    }
+}
+
+impl TrackedStructEntry {
+    /// Record a new or replacement ID in the query that reserved the identity.
+    #[inline]
+    #[track_caller]
+    fn insert(self, zalsa_local: &ZalsaLocal, id: Id) {
+        zalsa_local
+            .with_tracked_struct_ids(|ids, _query_key| {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(_query_key, self.query_key);
+                // Nested creations may have grown the table since reservation.
+                ids.table
+                    .get_mut(&self.identity)
+                    .expect("identity was reserved when creating this tracked struct")
+                    .id = Some(id);
+            })
+            .expect("cannot store a tracked struct ID outside of a tracked function");
     }
 }
 
@@ -490,7 +526,7 @@ where
 
         let (current_deps, entry) = zalsa_local.identify_tracked_struct(identity_hash);
 
-        if let Some(id) = entry.existing_id() {
+        if let Some(id) = entry.existing_id {
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
                 id = self.database_key_index(id)
@@ -1178,14 +1214,14 @@ mod tests {
                 let identity = Identity::new(key, Disambiguator(n));
                 let id = Id::from_bits(expected.len() as u64 + 1);
                 assert_eq!(map.identify(key), (identity, None));
-                map.set_id(identity, id);
                 expected.push((key, identity, id));
             }
         }
 
-        let (active, stale) = map.drain();
-        assert!(stale.is_empty());
-        map.seed(&active);
+        let mut map = IdentityMap::default();
+        for &(_, identity, id) in &expected {
+            map.seed(&[(identity, id)]);
+        }
         for (key, identity, id) in expected {
             assert_eq!(map.identify(key), (identity, Some(id)));
         }
@@ -1215,35 +1251,45 @@ mod tests {
         assert_eq!(active.len(), 3);
         assert_eq!(stale, [ids[3]]);
 
-        // A new revision starts at zero. Replacing that ID after a hash
-        // collision must preserve the counter for the next struct.
+        // A new revision starts at zero.
         map.seed(&active);
         assert_eq!(map.identify(hash), (ids[0].0, Some(ids[0].1)));
-        map.set_id(ids[0].0, ids[0].1.next_generation().unwrap());
         assert_eq!(map.identify(hash), (ids[1].0, Some(ids[1].1)));
     }
 
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn tracked_struct_entries_can_be_dropped_or_finish_out_of_order() {
-        let local = ZalsaLocal::new();
+        let zalsa_local = ZalsaLocal::new();
         let hash = IdentityHash {
             ingredient_index: IngredientIndex::new(0),
             hash: 17,
         };
-        let frame = local.push_query(DatabaseKeyIndex::new(
+        let frame = zalsa_local.push_query(DatabaseKeyIndex::new(
             IngredientIndex::new(1),
             Id::from_bits(1),
         ));
-        // Abandon the first reservation. It still takes disambiguator zero.
-        let _ = local.identify_tracked_struct(hash);
+        let old = Id::from_bits(1);
+        frame.seed_tracked_struct_ids(&[(Identity::new(hash, Disambiguator(0)), old)]);
+        let (_, first) = zalsa_local.identify_tracked_struct(hash);
+        assert_eq!(first.existing_id, Some(old));
+        let replacement = old.next_generation().unwrap();
+        first.insert(&zalsa_local, replacement);
+
+        // Replacing ID zero must preserve the counter. Abandon reservation one.
+        let _ = zalsa_local.identify_tracked_struct(hash);
 
         // Nested creations can grow the table before an outer one finishes.
-        let entries: Vec<_> = (1..32)
-            .map(|i| (local.identify_tracked_struct(hash).1, Id::from_bits(i)))
+        let entries: Vec<_> = (2..32)
+            .map(|i| {
+                (
+                    zalsa_local.identify_tracked_struct(hash).1,
+                    Id::from_bits(i),
+                )
+            })
             .collect();
         for (entry, id) in entries.into_iter().rev() {
-            entry.insert(&local, id);
+            entry.insert(&zalsa_local, id);
         }
 
         let completed = frame.pop(Default::default());
@@ -1251,7 +1297,11 @@ mod tests {
         let ids = completed.revisions.tracked_struct_ids();
         assert_eq!(ids.len(), 31);
         for &(identity, id) in ids {
-            assert_eq!(u64::from(identity.disambiguator.0), id.as_bits());
+            match identity.disambiguator.0 {
+                0 => assert_eq!(id, replacement),
+                1 => panic!("abandoned identity was published"),
+                n => assert_eq!(u64::from(n), id.as_bits()),
+            }
         }
     }
 }
