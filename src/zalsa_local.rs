@@ -26,7 +26,7 @@ use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::table::{PageIndex, Slot, Table};
-use crate::tracked_struct::{Identity, IdentityHash};
+use crate::tracked_struct::{Identity, IdentityMap};
 use crate::zalsa::{IngredientIndex, Zalsa};
 use crate::{Cancelled, Id, Revision};
 
@@ -372,26 +372,17 @@ impl ZalsaLocal {
         self.with_active_query_mut(|query| query.add_untracked_read(current_revision));
     }
 
-    /// Assign the new tracked struct an identity and look for an ID from the previous execution.
-    #[track_caller]
-    pub(crate) fn identify_tracked_struct(
+    /// Temporarily borrow the tracked identities of the active query.
+    #[inline]
+    pub(crate) fn with_tracked_struct_ids<R>(
         &self,
-        key: IdentityHash,
-    ) -> (Stamp, Identity, Option<Id>) {
+        f: impl UnwindSafe + FnOnce(&mut IdentityMap, DatabaseKeyIndex) -> R,
+    ) -> Option<(Stamp, R)> {
         self.with_active_query_mut(|query| {
-            let identity = Identity::new(key, query.disambiguate(key));
-            let existing_id = query.tracked_struct_ids_mut().reuse(&identity);
-            (query.stamp(), identity, existing_id)
+            let key = query.database_key_index;
+            let value = f(query.tracked_struct_ids_mut(), key);
+            (query.stamp(), value)
         })
-        .expect("cannot create a tracked struct disambiguator outside of a tracked function")
-    }
-
-    #[track_caller]
-    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id) {
-        self.with_active_query_mut(|query| {
-            query.tracked_struct_ids_mut().insert(identity, id);
-        })
-        .expect("cannot store a tracked struct ID outside of a tracked function");
     }
 
     #[inline]
