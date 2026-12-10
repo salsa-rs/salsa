@@ -372,25 +372,20 @@ impl ZalsaLocal {
         self.with_active_query_mut(|query| query.add_untracked_read(current_revision));
     }
 
-    /// Assign the new tracked struct an identity and look for an ID from the previous execution.
+    /// Reserve an identity in the active query and look up its previous ID.
     #[track_caller]
-    pub(crate) fn identify_tracked_struct(
-        &self,
-        key: IdentityHash,
-    ) -> (Stamp, Identity, Option<Id>) {
+    pub(crate) fn identify_tracked_struct(&self, key: IdentityHash) -> (Stamp, TrackedStructEntry) {
         self.with_active_query_mut(|query| {
             let (identity, existing_id) = query.tracked_struct_ids_mut().identify(key);
-            (query.stamp(), identity, existing_id)
+            let entry = TrackedStructEntry {
+                identity,
+                existing_id,
+                #[cfg(debug_assertions)]
+                query_key: query.database_key_index,
+            };
+            (query.stamp(), entry)
         })
         .expect("cannot create a tracked struct disambiguator outside of a tracked function")
-    }
-
-    #[track_caller]
-    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id) {
-        self.with_active_query_mut(|query| {
-            query.tracked_struct_ids_mut().insert(identity, id);
-        })
-        .expect("cannot store a tracked struct ID outside of a tracked function");
     }
 
     #[inline]
@@ -429,6 +424,37 @@ impl ZalsaLocal {
 //   inconsistent state
 // - neither can `query_stack` as we require the closures accessing it to be `UnwindSafe`
 impl std::panic::RefUnwindSafe for ZalsaLocal {}
+
+/// A tracked struct identity reserved in the active query. Updating or allocating
+/// the struct can run user code, so the entry holds no borrow of the query stack.
+/// Dropping it keeps the previous ID, if any, and leaves the disambiguator reserved.
+#[must_use]
+pub(crate) struct TrackedStructEntry {
+    identity: Identity,
+    existing_id: Option<Id>,
+    #[cfg(debug_assertions)]
+    query_key: DatabaseKeyIndex,
+}
+
+impl TrackedStructEntry {
+    /// Lookup has already marked this ID active if it exists.
+    pub(crate) fn existing_id(&self) -> Option<Id> {
+        self.existing_id
+    }
+
+    /// Record a new or replacement ID in the query that reserved the identity.
+    #[inline]
+    #[track_caller]
+    pub(crate) fn insert(self, local: &ZalsaLocal, id: Id) {
+        local
+            .with_active_query_mut(|query| {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(query.database_key_index, self.query_key);
+                query.tracked_struct_ids_mut().set_id(self.identity, id);
+            })
+            .expect("cannot store a tracked struct ID outside of a tracked function");
+    }
+}
 
 /// Summarizes "all the inputs that a query used" and "all the outputs it has written to".
 #[derive(Debug)]

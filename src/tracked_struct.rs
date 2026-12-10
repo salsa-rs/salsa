@@ -297,7 +297,9 @@ impl IdentityMap {
     /// Keep the previous iteration's active IDs and reserve their disambiguators.
     pub(crate) fn mark_all_active(&mut self, items: impl IntoIterator<Item = (Identity, Id)>) {
         for (key, id) in items {
-            self.insert(key, id);
+            let entry = self.table.entry(key).or_default();
+            entry.id = Some(id);
+            entry.active = true;
             let first = Identity {
                 disambiguator: Disambiguator(0),
                 ..key
@@ -306,66 +308,30 @@ impl IdentityMap {
         }
     }
 
-    /// Record the ID of an active tracked struct.
+    /// Store an allocated or updated ID in its reserved entry. Nested
+    /// creations may have grown the table, so look up the identity again.
     #[inline]
-    pub(crate) fn insert(&mut self, key: Identity, id: Id) -> Option<Id> {
-        // `identify` reserves disambiguators before we have an ID to store.
-        // Update entry zero in place to keep its `next_disambiguator`.
-        if key.disambiguator == Disambiguator(0)
-            && let Some(entry) = self.table.get_mut(&key)
-        {
-            entry.active = true;
-            return entry.id.replace(id);
-        }
+    pub(crate) fn set_id(&mut self, identity: Identity, id: Id) {
         self.table
-            .insert(
-                key,
-                TrackedEntry {
-                    id: Some(id),
-                    active: true,
-                    next_disambiguator: 0,
-                },
-            )
-            .and_then(|entry| entry.id)
+            .get_mut(&identity)
+            .expect("identity was reserved when creating this tracked struct")
+            .id = Some(id);
     }
 
     /// Reserve the next identity and look up its ID from the previous execution.
+    #[inline]
     pub(crate) fn identify(&mut self, key: IdentityHash) -> (Identity, Option<Id>) {
-        use hashbrown::hash_map::RawEntryMut;
-
         let mut identity = Identity::new(key, Disambiguator(0));
-        let first = match self.table.raw_entry_mut().from_key(&identity) {
-            RawEntryMut::Occupied(entry) => entry.into_mut(),
-            RawEntryMut::Vacant(entry) => {
-                entry.insert(
-                    identity,
-                    TrackedEntry {
-                        next_disambiguator: 1,
-                        ..Default::default()
-                    },
-                );
-                return (identity, None);
-            }
-        };
-        let next = first.next_disambiguator;
-        first.next_disambiguator += 1;
-        if next == 0 {
-            first.active = first.id.is_some();
-            (identity, first.id)
-        } else {
+        let mut entry = self.table.entry_ref(&identity).or_default();
+        let next = entry.next_disambiguator;
+        entry.next_disambiguator += 1;
+        if next != 0 {
             identity.disambiguator = Disambiguator(next);
-            (identity, self.reuse(&identity))
+            entry = self.table.entry_ref(&identity).or_default();
         }
-    }
-
-    /// Reuses an existing identity if it already exists in the map, marking it as active.
-    ///
-    /// Returns the existing ID, or `None` if no ID for the given identity exists.
-    pub(crate) fn reuse(&mut self, key: &Identity) -> Option<Id> {
-        self.table.get_mut(key).and_then(|entry| {
-            entry.active = true;
-            entry.id
-        })
+        debug_assert!(!entry.active, "identity {identity:?} already reserved");
+        entry.active = true;
+        (identity, entry.id)
     }
 
     /// Returns `true` if the given tracked struct key was created in the current query execution.
@@ -423,17 +389,15 @@ impl IdentityMap {
 /// A tracked struct entry stored in an [`IdentityMap`].
 #[derive(Debug, Default)]
 struct TrackedEntry {
-    /// The current ID, absent while the first struct is being allocated.
+    /// The ID to reuse or the newly allocated ID. A reserved identity can
+    /// lack an ID, for example while allocating the struct or after a panic.
     id: Option<Id>,
 
     /// Next disambiguator for this identity hash, stored only in entry zero.
     next_disambiguator: u32,
 
-    /// Whether or not this tracked struct was created by the current query.
-    ///
-    /// Entries where `active` is `false` represent tracked structs that were created
-    /// by a previous execution of the query, but not in the current one, and hence can
-    /// be collected.
+    /// Whether the query reserved this identity or kept it from an earlier
+    /// iteration. Only active entries with an ID become outputs.
     active: bool,
 }
 
@@ -525,29 +489,23 @@ where
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
-        let (current_deps, identity, existing_id) =
-            zalsa_local.identify_tracked_struct(identity_hash);
+        let (current_deps, entry) = zalsa_local.identify_tracked_struct(identity_hash);
 
-        if let Some(id) = existing_id {
-            // The struct already exists in the intern map.
+        if let Some(id) = entry.existing_id() {
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
                 id = self.database_key_index(id)
             );
 
-            // SAFETY: The `id` was present in the interned map, so the value must be initialized.
+            // SAFETY: The `id` was present in the identity map, so the value must be initialized.
             let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
 
             fields = match update_result {
-                // Overwrite the previous ID if we are reusing the old slot with new fields.
                 Ok(updated_id) if updated_id != id => {
-                    zalsa_local.store_tracked_struct_id(identity, updated_id);
+                    entry.insert(zalsa_local, updated_id);
                     return FromId::from_id(updated_id);
                 }
-
-                // The id has not changed.
                 Ok(id) => return FromId::from_id(id),
-
                 // Failed to perform the update, we are forced to allocate a new slot.
                 Err(fields) => fields,
             };
@@ -560,7 +518,7 @@ where
             "Allocated new tracked struct {key:?}",
             key = self.database_key_index(id)
         );
-        zalsa_local.store_tracked_struct_id(identity, id);
+        entry.insert(zalsa_local, id);
         FromId::from_id(id)
     }
 
@@ -1228,14 +1186,23 @@ mod tests {
             ingredient_index: IngredientIndex::new(1),
             hash: 1,
         };
-        assert_eq!(d.identify(h1).0.disambiguator, Disambiguator(0));
-        assert_eq!(d.identify(h1).0.disambiguator, Disambiguator(1));
-        assert_eq!(d.identify(h2).0.disambiguator, Disambiguator(0));
-        assert_eq!(d.identify(h2).0.disambiguator, Disambiguator(1));
-        assert_eq!(d.identify(h3).0.disambiguator, Disambiguator(0));
-        assert_eq!(d.identify(h3).0.disambiguator, Disambiguator(1));
-        assert_eq!(d.identify(h4).0.disambiguator, Disambiguator(0));
-        assert_eq!(d.identify(h4).0.disambiguator, Disambiguator(1));
+        let mut expected = Vec::new();
+        for n in 0..2 {
+            for key in [h1, h2, h3, h4] {
+                let identity = Identity::new(key, Disambiguator(n));
+                let id = Id::from_bits(expected.len() as u64 + 1);
+                assert_eq!(d.identify(key), (identity, None));
+                d.set_id(identity, id);
+                expected.push((key, identity, id));
+            }
+        }
+
+        let (active, stale) = d.drain();
+        assert!(stale.is_empty());
+        d.seed(&active);
+        for (key, identity, id) in expected {
+            assert_eq!(d.identify(key), (identity, Some(id)));
+        }
     }
 
     #[test]
@@ -1266,8 +1233,36 @@ mod tests {
         // collision must preserve the counter for the next struct.
         map.seed(&active);
         assert_eq!(map.identify(hash), (ids[0].0, Some(ids[0].1)));
-        map.insert(ids[0].0, ids[0].1.next_generation().unwrap());
+        map.set_id(ids[0].0, ids[0].1.next_generation().unwrap());
         assert_eq!(map.identify(hash), (ids[1].0, Some(ids[1].1)));
+    }
+
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn tracked_struct_entries_can_finish_out_of_order() {
+        let local = ZalsaLocal::new();
+        let hash = IdentityHash {
+            ingredient_index: IngredientIndex::new(0),
+            hash: 17,
+        };
+        let frame = local.push_query(DatabaseKeyIndex::new(
+            IngredientIndex::new(1),
+            Id::from_bits(1),
+        ));
+        // Nested creations can grow the table before an outer one finishes.
+        let entries: Vec<_> = (0..32)
+            .map(|_| local.identify_tracked_struct(hash).1)
+            .collect();
+        for (i, entry) in entries.into_iter().enumerate().rev() {
+            entry.insert(&local, Id::from_bits(i as u64 + 1));
+        }
+
+        let completed = frame.pop(Default::default());
+        let ids = completed.revisions.tracked_struct_ids();
+        assert_eq!(ids.len(), 32);
+        for &(identity, id) in ids {
+            assert_eq!(id, Id::from_bits(u64::from(identity.disambiguator.0) + 1));
+        }
     }
 
     #[test]
@@ -1282,78 +1277,12 @@ mod tests {
         let (one, _) = map.identify(hash);
         assert_eq!(one.disambiguator, Disambiguator(1));
         let id = Id::from_bits(1);
-        map.insert(one, id);
+        map.set_id(one, id);
 
         let (active, stale) = map.drain();
         assert_eq!(active.as_slice(), &[(one, id)]);
         assert!(stale.is_empty());
         assert_eq!(map.identify(hash), (zero, None));
-    }
-
-    #[test]
-    fn identity_map_works() {
-        let mut d = IdentityMap::default();
-        // set up all 8 permutations of differing field values
-        let i1 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-            disambiguator: Disambiguator(0),
-        };
-        let i2 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-            disambiguator: Disambiguator(0),
-        };
-        let i3 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-            disambiguator: Disambiguator(0),
-        };
-        let i4 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-            disambiguator: Disambiguator(0),
-        };
-        let i5 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-            disambiguator: Disambiguator(1),
-        };
-        let i6 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-            disambiguator: Disambiguator(1),
-        };
-        let i7 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-            disambiguator: Disambiguator(1),
-        };
-        let i8 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-            disambiguator: Disambiguator(1),
-        };
-        // SAFETY: We don't use the IDs within salsa internals so this is fine
-        unsafe {
-            assert_eq!(d.insert(i1, Id::from_index(0)), None);
-            assert_eq!(d.insert(i2, Id::from_index(1)), None);
-            assert_eq!(d.insert(i3, Id::from_index(2)), None);
-            assert_eq!(d.insert(i4, Id::from_index(3)), None);
-            assert_eq!(d.insert(i5, Id::from_index(4)), None);
-            assert_eq!(d.insert(i6, Id::from_index(5)), None);
-            assert_eq!(d.insert(i7, Id::from_index(6)), None);
-            assert_eq!(d.insert(i8, Id::from_index(7)), None);
-
-            assert_eq!(d.reuse(&i1), Some(Id::from_index(0)));
-            assert_eq!(d.reuse(&i2), Some(Id::from_index(1)));
-            assert_eq!(d.reuse(&i3), Some(Id::from_index(2)));
-            assert_eq!(d.reuse(&i4), Some(Id::from_index(3)));
-            assert_eq!(d.reuse(&i5), Some(Id::from_index(4)));
-            assert_eq!(d.reuse(&i6), Some(Id::from_index(5)));
-            assert_eq!(d.reuse(&i7), Some(Id::from_index(6)));
-            assert_eq!(d.reuse(&i8), Some(Id::from_index(7)));
-        };
     }
 }
 
