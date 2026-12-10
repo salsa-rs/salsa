@@ -78,8 +78,7 @@ impl ActiveQuery {
 
         // Mark all tracked structs from the previous iteration as active and reserve
         // their identities so that newly created structs receive later disambiguators.
-        self.tracked_struct_ids
-            .mark_all_active(active_tracked_ids.iter().copied());
+        self.tracked_struct_ids.mark_all_active(active_tracked_ids);
     }
 
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {

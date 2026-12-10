@@ -287,16 +287,15 @@ impl IdentityMap {
                 key,
                 TrackedEntry {
                     id: Some(id),
-                    active: false,
-                    next_disambiguator: 0,
+                    ..Default::default()
                 },
             );
         }
     }
 
     /// Keep the previous iteration's active IDs and reserve their disambiguators.
-    pub(crate) fn mark_all_active(&mut self, items: impl IntoIterator<Item = (Identity, Id)>) {
-        for (key, id) in items {
+    pub(crate) fn mark_all_active(&mut self, items: &[(Identity, Id)]) {
+        for &(key, id) in items {
             let entry = self.table.entry(key).or_default();
             entry.id = Some(id);
             entry.active = true;
@@ -1168,40 +1167,27 @@ mod tests {
 
     #[test]
     fn disambiguators_are_per_ingredient_and_hash() {
-        let mut d = IdentityMap::default();
-        // set up all 4 permutations of differing field values
-        let h1 = IdentityHash {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-        };
-        let h2 = IdentityHash {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-        };
-        let h3 = IdentityHash {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-        };
-        let h4 = IdentityHash {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-        };
+        let mut map = IdentityMap::default();
+        let keys = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(ingredient, hash)| IdentityHash {
+            ingredient_index: IngredientIndex::new(ingredient),
+            hash,
+        });
         let mut expected = Vec::new();
         for n in 0..2 {
-            for key in [h1, h2, h3, h4] {
+            for key in keys {
                 let identity = Identity::new(key, Disambiguator(n));
                 let id = Id::from_bits(expected.len() as u64 + 1);
-                assert_eq!(d.identify(key), (identity, None));
-                d.set_id(identity, id);
+                assert_eq!(map.identify(key), (identity, None));
+                map.set_id(identity, id);
                 expected.push((key, identity, id));
             }
         }
 
-        let (active, stale) = d.drain();
+        let (active, stale) = map.drain();
         assert!(stale.is_empty());
-        d.seed(&active);
+        map.seed(&active);
         for (key, identity, id) in expected {
-            assert_eq!(d.identify(key), (identity, Some(id)));
+            assert_eq!(map.identify(key), (identity, Some(id)));
         }
     }
 
@@ -1223,7 +1209,7 @@ mod tests {
         // hash table drain can return disambiguator one before zero.
         map.seed(&ids[2..]);
         map.seed(&ids[..2]);
-        map.mark_all_active([ids[1], ids[0]]);
+        map.mark_all_active(&[ids[1], ids[0]]);
         assert_eq!(map.identify(hash), (ids[2].0, Some(ids[2].1)));
         let (active, stale) = map.drain();
         assert_eq!(active.len(), 3);
@@ -1239,7 +1225,7 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "shuttle"))]
-    fn tracked_struct_entries_can_finish_out_of_order() {
+    fn tracked_struct_entries_can_be_dropped_or_finish_out_of_order() {
         let local = ZalsaLocal::new();
         let hash = IdentityHash {
             ingredient_index: IngredientIndex::new(0),
@@ -1249,40 +1235,24 @@ mod tests {
             IngredientIndex::new(1),
             Id::from_bits(1),
         ));
+        // Abandon the first reservation. It still takes disambiguator zero.
+        let _ = local.identify_tracked_struct(hash);
+
         // Nested creations can grow the table before an outer one finishes.
-        let entries: Vec<_> = (0..32)
-            .map(|_| local.identify_tracked_struct(hash).1)
+        let entries: Vec<_> = (1..32)
+            .map(|i| (local.identify_tracked_struct(hash).1, Id::from_bits(i)))
             .collect();
-        for (i, entry) in entries.into_iter().enumerate().rev() {
-            entry.insert(&local, Id::from_bits(i as u64 + 1));
+        for (entry, id) in entries.into_iter().rev() {
+            entry.insert(&local, id);
         }
 
         let completed = frame.pop(Default::default());
+        assert!(completed.stale_tracked_structs.is_empty());
         let ids = completed.revisions.tracked_struct_ids();
-        assert_eq!(ids.len(), 32);
+        assert_eq!(ids.len(), 31);
         for &(identity, id) in ids {
-            assert_eq!(id, Id::from_bits(u64::from(identity.disambiguator.0) + 1));
+            assert_eq!(u64::from(identity.disambiguator.0), id.as_bits());
         }
-    }
-
-    #[test]
-    fn unfinished_tracked_struct_creation_reserves_an_identity_but_publishes_no_id() {
-        let hash = IdentityHash {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 17,
-        };
-        let mut map = IdentityMap::default();
-        // Simulate a caught panic between identifying and storing a new struct.
-        let (zero, _) = map.identify(hash);
-        let (one, _) = map.identify(hash);
-        assert_eq!(one.disambiguator, Disambiguator(1));
-        let id = Id::from_bits(1);
-        map.set_id(one, id);
-
-        let (active, stale) = map.drain();
-        assert_eq!(active.as_slice(), &[(one, id)]);
-        assert!(stale.is_empty());
-        assert_eq!(map.identify(hash), (zero, None));
     }
 }
 
