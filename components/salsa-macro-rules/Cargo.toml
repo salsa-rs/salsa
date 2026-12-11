@@ -1,6 +1,6 @@
 [package]
 name = "salsa-macro-rules"
-version = "0.28.7"
+version = "0.28.8"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ description = "Declarative macros for the salsa crate"
 # Pin the same crate so Cargo rejects mismatched versions without building
 # the proc macros for this crate. Remove this constraint in 0.29.
 [target.'cfg(false)'.dependencies]
-salsa-macros = { version = "=0.28.7", path = "../salsa-macros" }
+salsa-macros = { version = "=0.28.8", path = "../salsa-macros" }
 
 [features]
 accumulator = []
