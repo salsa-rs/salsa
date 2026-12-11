@@ -381,6 +381,22 @@ impl QueryEdgeSet {
 
 impl Extend<QueryEdge> for QueryEdgeSet {
     fn extend<T: IntoIterator<Item = QueryEdge>>(&mut self, edges: T) {
+        let edges = edges.into_iter();
+        let (lower, _) = edges.size_hint();
+        if lower != 0 {
+            // Like IndexSet, allow for overlap with edges already in the set.
+            let additional = if self.is_empty() {
+                lower
+            } else {
+                lower.div_ceil(2)
+            };
+            self.edges.reserve(additional);
+            // The hint counts duplicates too, so only reserve an existing index.
+            if !self.index.is_empty() {
+                self.index.reserve(additional, |&i| hash(&self.edges[i]));
+            }
+        }
+
         for edge in edges {
             self.insert(edge);
         }
@@ -725,7 +741,8 @@ mod tests {
         assert!(set.is_empty());
 
         edges.reverse();
-        set.extend(edges.iter().chain(&edges).copied());
+        set.extend(edges.iter().copied());
+        set.extend(edges.iter().copied());
         assert!(set.drain().eq(edges));
     }
 
