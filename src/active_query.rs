@@ -364,6 +364,10 @@ impl QueryEdgeSet {
         }
     }
 
+    fn drain(&mut self) -> QueryEdgeSetDrain<'_> {
+        QueryEdgeSetDrain { set: self, next: 0 }
+    }
+
     fn clear(&mut self) {
         if should_discard_edges(self.edges.len(), self.index.capacity()) {
             *self = Self::default();
@@ -379,6 +383,36 @@ impl Extend<QueryEdge> for QueryEdgeSet {
         for edge in edges {
             self.insert(edge);
         }
+    }
+}
+
+/// Copies edges in order and clears the set on drop. Keeping the original
+/// length lets `clear` decide whether to retain the buffers for reuse.
+struct QueryEdgeSetDrain<'a> {
+    set: &'a mut QueryEdgeSet,
+    next: usize,
+}
+
+impl Iterator for QueryEdgeSetDrain<'_> {
+    type Item = QueryEdge;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let edge = *self.set.edges.get(self.next)?;
+        self.next += 1;
+        Some(edge)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.set.edges.len() - self.next;
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for QueryEdgeSetDrain<'_> {}
+
+impl Drop for QueryEdgeSetDrain<'_> {
+    fn drop(&mut self) {
+        self.set.clear();
     }
 }
 
@@ -466,9 +500,7 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        let completed = completion.finish_edges(active_query.input_outputs.edges.iter().copied());
-        active_query.input_outputs.clear();
-        completed
+        completion.finish_edges(active_query.input_outputs.drain())
     }
 
     pub(crate) fn pop_detached_completion(
@@ -715,9 +747,14 @@ mod tests {
         }
         assert_eq!(set.edges, edges);
 
-        set.clear();
+        let mut drain = set.drain();
+        assert_eq!(drain.next(), Some(edges[0]));
+        assert_eq!(drain.len(), edges.len() - 1);
+        drop(drain);
+        assert!(set.is_empty());
+
         edges.reverse();
         set.extend(edges.iter().chain(&edges).copied());
-        assert_eq!(set.edges, edges);
+        assert!(set.drain().eq(edges));
     }
 }
