@@ -189,6 +189,14 @@ where
                     .map(|memo| &memo.header),
             );
 
+            // Even queries that support cycle recovery usually finish their first iteration
+            // without any cycle heads. Pop directly in this common case to avoid copying
+            // `CompletedQuery` into and out of the enum returned by `try_complete_query`.
+            // Later iterations must advance the stamp even if no cycle heads remain.
+            if iteration.is_initial_iteration() && !active_query.has_cycle_heads() {
+                break (new_value, active_query.pop(IterationStamp::default()));
+            }
+
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
                 match try_complete_query(zalsa, active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
