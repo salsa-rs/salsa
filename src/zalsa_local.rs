@@ -1992,7 +1992,7 @@ pub(crate) struct DetachedQuery<'me> {
 }
 
 impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
+    pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
         self.input_outputs.input_outputs()
     }
 
