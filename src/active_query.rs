@@ -73,9 +73,7 @@ impl ActiveQuery {
 
         // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
         // result is read, either through dependency flattening or cycle recovery.
-        for edge in edges.iter_outputs() {
-            self.input_outputs.insert(edge);
-        }
+        self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);
         self.untracked_read |= untracked_read;
@@ -345,11 +343,8 @@ impl QueryEdgeSet {
             return true;
         }
 
-        let edges = &mut self.edges;
-        match self
-            .index
-            .entry(hash(&edge), |&i| edges[i] == edge, |&i| hash(&edges[i]))
-        {
+        let Self { edges, index } = self;
+        match index.entry(hash(&edge), |&i| edges[i] == edge, |&i| hash(&edges[i])) {
             Entry::Occupied(_) => false,
             Entry::Vacant(entry) => {
                 let i = edges.len();
@@ -375,6 +370,14 @@ impl QueryEdgeSet {
         } else {
             self.edges.clear();
             self.index.clear();
+        }
+    }
+}
+
+impl Extend<QueryEdge> for QueryEdgeSet {
+    fn extend<T: IntoIterator<Item = QueryEdge>>(&mut self, edges: T) {
+        for edge in edges {
+            self.insert(edge);
         }
     }
 }
@@ -463,7 +466,7 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        let completed = completion.finish(active_query.input_outputs.edges.iter().copied());
+        let completed = completion.finish_edges(active_query.input_outputs.edges.iter().copied());
         active_query.input_outputs.clear();
         completed
     }
@@ -515,19 +518,19 @@ pub(crate) struct QueryCompletion {
 }
 
 impl QueryCompletion {
-    /// Finishes a cycle participant and clears the flattened edges for reuse.
-    pub(crate) fn finish_flattened(self, edges: &mut FxIndexSet<QueryEdge>) -> CompletedQuery {
-        // Copying in order avoids `drain`'s index-removal bookkeeping.
-        let completed = self.finish(edges.iter().copied());
-        if should_discard_edges(edges.len(), edges.capacity()) {
-            *edges = FxIndexSet::default();
-        } else {
-            edges.clear();
-        }
+    /// Builds the [`CompletedQuery`] from the given edges, leaving `input_outputs` empty
+    /// for reuse.
+    pub(crate) fn finish(self, input_outputs: &mut FxIndexSet<QueryEdge>) -> CompletedQuery {
+        // `QueryEdge` is `Copy`, so copy the edges in their existing order, then clear the set.
+        // This preserves the dependency order of `drain(..)` while using a plain slice iterator
+        // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
+        // bookkeeping clears the hash table; there are no remaining indices to rebuild.
+        let completed = self.finish_edges(input_outputs.iter().copied());
+        clear_input_outputs(input_outputs);
         completed
     }
 
-    fn finish(self, edges: impl ExactSizeIterator<Item = QueryEdge>) -> CompletedQuery {
+    fn finish_edges(self, edges: impl ExactSizeIterator<Item = QueryEdge>) -> CompletedQuery {
         let origin_and_extra = if self.untracked_read {
             OriginAndExtra::derived_untracked(edges, self.extra)
         } else {
@@ -547,12 +550,25 @@ impl QueryCompletion {
     }
 }
 
-/// Clearing a nonempty hash table resets its control bytes in O(capacity).
-/// Keep large buffers for consecutive large queries, but discard them once
-/// a query uses less than half the capacity, allowing for ordinary growth.
 fn should_discard_edges(len: usize, capacity: usize) -> bool {
+    // Clearing a nonempty hash table resets its control bytes in O(capacity). One large
+    // query can leave thousands of small queries paying for the same oversized table.
+    // The 16K floor avoids reallocating ordinary sets as query sizes fluctuate.
     const MIN_DISCARD_CAPACITY: usize = 16_384;
+
+    // Consecutive cycle participants often have similarly large dependency sets.
+    // Keep the allocation until a query uses less than half of it, allowing for
+    // the spare capacity left when the table doubles in size.
     capacity >= MIN_DISCARD_CAPACITY && len < capacity.div_ceil(2)
+}
+
+/// Clears the thread-local set of flattened cycle dependencies.
+fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
+    if should_discard_edges(edges.len(), edges.capacity()) {
+        *edges = FxIndexSet::default();
+    } else {
+        edges.clear();
+    }
 }
 
 /// The state of a completed query.
@@ -691,19 +707,17 @@ mod tests {
         edges.push(QueryEdge::input(key(first.with_generation(1))));
 
         let mut set = QueryEdgeSet::default();
-        for _ in 0..2 {
-            for &edge in &edges {
-                assert!(set.insert(edge));
-                assert!(!set.insert(edge));
-                assert!(!set.insert(edges[0]));
-                assert_eq!(
-                    set.index.is_empty(),
-                    set.edges.len() <= QueryEdgeSet::LINEAR_LIMIT
-                );
-            }
-            assert_eq!(set.edges, edges);
-            set.clear();
-            edges.reverse();
+        for (i, &edge) in edges.iter().enumerate() {
+            assert!(set.insert(edge));
+            assert!(!set.insert(edge));
+            assert!(!set.insert(edges[0]));
+            assert_eq!(set.index.is_empty(), i < QueryEdgeSet::LINEAR_LIMIT);
         }
+        assert_eq!(set.edges, edges);
+
+        set.clear();
+        edges.reverse();
+        set.extend(edges.iter().chain(&edges).copied());
+        assert_eq!(set.edges, edges);
     }
 }
