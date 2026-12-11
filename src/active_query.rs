@@ -364,17 +364,18 @@ impl QueryEdgeSet {
         }
     }
 
-    fn drain(&mut self) -> QueryEdgeSetDrain<'_> {
-        QueryEdgeSetDrain { set: self, next: 0 }
+    fn drain(&mut self) -> std::vec::Drain<'_, QueryEdge> {
+        // Only the hash table costs O(capacity) to clear. Keep the vector for reuse.
+        if should_discard_table(self.edges.len(), self.index.capacity()) {
+            self.index = HashTable::new();
+        } else {
+            self.index.clear();
+        }
+        self.edges.drain(..)
     }
 
     fn clear(&mut self) {
-        if should_discard_edges(self.edges.len(), self.index.capacity()) {
-            *self = Self::default();
-        } else {
-            self.edges.clear();
-            self.index.clear();
-        }
+        drop(self.drain());
     }
 }
 
@@ -383,36 +384,6 @@ impl Extend<QueryEdge> for QueryEdgeSet {
         for edge in edges {
             self.insert(edge);
         }
-    }
-}
-
-/// Copies edges in order and clears the set on drop. Keeping the original
-/// length lets `clear` decide whether to retain the buffers for reuse.
-struct QueryEdgeSetDrain<'a> {
-    set: &'a mut QueryEdgeSet,
-    next: usize,
-}
-
-impl Iterator for QueryEdgeSetDrain<'_> {
-    type Item = QueryEdge;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let edge = *self.set.edges.get(self.next)?;
-        self.next += 1;
-        Some(edge)
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self.set.edges.len() - self.next;
-        (remaining, Some(remaining))
-    }
-}
-
-impl ExactSizeIterator for QueryEdgeSetDrain<'_> {}
-
-impl Drop for QueryEdgeSetDrain<'_> {
-    fn drop(&mut self) {
-        self.set.clear();
     }
 }
 
@@ -582,7 +553,7 @@ impl QueryCompletion {
     }
 }
 
-fn should_discard_edges(len: usize, capacity: usize) -> bool {
+fn should_discard_table(len: usize, capacity: usize) -> bool {
     // Clearing a nonempty hash table resets its control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.
     // The 16K floor avoids reallocating ordinary sets as query sizes fluctuate.
@@ -596,7 +567,7 @@ fn should_discard_edges(len: usize, capacity: usize) -> bool {
 
 /// Clears the thread-local set of flattened cycle dependencies.
 fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
-    if should_discard_edges(edges.len(), edges.capacity()) {
+    if should_discard_table(edges.len(), edges.capacity()) {
         *edges = FxIndexSet::default();
     } else {
         edges.clear();
@@ -756,5 +727,23 @@ mod tests {
         edges.reverse();
         set.extend(edges.iter().chain(&edges).copied());
         assert!(set.drain().eq(edges));
+    }
+
+    #[test]
+    fn a_small_query_after_a_large_one_discards_only_the_index() {
+        let mut set = QueryEdgeSet::default();
+        let ingredient = IngredientIndex::new(0);
+        set.extend(
+            (1..=16_384)
+                .map(|i| QueryEdge::input(DatabaseKeyIndex::new(ingredient, Id::from_bits(i)))),
+        );
+        let capacity = set.edges.capacity();
+        let first = set.drain().next().unwrap();
+        assert_ne!(set.index.capacity(), 0);
+
+        set.insert(first);
+        set.clear();
+        assert_eq!(set.index.capacity(), 0);
+        assert_eq!(set.edges.capacity(), capacity);
     }
 }
