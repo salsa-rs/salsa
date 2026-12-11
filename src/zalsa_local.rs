@@ -1926,6 +1926,11 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
 
+    #[inline]
+    pub(crate) fn has_cycle_heads(&self) -> bool {
+        self.with_frame_mut(|frame| !frame.cycle_heads().is_empty())
+    }
+
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
