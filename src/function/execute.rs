@@ -202,7 +202,7 @@ where
 
     // Keep the retry loop in a separate stack frame so nested queries don't all
     // reserve space for cycle recovery while executing their first iteration.
-    #[inline(never)]
+    #[cold]
     fn iterate<'db>(
         &'db self,
         db: &'db C::DbView,
