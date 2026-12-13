@@ -454,17 +454,14 @@ fn try_complete_query<'db>(
     // Take the cycle heads to not-fight-rust's-borrow-checker.
     let mut cycle_heads = active_query.take_cycle_heads();
 
-    // If there are no cycle heads, break out of the loop.
     if cycle_heads.is_empty() {
-        // There's no cycle iteration state to preserve.
-        let iteration = if iteration.is_initial_iteration() {
-            IterationStamp::default()
-        } else {
-            iteration.increment_iteration().unwrap_or_else(|| {
-                tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
-                panic!("{database_key_index:?}: execute: too many cycle iterations")
-            })
-        };
+        // `execute_maybe_iterate` handles the initial iteration without cycle heads.
+        // If a later iteration loses its heads, we still need to advance its stamp.
+        debug_assert!(!iteration.is_initial_iteration());
+        let iteration = iteration.increment_iteration().unwrap_or_else(|| {
+            tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
+            panic!("{database_key_index:?}: execute: too many cycle iterations")
+        });
 
         return QueryExecutionOutcome::Completed(active_query.pop(iteration));
     }
