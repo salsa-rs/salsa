@@ -8,7 +8,6 @@ use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Re
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
-use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
@@ -137,7 +136,6 @@ where
         // This is different from `opt_old_memo` which might be from a different revision.
         let mut last_provisional_memo_opt: Option<&Memo<C>> = None;
 
-        let mut last_stale_tracked_ids: Vec<(Identity, Id)> = Vec::new();
         let current_revision = zalsa.current_revision();
         let cancellation_count = zalsa.runtime().cancellation_count();
         let mut opt_old_memo = opt_old_memo;
@@ -169,34 +167,58 @@ where
         let _poison_guard =
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
-        let (new_value, completed_query) = loop {
-            let active_query = claim_guard.zalsa_local().push_query(database_key_index);
+        let active_query = claim_guard.zalsa_local().push_query(database_key_index);
+        let (new_value, active_query) = Self::execute_query(
+            db,
+            zalsa,
+            active_query,
+            opt_old_memo.map(|memo| &memo.header),
+        );
 
-            // Tracked struct ids that existed in the previous revision
-            // but weren't recreated in the last iteration. It's important that we seed the next
-            // query with these ids because the query might re-create them as part of the next iteration.
-            // This is not only important to ensure that the re-created tracked structs have the same ids,
-            // it's also important to ensure that these tracked structs get removed
-            // if they aren't recreated when reaching the final iteration.
-            active_query.seed_tracked_struct_ids(&last_stale_tracked_ids);
-
-            let (mut new_value, active_query) = Self::execute_query(
-                db,
-                zalsa,
-                active_query,
-                last_provisional_memo_opt
-                    .or(opt_old_memo)
-                    .map(|memo| &memo.header),
-            );
-
-            // Even queries that support cycle recovery usually finish their first iteration
-            // without any cycle heads. Pop directly in this common case to avoid copying
-            // `CompletedQuery` into and out of the enum returned by `try_complete_query`.
-            // Later iterations must advance the stamp even if no cycle heads remain.
+        // Most queries finish their first iteration without cycle heads. Pop directly
+        // to avoid copying `CompletedQuery` into and out of `try_complete_query`'s result.
+        // Later iterations must advance the stamp even if no cycle heads remain.
+        let (new_value, completed_query) =
             if iteration.is_initial_iteration() && !active_query.has_cycle_heads() {
-                break (new_value, active_query.pop(IterationStamp::default()));
-            }
+                (new_value, active_query.pop(IterationStamp::default()))
+            } else {
+                self.iterate(
+                    db,
+                    claim_guard,
+                    memo_ingredient_index,
+                    iteration,
+                    last_provisional_memo_opt,
+                    (new_value, active_query),
+                )
+            };
 
+        tracing::debug!(
+            "{database_key_index:?}: execute_maybe_iterate: result.revisions = {revisions:#?}",
+            revisions = &completed_query.revisions
+        );
+
+        (new_value, completed_query)
+    }
+
+    // Keep the retry loop in a separate stack frame so nested queries don't all
+    // reserve space for cycle recovery while executing their first iteration.
+    #[cold]
+    fn iterate<'db>(
+        &'db self,
+        db: &'db C::DbView,
+        claim_guard: &mut ClaimGuard<'db>,
+        memo_ingredient_index: MemoIngredientIndex,
+        mut iteration: IterationStamp,
+        mut last_provisional_memo_opt: Option<&'db Memo<C>>,
+        mut execution: (C::Output<'db>, ActiveQueryGuard<'db>),
+    ) -> (C::Output<'db>, CompletedQuery) {
+        let database_key_index = claim_guard.database_key_index();
+        let zalsa = claim_guard.zalsa();
+        let id = database_key_index.key_index();
+        let current_revision = zalsa.current_revision();
+
+        loop {
+            let (mut new_value, active_query) = execution;
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
                 match try_complete_query(zalsa, active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
@@ -323,17 +345,12 @@ where
 
             last_provisional_memo_opt = Some(new_memo);
 
-            last_stale_tracked_ids = completed_query.stale_tracked_structs;
-
-            continue;
-        };
-
-        tracing::debug!(
-            "{database_key_index:?}: execute_maybe_iterate: result.revisions = {revisions:#?}",
-            revisions = &completed_query.revisions
-        );
-
-        (new_value, completed_query)
+            let active_query = claim_guard.zalsa_local().push_query(database_key_index);
+            // The next iteration may recreate tracked structs that were stale this time.
+            // Seed their IDs so that we can reuse them or remove them on convergence.
+            active_query.seed_tracked_struct_ids(&completed_query.stale_tracked_structs);
+            execution = Self::execute_query(db, zalsa, active_query, Some(&new_memo.header));
+        }
     }
 
     #[inline]
@@ -437,17 +454,14 @@ fn try_complete_query<'db>(
     // Take the cycle heads to not-fight-rust's-borrow-checker.
     let mut cycle_heads = active_query.take_cycle_heads();
 
-    // If there are no cycle heads, break out of the loop.
     if cycle_heads.is_empty() {
-        // There's no cycle iteration state to preserve.
-        let iteration = if iteration.is_initial_iteration() {
-            IterationStamp::default()
-        } else {
-            iteration.increment_iteration().unwrap_or_else(|| {
-                tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
-                panic!("{database_key_index:?}: execute: too many cycle iterations")
-            })
-        };
+        // `execute_maybe_iterate` handles the initial iteration without cycle heads.
+        // If a later iteration loses its heads, we still need to advance its stamp.
+        debug_assert!(!iteration.is_initial_iteration());
+        let iteration = iteration.increment_iteration().unwrap_or_else(|| {
+            tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
+            panic!("{database_key_index:?}: execute: too many cycle iterations")
+        });
 
         return QueryExecutionOutcome::Completed(active_query.pop(iteration));
     }
