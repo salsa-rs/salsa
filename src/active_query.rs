@@ -465,9 +465,16 @@ impl QueryStack {
         if self.len < self.stack.len() {
             self.stack[self.len].reset_for(database_key_index);
         } else {
-            self.stack.push(ActiveQuery::new(database_key_index));
+            self.grow(database_key_index);
         }
         self.len += 1;
+    }
+
+    // Only a new maximum query depth needs a fresh frame. Keep its initialization
+    // out of the code generated for each tracked function.
+    #[cold]
+    fn grow(&mut self, database_key_index: DatabaseKeyIndex) {
+        self.stack.push(ActiveQuery::new(database_key_index));
     }
 
     #[cfg(debug_assertions)]
