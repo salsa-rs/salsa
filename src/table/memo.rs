@@ -43,6 +43,11 @@ const _: [(); mem::size_of::<MemoTable>()] = [(); mem::size_of::<usize>()];
 pub trait Memo: Any + Send + Sync {
     fn has_value(&self) -> bool;
 
+    #[cfg(feature = "persistence")]
+    fn needs_cache_origin(&self) -> bool {
+        false
+    }
+
     /// Removes the outputs that were created when this query ran. This includes
     /// tracked structs and specified queries.
     fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex);

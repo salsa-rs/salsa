@@ -200,6 +200,12 @@ impl<'memo> ErasedMemo<'memo> {
         self.header().origin()
     }
 
+    #[cfg(feature = "persistence")]
+    pub(crate) fn needs_cache_origin(self) -> bool {
+        // SAFETY: The erased handle retains the memo and its matching vtable.
+        unsafe { (self.to_dyn_fn)(self.data).as_ref() }.needs_cache_origin()
+    }
+
     /// Returns whether the memo currently contains a value.
     #[inline]
     pub(super) fn has_value(self) -> bool {
@@ -432,6 +438,11 @@ impl<C: Configuration> Memo<C> {
 }
 
 impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
+    #[cfg(feature = "persistence")]
+    fn needs_cache_origin(&self) -> bool {
+        self.should_serialize() && self.cached_record().is_none()
+    }
+
     fn has_value(&self) -> bool {
         self.has_value()
     }
@@ -483,10 +494,10 @@ pub(super) mod persistence {
     }
 
     impl<C: Configuration> Memo<C> {
-        pub(crate) fn with_origin(
-            &self,
-            serialized_origin: PersistentQueryOrigin,
-        ) -> MappedMemo<'_, C> {
+        pub(crate) fn with_origin<'a>(
+            &'a self,
+            serialized_origin: &'a PersistentQueryOrigin,
+        ) -> MappedMemo<'a, C> {
             let Memo { ref header, .. } = *self;
             let MemoHeader {
                 ref verified_at,

@@ -648,6 +648,48 @@ fn materialize_only_the_requested_value_once_across_threads() {
     assert_eq!(DECODES.load(Ordering::SeqCst), 1);
 }
 
+#[test]
+fn flattened_dependencies_validate_the_guard_before_the_body() {
+    static BODY_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    #[salsa::tracked(returns(copy))]
+    fn enabled(db: &dyn Database, source: Source) -> bool {
+        *source.value(db) > 0
+    }
+
+    #[salsa::tracked(persist, returns(copy))]
+    fn body(db: &dyn Database, source: Source) -> u32 {
+        BODY_RUNS.fetch_add(1, Ordering::SeqCst);
+        *source.value(db)
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn branch(db: &dyn Database, source: Source) -> u32 {
+        if enabled(db, source) {
+            body(db, source)
+        } else {
+            0
+        }
+    }
+
+    #[salsa::tracked(persist, returns(copy))]
+    fn answer(db: &dyn Database, source: Source) -> u32 {
+        branch(db, source)
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    assert_eq!(answer(&db, source), 6);
+    let root = answer::cache_key(&db, source);
+    let mut db = restore(&save(&mut db, &[root]));
+
+    // Both enabled and body depend on value. Checking body first would
+    // re-execute it even though the branch is no longer taken.
+    source.set_value(&mut db).to(0);
+    assert_eq!(answer(&db, source), 0);
+    assert_eq!(BODY_RUNS.load(Ordering::SeqCst), 1);
+}
+
 static EXTERNAL: AtomicUsize = AtomicUsize::new(0);
 
 #[salsa::tracked(returns(copy))]

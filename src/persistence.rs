@@ -11,9 +11,11 @@ use rayon::prelude::*;
 use serde::Serialize;
 use serde::de::DeserializeSeed;
 
-use crate::hash::FxHashSet;
+use crate::hash::{FxHashSet, FxIndexSet};
 use crate::zalsa::{ErasedJar, IngredientIndex, Zalsa};
-use crate::zalsa_local::QueryOriginRef;
+use crate::zalsa_local::{
+    QueryEdge, QueryEdgeKind, QueryEdges, QueryOriginRef, persistence::PersistentQueryOrigin,
+};
 use crate::{Database, DatabaseKeyIndex, Id};
 use rustc_hash::FxHashMap;
 
@@ -117,9 +119,12 @@ fn visit_references(mut bytes: &[u8], mut visit: impl FnMut(Id)) -> io::Result<(
 const MAGIC: &[u8; 8] = b"SALSADB6";
 
 #[derive(Default)]
-pub struct IdentityRows(
-    pub(crate) FxHashMap<DatabaseKeyIndex, Vec<(crate::tracked_struct::Identity, Id)>>,
-);
+pub struct IdentityRows {
+    pub(crate) creators: FxHashMap<DatabaseKeyIndex, Vec<(crate::tracked_struct::Identity, Id)>>,
+    // Only fresh, serializable queries require a new origin. An archived memo can
+    // reuse its record even when other entries on the page have changed.
+    pub(crate) origins: FxHashMap<DatabaseKeyIndex, PersistentQueryOrigin>,
+}
 
 pub(crate) struct CacheImage {
     bytes: bytes::Bytes,
@@ -222,6 +227,10 @@ impl SeenQueries {
 
 #[derive(Default)]
 struct QueryBatch<'db> {
+    origins: Vec<(DatabaseKeyIndex, PersistentQueryOrigin)>,
+    visited: FxHashSet<QueryEdge>,
+    flattened: FxIndexSet<QueryEdge>,
+    pending: Vec<QueryEdge>,
     children: Vec<DatabaseKeyIndex>,
     retained: Vec<(IngredientIndex, DatabaseKeyIndex)>,
     producers: Vec<(
@@ -231,59 +240,192 @@ struct QueryBatch<'db> {
     untracked: bool,
 }
 
+/// Classification used for every edge during discovery.
+#[derive(Clone, Copy)]
+struct Dependency {
+    persist: bool,
+    function: bool,
+    scheduled: bool,
+}
+
+struct Discovery<'db> {
+    zalsa: &'db Zalsa,
+    kinds: Vec<Dependency>,
+}
+
+impl<'db> Discovery<'db> {
+    fn new(zalsa: &'db Zalsa) -> Self {
+        let kinds = zalsa
+            .ingredients()
+            .enumerate()
+            .map(|(index, ingredient)| Dependency {
+                persist: ingredient.is_persistable(),
+                function: ingredient.as_function().is_some(),
+                scheduled: zalsa.is_cache_function(IngredientIndex::new(index as u32)),
+            })
+            .collect();
+        Self { zalsa, kinds }
+    }
+
+    fn kind(&self, key: DatabaseKeyIndex) -> Dependency {
+        self.kinds[key.ingredient_index().as_u32() as usize]
+    }
+
+    fn lookup(
+        &self,
+        key: DatabaseKeyIndex,
+    ) -> io::Result<Option<(IngredientIndex, crate::function::ErasedMemo<'db>)>> {
+        // SAFETY: The snapshot writer drained other database handles before spawning workers.
+        let memo = unsafe { self.zalsa.cache_memo(key) };
+        #[cfg(feature = "accumulator")]
+        if memo.is_some_and(|(_, memo)| memo.has_accumulated_values()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "accumulated values cannot be persisted",
+            ));
+        }
+        Ok(memo)
+    }
+
+    fn omitted_assignment(&self, key: DatabaseKeyIndex) -> io::Error {
+        let ingredient = self.zalsa.lookup_ingredient(key.ingredient_index());
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "specified query `{}` must be persistable",
+                ingredient.debug_name()
+            ),
+        )
+    }
+}
+
 impl<'db> QueryBatch<'db> {
-    fn trace(&mut self, zalsa: &'db Zalsa, keys: &[DatabaseKeyIndex]) -> io::Result<()> {
+    fn producer(&mut self, key: DatabaseKeyIndex, memo: crate::function::ErasedMemo<'db>) {
+        let outputs = memo.cache_identities();
+        if !outputs.is_empty() {
+            self.producers.push((key, outputs));
+        }
+    }
+
+    fn trace(&mut self, graph: &Discovery<'db>, keys: &[DatabaseKeyIndex]) -> io::Result<()> {
         for &key in keys {
-            // SAFETY: The writer drained all other database handles before spawning workers.
-            let Some((owner, memo)) = (unsafe { zalsa.cache_memo(key) }) else {
-                self.untracked |= zalsa.is_cache_function(key.ingredient_index());
+            let Some((owner, memo)) = graph.lookup(key)? else {
+                self.untracked |= graph.zalsa.is_cache_function(key.ingredient_index());
                 continue;
             };
-            #[cfg(feature = "accumulator")]
-            if memo.has_accumulated_values() {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "accumulated values cannot be persisted",
-                ));
-            }
-            let ingredient = zalsa.lookup_ingredient(key.ingredient_index());
-            if ingredient.is_persistable() {
+            let persist = graph.kind(key).persist;
+            if persist {
                 self.retained.push((
                     key.ingredient_index(),
                     DatabaseKeyIndex::new(owner, key.key_index()),
                 ));
             } else {
-                let identities = memo.cache_identities();
-                if !identities.is_empty() {
-                    self.producers.push((key, identities));
-                }
+                self.producer(key, memo);
             }
             let origin = memo.cache_origin();
-            self.untracked |= matches!(origin, QueryOriginRef::DerivedUntracked(_));
+            let dirty = matches!(origin, QueryOriginRef::DerivedUntracked(_));
+            self.untracked |= dirty;
             match origin {
                 QueryOriginRef::Assigned(assigner) => {
-                    if !ingredient.is_persistable() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "specified query `{}` must be persistable",
-                                ingredient.debug_name()
-                            ),
-                        ));
+                    if !persist {
+                        return Err(graph.omitted_assignment(key));
                     }
                     self.children.push(assigner);
                 }
                 QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) => {
-                    self.children.extend(
-                        edges
-                            .into_iter()
-                            .map(|edge| edge.key())
-                            .filter(|key| zalsa.is_cache_function(key.ingredient_index())),
-                    );
+                    if !persist || !memo.needs_cache_origin() {
+                        // Even a reusable page needs its dependencies in the next snapshot.
+                        self.children.extend(
+                            edges
+                                .into_iter()
+                                .map(|edge| edge.key())
+                                .filter(|key| graph.kind(*key).scheduled),
+                        );
+                        continue;
+                    }
+                    let untracked = self.expand(graph, edges)?;
+                    self.untracked |= untracked;
+                    let output = if dirty || untracked {
+                        PersistentQueryOrigin::derived_untracked(self.flattened.drain(..))
+                    } else {
+                        PersistentQueryOrigin::derived(self.flattened.drain(..))
+                    };
+                    self.origins.push((key, output));
+                    self.visited.clear();
                 }
             }
         }
         Ok(())
+    }
+
+    // Stop at the nearest saved dependency and schedule it for discovery. The
+    // visited set is local to this caller, since two saved callers may both need
+    // the same omitted query's inputs, in different positions in their origins.
+    fn expand(&mut self, graph: &Discovery<'db>, edges: QueryEdges<'_>) -> io::Result<bool> {
+        let mut untracked = false;
+        for edge in edges {
+            let key = edge.key();
+            let kind = graph.kind(key);
+            if kind.persist {
+                if self.flattened.insert(edge) && kind.scheduled {
+                    self.children.push(key);
+                }
+                continue;
+            }
+            self.pending.push(edge);
+            while let Some(edge) = self.pending.pop() {
+                let key = edge.key();
+                let kind = graph.kind(key);
+                if !kind.function {
+                    let dep = graph.zalsa.lookup_ingredient(key.ingredient_index());
+                    if !kind.persist && dep.requires_persisted_input() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("input field `{}` must be persistable", dep.debug_name()),
+                        ));
+                    }
+                    // SAFETY: Snapshot construction excludes writes.
+                    unsafe {
+                        dep.collect_minimum_serialized_edges(
+                            graph.zalsa,
+                            edge,
+                            &mut self.flattened,
+                            &mut self.visited,
+                        )
+                    };
+                } else if kind.persist {
+                    if self.flattened.insert(edge) && kind.scheduled {
+                        self.children.push(key);
+                    }
+                } else if self.visited.insert(edge) {
+                    let Some((_, memo)) = graph.lookup(key)? else {
+                        untracked = true;
+                        continue;
+                    };
+                    self.producer(key, memo);
+                    let origin = memo.cache_origin();
+                    match origin {
+                        QueryOriginRef::Assigned(_) => return Err(graph.omitted_assignment(key)),
+                        QueryOriginRef::Derived(inputs)
+                        | QueryOriginRef::DerivedUntracked(inputs) => {
+                            untracked |= matches!(origin, QueryOriginRef::DerivedUntracked(_));
+                            // Outputs still need discovery, but belong only to their producer.
+                            for input in inputs.into_iter().rev() {
+                                match input.kind() {
+                                    QueryEdgeKind::Input => self.pending.push(input),
+                                    QueryEdgeKind::Output => {
+                                        if graph.kind(input.key()).scheduled {
+                                            self.children.push(input.key());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(untracked)
     }
 }
 
@@ -392,6 +534,8 @@ impl dyn Database {
         if let Some(image) = CacheImage::current(zalsa, cache_key, &root_ids) {
             return writer.write_all(&image.bytes);
         }
+        let graph = Discovery::new(zalsa);
+        let mut origins = Vec::new();
         let mut pending = roots.to_vec();
         let mut seen = SeenQueries::default();
         let mut has_untracked_reads = false;
@@ -402,19 +546,20 @@ impl dyn Database {
         // dependency graph requires no locks, even when many roots use the same queries.
         while !pending.is_empty() {
             pending.retain(|key| seen.insert(*key));
-            const BATCH_SIZE: usize = 256;
+            // A single root can expand thousands of omitted queries.
+            // Allow work stealing within a frontier, even for a few expensive roots.
+            const BATCH_SIZE: usize = 8;
             let mut parallel;
             let batches = if pending.len() <= BATCH_SIZE {
                 // Long chains can have only one ready query at a time. Reuse the buffers
                 // and avoid submitting work to the pool in this case.
-                sequential.trace(zalsa, &pending)?;
+                sequential.trace(&graph, &pending)?;
                 std::slice::from_mut(&mut sequential)
             } else {
                 parallel = pending
                     .par_chunks(BATCH_SIZE)
-                    .map(|chunk| {
-                        let mut batch = QueryBatch::default();
-                        batch.trace(zalsa, chunk)?;
+                    .try_fold(QueryBatch::default, |mut batch, chunk| {
+                        batch.trace(&graph, chunk)?;
                         Ok(batch)
                     })
                     .collect::<io::Result<Vec<_>>>()?;
@@ -422,6 +567,7 @@ impl dyn Database {
             };
             pending.clear();
             for batch in batches {
+                origins.append(&mut batch.origins);
                 pending.append(&mut batch.children);
                 has_untracked_reads |= batch.untracked;
                 for (ingredient, owner) in batch.retained.drain(..) {
@@ -430,6 +576,15 @@ impl dyn Database {
                 omitted.append(&mut batch.producers);
             }
         }
+
+        // A shared producer can be encountered by multiple saved callers. Keep one
+        // group per producer before reserving the output index.
+        let mut groups = FxHashSet::default();
+        omitted.retain(|(key, _)| groups.insert(*key));
+        let query_rows = IdentityRows {
+            origins: origins.into_iter().collect(),
+            ..Default::default()
+        };
 
         // Encode the query values first so that serde also discovers Salsa IDs in their payloads.
         let previous = zalsa
@@ -475,7 +630,6 @@ impl dyn Database {
             }
         }
         let mut query_blocks = Vec::new();
-        let empty = IdentityRows::default();
         // Only object tracing needs to look up the producers of tracked structs.
         // Size the index once, then build it in parallel with query serialization.
         let index_creators = || {
@@ -486,12 +640,14 @@ impl dyn Database {
             }
             creators
         };
-        let (queries, creators) = rayon::join(|| encode_batch(keys, &empty), index_creators);
+        let (queries, creators) = rayon::join(|| encode_batch(keys, &query_rows), index_creators);
         for (block, references) in queries? {
             query_blocks.push(block);
             pending.extend(references);
         }
 
+        drop(query_rows);
+        let empty = IdentityRows::default();
         let mut blocks = Vec::new();
         // One bit per allocated slot. Object tracing has always treated generations
         // of a slot as one object, while query keys retain their full generation.
@@ -528,7 +684,7 @@ impl dyn Database {
                     .or_else(|| zalsa.cache_creators.get(&id).copied())
                 {
                     identities
-                        .0
+                        .creators
                         .entry(creator)
                         .or_default()
                         .push((identity, id));
@@ -546,7 +702,7 @@ impl dyn Database {
             }
         }
         let mut producers = FxHashMap::<_, Vec<_>>::default();
-        for key in identities.0.keys() {
+        for key in identities.creators.keys() {
             let owner = zalsa.table().ingredient_index(key.key_index());
             producers
                 .entry(key.ingredient_index())
@@ -732,7 +888,7 @@ pub(crate) fn restore(
         })
         .collect::<io::Result<Vec<_>>>()?;
     for group in creators {
-        for (producer, outputs) in group.0 {
+        for (producer, outputs) in group.creators {
             for (identity, id) in outputs {
                 zalsa.cache_creators.insert(id, (producer, identity));
             }

@@ -888,7 +888,7 @@ mod persistence {
                     let query = ingredient.database_key_index(entry.key_index());
                     map.serialize_entry(
                         &(entry.ingredient_index(), entry.key_index()),
-                        &identities.0[&query],
+                        &identities.creators[&query],
                     )?;
                 }
                 return map.end();
@@ -949,23 +949,19 @@ mod persistence {
                         )?;
                         continue;
                     }
-                    let origin = memo.header.origin();
-                    let flattened_origin = match origin {
-                        QueryOriginRef::Derived(edges)
-                        | QueryOriginRef::DerivedUntracked(edges) => {
-                            let mut untracked =
-                                matches!(origin, QueryOriginRef::DerivedUntracked(_));
-                            // SAFETY: Snapshot creation excludes writes throughout the traversal.
-                            unsafe {
-                                if keys.is_some() {
-                                    untracked |= flatten_for_cache(
-                                        zalsa,
-                                        edges,
-                                        &mut visited_edges,
-                                        &mut flattened_edges,
-                                    )
-                                    .map_err(serde::ser::Error::custom)?;
-                                } else {
+                    let local;
+                    let flattened_origin = if let Some(rows) = identities
+                        && !matches!(memo.header.origin(), QueryOriginRef::Assigned(_))
+                    {
+                        let query = ingredient.database_key_index(entry.key_index());
+                        &rows.origins[&query]
+                    } else {
+                        let origin = memo.header.origin();
+                        local = match origin {
+                            QueryOriginRef::Derived(edges)
+                            | QueryOriginRef::DerivedUntracked(edges) => {
+                                // SAFETY: The caller prevents writes during serialization.
+                                unsafe {
                                     collect_minimum_serialized_edges(
                                         zalsa,
                                         edges,
@@ -973,30 +969,32 @@ mod persistence {
                                         &mut flattened_edges,
                                     );
                                 }
+                                if matches!(origin, QueryOriginRef::DerivedUntracked(_)) {
+                                    PersistentQueryOrigin::derived_untracked(
+                                        flattened_edges.drain(..),
+                                    )
+                                } else {
+                                    PersistentQueryOrigin::derived(flattened_edges.drain(..))
+                                }
                             }
-                            if untracked {
-                                PersistentQueryOrigin::derived_untracked(flattened_edges.drain(..))
-                            } else {
-                                PersistentQueryOrigin::derived(flattened_edges.drain(..))
-                            }
-                        }
-                        QueryOriginRef::Assigned(key) => {
-                            let dependency = zalsa.lookup_ingredient(key.ingredient_index());
-                            if !dependency.is_persistable() && keys.is_some() {
-                                return Err(serde::ser::Error::custom(format!(
-                                    "assigner `{}` must be persistable",
+                            QueryOriginRef::Assigned(key) => {
+                                let dependency = zalsa.lookup_ingredient(key.ingredient_index());
+                                if !dependency.is_persistable() && keys.is_some() {
+                                    return Err(serde::ser::Error::custom(format!(
+                                        "assigner `{}` must be persistable",
+                                        dependency.debug_name()
+                                    )));
+                                }
+                                assert!(
+                                    dependency.is_persistable(),
+                                    "specified query `{}` must be persistable",
                                     dependency.debug_name()
-                                )));
+                                );
+                                PersistentQueryOrigin::assigned(key)
                             }
-                            assert!(
-                                dependency.is_persistable(),
-                                "specified query `{}` must be persistable",
-                                dependency.debug_name()
-                            );
-                            PersistentQueryOrigin::assigned(key)
-                        }
+                        };
+                        &local
                     };
-
                     if keys.is_some() {
                         crate::persistence::trace_origin(flattened_origin.as_ref());
                     }
@@ -1032,73 +1030,6 @@ mod persistence {
 
             map.end()
         }
-    }
-
-    /// Keeps the nearest persisted dependency along each path. An omitted query's
-    /// outputs belong to it alone. Its inputs and any untracked reads must still
-    /// participate in validation of the stored caller.
-    ///
-    /// # Safety
-    /// The database must remain frozen throughout traversal.
-    unsafe fn flatten_for_cache(
-        zalsa: &Zalsa,
-        edges: crate::zalsa_local::QueryEdges<'_>,
-        visited: &mut FxHashSet<QueryEdge>,
-        flattened: &mut FxIndexSet<QueryEdge>,
-    ) -> std::io::Result<bool> {
-        let mut untracked = false;
-        let mut pending = Vec::new();
-        let retains_cache_key = |key: crate::DatabaseKeyIndex| {
-            zalsa
-                .lookup_ingredient(key.ingredient_index())
-                .is_persistable()
-        };
-        for edge in edges {
-            if retains_cache_key(edge.key()) {
-                flattened.insert(edge);
-            } else {
-                pending.push(edge);
-                while let Some(edge) = pending.pop() {
-                    if !visited.insert(edge) {
-                        continue;
-                    }
-                    let dependency = zalsa.lookup_ingredient(edge.key().ingredient_index());
-                    if dependency.as_function().is_none() {
-                        if dependency.requires_persisted_input() && !dependency.is_persistable() {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::InvalidInput,
-                                format!(
-                                    "input field `{}` must be persistable",
-                                    dependency.debug_name()
-                                ),
-                            ));
-                        }
-                        // SAFETY: The database is frozen.
-                        unsafe {
-                            dependency
-                                .collect_minimum_serialized_edges(zalsa, edge, flattened, visited)
-                        };
-                    } else if retains_cache_key(edge.key()) {
-                        flattened.insert(edge);
-                    } else {
-                        // SAFETY: The database is frozen, including its memo tables.
-                        match unsafe { zalsa.cache_memo(edge.key()) }
-                            .map(|(owner, memo)| (owner, memo.cache_origin()))
-                        {
-                            Some((_, QueryOriginRef::Assigned(assigner))) => {
-                                pending.push(QueryEdge::input(assigner))
-                            }
-                            Some((_, origin)) => {
-                                untracked |= matches!(origin, QueryOriginRef::DerivedUntracked(_));
-                                pending.extend(origin.inputs().rev().map(QueryEdge::input));
-                            }
-                            None => untracked = true,
-                        }
-                    }
-                }
-            }
-        }
-        Ok(untracked)
     }
 
     /// Flatten the dependency edges before serialization.
@@ -1221,7 +1152,7 @@ mod persistence {
                             return Err(de::Error::custom("invalid tracked output in cache"));
                         }
                         identities
-                            .0
+                            .creators
                             .entry(ingredient.database_key_index(id))
                             .or_default()
                             .push((identity, output));

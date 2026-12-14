@@ -2249,7 +2249,7 @@ pub(crate) mod persistence {
 
     impl<'b> MappedQueryRevisions<'b> {
         pub(crate) fn binary(&self) -> EncodeBinaryRevisions<'_, 'b> {
-            if let PersistentQueryOrigin::Derived(edges) = &self.origin
+            if let PersistentQueryOrigin::Derived(edges) = self.origin
                 && self.extra.is_none()
                 && self.verified_final.load(Ordering::Relaxed)
             {
@@ -2313,7 +2313,7 @@ pub(crate) mod persistence {
         changed_at: Revision,
         durability: Durability,
         #[serde(serialize_with = "serialize_mapped_origin")]
-        origin: PersistentQueryOrigin,
+        origin: &'a PersistentQueryOrigin,
         #[serde(with = "verified_final")]
         verified_final: AtomicBool,
         extra: Option<&'a super::QueryRevisionsExtraInner>,
@@ -2327,10 +2327,10 @@ pub(crate) mod persistence {
     }
 
     impl QueryRevisions {
-        pub(crate) fn with_origin(
-            &self,
-            serialized_origin: PersistentQueryOrigin,
-        ) -> MappedQueryRevisions<'_> {
+        pub(crate) fn with_origin<'a>(
+            &'a self,
+            serialized_origin: &'a PersistentQueryOrigin,
+        ) -> MappedQueryRevisions<'a> {
             let QueryRevisions {
                 changed_at,
                 durability,
