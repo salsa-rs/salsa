@@ -1,5 +1,6 @@
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use syn::Item;
+use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 
 use crate::token_stream_with_error;
@@ -72,10 +73,11 @@ fn parse_tracked_fn(input: TokenStream) -> Option<syn::ItemFn> {
 /// Only tracked methods use the self-type and lifetime rewrites. Preserve
 /// ordinary methods as tokens, so we never parse their bodies as expressions.
 fn parse_inherent_impl(input: TokenStream) -> Option<syn::ItemImpl> {
-    // This entry point also handles tracked functions and structs. Avoid
-    // collecting their tokens or trying to parse them as an impl.
+    // An impl can start with an outer attribute, including a doc comment.
     let mut tokens = input.into_iter().peekable();
-    if !matches!(tokens.peek(), Some(TokenTree::Ident(ident)) if ident == "impl") {
+    if !matches!(tokens.peek(), Some(TokenTree::Ident(ident)) if ident == "impl")
+        && !matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+    {
         return None;
     }
 
@@ -96,30 +98,38 @@ fn parse_inherent_impl(input: TokenStream) -> Option<syn::ItemImpl> {
         return None;
     }
 
-    // Only take this path for impls consisting of methods. Fall back to the
-    // regular parser if a brace group is not the end of a method signature.
-    let mut prefix = TokenStream::new();
-    for token in body.stream() {
-        if let TokenTree::Group(group) = &token
-            && group.delimiter() == Delimiter::Brace
-        {
-            let method_header = syn::parse2::<syn::ImplItemFn>(quote!(#prefix {})).ok()?;
-            prefix.extend([token]);
-            let method = std::mem::take(&mut prefix);
-            if method_header
-                .attrs
-                .iter()
-                .any(crate::tracked_impl::is_tracked_attr)
-            {
-                item.items.push(syn::parse2(method).ok()?);
-            } else {
-                item.items.push(syn::ImplItem::Verbatim(method));
-            }
-        } else {
-            prefix.extend([token]);
+    let parse_body = |input: ParseStream<'_>| {
+        item.attrs.extend(input.call(syn::Attribute::parse_inner)?);
+        while !input.is_empty() {
+            item.items.push(parse_impl_item(input)?);
         }
+        Ok(item)
+    };
+    // On failure, let the normal parser report errors against the original input.
+    parse_body.parse2(body.stream()).ok()
+}
+
+fn parse_impl_item(input: ParseStream<'_>) -> syn::Result<syn::ImplItem> {
+    // Probe on a fork so syn can still parse the whole item from its first attribute.
+    let ahead = input.fork();
+    let attrs = ahead.call(syn::Attribute::parse_outer)?;
+    if attrs.iter().any(crate::tracked_impl::is_tracked_attr) {
+        return input.parse();
     }
-    prefix.is_empty().then_some(item)
+
+    ahead.parse::<syn::Visibility>()?;
+    ahead.parse::<Option<syn::Token![default]>>()?;
+    if ahead.parse::<syn::Signature>().is_err() || !ahead.peek(syn::token::Brace) {
+        return input.parse();
+    }
+    ahead.parse::<Group>()?;
+
+    // Copy the original method, including the body as a single token tree.
+    let mut method = TokenStream::new();
+    while input.cursor() != ahead.cursor() {
+        method.extend([input.parse::<TokenTree>()?]);
+    }
+    Ok(syn::ImplItem::Verbatim(method))
 }
 
 #[cfg(test)]
@@ -166,24 +176,57 @@ mod tests {
     }
 
     #[test]
-    fn fall_back_for_trait_impls_and_other_items() {
+    fn preserve_ordinary_methods_in_mixed_impls() {
+        let ordinary = quote! {
+            #[inline]
+            pub const fn f() -> Array<{ N + 1 }> { todo!() }
+        };
+        let item = parse_inherent_impl(quote! {
+            /// Documented impl.
+            #[allow(dead_code)]
+            impl Ty {
+                #![allow(unused)]
+                const VALUE: usize = { 1 };
+                #ordinary
+                generate! { more }
+                type Output = u32;
+                #[salsa::tracked]
+                fn query(self, db: &dyn Db) -> u32 { Self::VALUE as u32 }
+                generate_more!();
+            }
+        })
+        .unwrap();
+        assert_eq!(item.attrs.len(), 3);
+        let [
+            syn::ImplItem::Const(_),
+            syn::ImplItem::Verbatim(tokens),
+            syn::ImplItem::Macro(_),
+            syn::ImplItem::Type(_),
+            syn::ImplItem::Fn(_),
+            syn::ImplItem::Macro(_),
+        ] = item.items.as_slice()
+        else {
+            panic!("unexpected impl items");
+        };
+        assert_eq!(tokens.to_string(), ordinary.to_string());
+    }
+
+    #[test]
+    fn fall_back_for_trait_impls_and_parse_errors() {
         assert!(parse_inherent_impl(quote! { impl Trait for Ty { fn f() {} } }).is_none());
-        assert!(
-            parse_inherent_impl(quote! {
-                impl Ty {
-                    const VALUE: usize = { 1 };
-                    fn f() {}
-                }
-            })
-            .is_none()
-        );
-        assert!(
-            parse_inherent_impl(quote! {
-                impl Ty {
-                    fn f() -> Array<{ N + 1 }> { todo!() }
-                }
-            })
-            .is_none()
-        );
+        for invalid in [
+            quote! { const VALUE: usize = ; },
+            quote! { fn bad(,) {} },
+            quote! { #[salsa::tracked] fn bad() { let = 1; } },
+            quote! { unfinished },
+        ] {
+            assert!(
+                parse_inherent_impl(quote! {
+                    impl Ty { fn ordinary() {} #invalid }
+                })
+                .is_none(),
+                "{invalid}"
+            );
+        }
     }
 }
