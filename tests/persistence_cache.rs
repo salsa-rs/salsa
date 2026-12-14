@@ -97,6 +97,23 @@ fn restore(bytes: &[u8]) -> Db {
 }
 
 #[test]
+fn restored_fingerprint_is_not_a_poisoned_cycle_head() {
+    #[salsa::tracked(persist(fingerprint = fingerprint), cycle_initial = |_, _, _, _| Ast(0))]
+    fn query(db: &dyn Database, source: Source) -> Ast {
+        Ast(*source.value(db))
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 7);
+    assert_eq!(query(&db, source).0, 7);
+    let root = query::cache_key(&db, source);
+    let bytes = save(&mut db, &[root]);
+
+    // A direct read in the same revision needs the value behind the fingerprint.
+    assert_eq!(query(&restore(&bytes), source).0, 7);
+}
+
+#[test]
 fn retains_reachable_high_durability_results() {
     use salsa::Durability;
 

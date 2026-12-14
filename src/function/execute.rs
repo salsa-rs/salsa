@@ -141,12 +141,17 @@ where
         let mut opt_old_memo = opt_old_memo;
         let mut iteration = IterationStamp::initial(cancellation_count);
 
+        // Only a provisional memo can seed an iteration or signal a panicked cycle head.
+        // A restored fingerprint can be verified in this revision and still need its
+        // value recomputed when a caller requests it.
+        //
         // An ordinary query doesn't memoize a cancelled execution. Match that behavior for
         // fixpoint queries: a memo from an abandoned cancellation epoch in this revision doesn't
         // seed the retry, while a memo from an older revision remains useful for backdating and
         // output bookkeeping. Cancellation counts are only comparable within a revision.
         if let Some(old_memo) = opt_old_memo
             && old_memo.header.verified_at.load() == current_revision
+            && old_memo.header.may_be_provisional()
         {
             match old_memo.header.previous_iteration(
                 database_key_index,
