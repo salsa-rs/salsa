@@ -1,0 +1,28 @@
+error[E0277]: the `storage` field must have type `salsa::Storage<Db>` or `ManuallyDrop<salsa::Storage<Db>>`
+  --> tests/compile-fail/db_storage_deref.rs:5:5
+   |
+ 3 | #[salsa::db]
+   | ------------ required by a bound introduced by this call
+ 4 | struct Db {
+ 5 |     storage: Pair,
+   |     ^^^^^^^ found `Pair`
+   |
+help: the trait `salsa::storage::StorageField<Db>` is not implemented for `Pair`
+  --> tests/compile-fail/db_storage_deref.rs:11:1
+   |
+11 | struct Pair {
+   | ^^^^^^^^^^^
+help: the following other types implement trait `salsa::storage::StorageField<Db>`
+  --> src/storage.rs
+   |
+   | impl<Db> StorageField<Db> for Storage<Db> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Storage<Db>`
+   | impl<Db> StorageField<Db> for std::mem::ManuallyDrop<Storage<Db>> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ManuallyDrop<Storage<Db>>`
+note: required by a bound in `salsa::plumbing::HasStorage::assert_storage_field`
+  --> src/storage.rs
+   |
+   | pub unsafe trait HasStorage: Database + Sized {
+...
+   |     fn assert_storage_field(_: &impl StorageField<Self>) {}
+   |                                      ^^^^^^^^^^^^^^^^^^ required by this bound in `HasStorage::assert_storage_field`

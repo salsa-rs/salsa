@@ -98,7 +98,8 @@ pub fn accumulator(args: TokenStream, input: TokenStream) -> TokenStream {
 /// This macro accepts no options. Its effect depends on the annotated item:
 ///
 /// - On a struct, it implements Salsa's storage plumbing. The struct must have named fields and
-///   one of them must be named `storage`, conventionally with type [`salsa::Storage<Self>`].
+///   one of them must be named `storage` with type [`salsa::Storage<Self>`] or
+///   `ManuallyDrop<salsa::Storage<Self>>`.
 /// - On a trait, it adds the hidden methods Salsa uses to view a database as that trait. Database
 ///   traits conventionally extend [`salsa::Database`].
 /// - On a trait implementation, it implements those hidden view methods. Every implementation of

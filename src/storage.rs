@@ -72,12 +72,27 @@ impl<Db: Database> StorageHandle<Db> {
 ///
 /// # Safety
 ///
-/// The `storage` and `storage_mut` fields must both return a reference to the same
+/// The `storage` and `storage_mut` methods must both return a reference to the same
 /// storage field which must be owned by `self`.
 pub unsafe trait HasStorage: Database + Sized {
     fn storage(&self) -> &Storage<Self>;
     fn storage_mut(&mut self) -> &mut Storage<Self>;
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn assert_storage_field(_: &impl StorageField<Self>) {}
 }
+
+// Do not re-export this trait. Both accessors must reach the same storage, which
+// arbitrary implementations of `Deref` and `DerefMut` need not guarantee.
+#[diagnostic::on_unimplemented(
+    message = "the `storage` field must have type `salsa::Storage<{Db}>` or `ManuallyDrop<salsa::Storage<{Db}>>`",
+    label = "found `{Self}`"
+)]
+pub trait StorageField<Db> {}
+
+impl<Db> StorageField<Db> for Storage<Db> {}
+impl<Db> StorageField<Db> for std::mem::ManuallyDrop<Storage<Db>> {}
 
 /// Concrete implementation of the [`Database`] trait with local state that can be used to drive computations.
 pub struct Storage<Db> {

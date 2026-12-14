@@ -82,6 +82,8 @@ impl DbMacro {
 
     fn has_storage_impl(&self, input: &syn::ItemStruct) -> syn::Result<TokenStream> {
         let storage = self.find_storage_field(input)?;
+        let mut field = self.hygiene.ident("storage");
+        field.set_span(storage.span());
         let db = &input.ident;
         let zalsa = self.hygiene.ident("zalsa");
 
@@ -91,10 +93,14 @@ impl DbMacro {
             const _: () = {
                 use salsa::plumbing as #zalsa;
 
+                // SAFETY: Destructuring requires a field on the database itself. Check its
+                // type before either accessor can apply a user-defined deref coercion.
                 unsafe impl #zalsa::HasStorage for #db {
                     #[inline(always)]
                     fn storage(&self) -> &#zalsa::Storage<Self> {
-                        &self.#storage
+                        let Self { #storage: #field, .. } = self;
+                        <Self as #zalsa::HasStorage>::assert_storage_field(#field);
+                        #field
                     }
 
                     #[inline(always)]
