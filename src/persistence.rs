@@ -395,7 +395,7 @@ impl dyn Database {
         let mut pending = roots.to_vec();
         let mut seen = SeenQueries::default();
         let mut has_untracked_reads = false;
-        let mut creators = FxHashMap::default();
+        let mut omitted = Vec::new();
         let mut keys = FxHashMap::<IngredientIndex, Vec<DatabaseKeyIndex>>::default();
         let mut sequential = QueryBatch::default();
         // Deduplicate a frontier before parallel workers inspect its memos. The shared
@@ -427,9 +427,7 @@ impl dyn Database {
                 for (ingredient, owner) in batch.retained.drain(..) {
                     keys.entry(ingredient).or_default().push(owner);
                 }
-                for (key, outputs) in batch.producers.drain(..) {
-                    creators.extend(outputs.iter().map(|&(identity, id)| (id, (key, identity))));
-                }
+                omitted.append(&mut batch.producers);
             }
         }
 
@@ -478,7 +476,18 @@ impl dyn Database {
         }
         let mut query_blocks = Vec::new();
         let empty = IdentityRows::default();
-        for (block, references) in encode_batch(keys, &empty)? {
+        // Only object tracing needs to look up the producers of tracked structs.
+        // Size the index once, then build it in parallel with query serialization.
+        let index_creators = || {
+            let count = omitted.iter().map(|(_, outputs)| outputs.len()).sum();
+            let mut creators = FxHashMap::with_capacity_and_hasher(count, Default::default());
+            for (key, outputs) in &omitted {
+                creators.extend(outputs.iter().map(|(identity, id)| (*id, (key, identity))));
+            }
+            creators
+        };
+        let (queries, creators) = rayon::join(|| encode_batch(keys, &empty), index_creators);
+        for (block, references) in queries? {
             query_blocks.push(block);
             pending.extend(references);
         }
@@ -513,8 +522,10 @@ impl dyn Database {
                 }
                 // The value of an omitted producer is never written. Save the identity
                 // of each of its reachable outputs so that executing it can reuse that ID.
-                if let Some(&(creator, identity)) =
-                    creators.get(&id).or_else(|| zalsa.cache_creators.get(&id))
+                if let Some((creator, identity)) = creators
+                    .get(&id)
+                    .map(|&(key, identity)| (*key, *identity))
+                    .or_else(|| zalsa.cache_creators.get(&id).copied())
                 {
                     identities
                         .0

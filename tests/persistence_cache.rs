@@ -403,6 +403,31 @@ fn identity_metadata_keeps_only_referenced_outputs() {
     assert_eq!(produce_pair(&db, source).0.as_id(), id);
 }
 
+#[test]
+fn replacement_keeps_ids_from_restored_and_new_producers() {
+    use salsa::plumbing::AsId;
+
+    let mut db = Db::default();
+    let original = Source::new(&db, 0);
+    let original_id = first_node(&db, original).as_id();
+    let mut roots = vec![first_node::cache_key(&db, original)];
+    let mut db = restore(&save(&mut db, &roots));
+
+    // Leave the original producer unexecuted and add enough new producers to
+    // trace multiple batches. Each producer has only one reachable output.
+    let mut expected = vec![(original, original_id)];
+    for value in 1..=300 {
+        let source = Source::new(&db, value);
+        expected.push((source, first_node(&db, source).as_id()));
+        roots.push(first_node::cache_key(&db, source));
+    }
+
+    let db = restore(&save(&mut db, &roots));
+    for (source, id) in expected {
+        assert_eq!(produce_pair(&db, source).0.as_id(), id);
+    }
+}
+
 #[salsa::input(singleton)]
 struct LocalSetting {
     value: u32,
