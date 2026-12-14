@@ -256,13 +256,6 @@ impl Zalsa {
         self.runtime.table()
     }
 
-    /// Returns a mutable reference to the [`Table`] used to store the value of salsa structs
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn table_mut(&mut self) -> &mut Table {
-        self.runtime.table_mut()
-    }
-
     /// Returns the [`MemoTable`][] for the salsa struct with the given id
     pub(crate) fn memo_table_for<T: SalsaStructInDb>(&self, id: Id) -> MemoTableWithTypes<'_> {
         // SAFETY: We are supplying the correct current revision.
@@ -435,19 +428,6 @@ impl Zalsa {
             .get_mut(index)
             .unwrap_or_else(|| panic!("index `{index}` is uninitialized"));
         (ingredient.as_mut(), &mut self.runtime)
-    }
-
-    /// **NOT SEMVER STABLE**
-    #[doc(hidden)]
-    pub fn take_ingredient(&mut self, index: IngredientIndex) -> Box<dyn Ingredient> {
-        self.ingredients_vec.remove(index.as_u32() as usize)
-    }
-
-    /// **NOT SEMVER STABLE**
-    #[doc(hidden)]
-    pub fn replace_ingredient(&mut self, index: IngredientIndex, ingredient: Box<dyn Ingredient>) {
-        self.ingredients_vec
-            .insert(index.as_u32() as usize, ingredient);
     }
 
     /// **NOT SEMVER STABLE**

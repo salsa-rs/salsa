@@ -583,13 +583,13 @@ where
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -748,6 +748,7 @@ mod persistence {
     use super::{Configuration, IngredientImpl, Memo};
     use crate::hash::{FxHashSet, FxIndexSet};
     use crate::plumbing::{MemoIngredientMap, SalsaStructInDb};
+    use crate::table::Table;
     use crate::zalsa::Zalsa;
     use crate::zalsa_local::persistence::PersistentQueryOrigin;
     use crate::zalsa_local::{QueryEdge, QueryOriginRef};
@@ -905,7 +906,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -937,7 +938,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((key, memo)) = access.next_entry::<&str, Memo<C>>()? {
                 let (ingredient_index, id) = key
@@ -955,7 +956,7 @@ mod persistence {
 
                 // SAFETY: Deserialization holds exclusive database access. The slot was restored
                 // before its memos, but its saved revision may differ from the current runtime.
-                let memo_table = unsafe { zalsa.table().dyn_memos_unchecked(id) };
+                let memo_table = unsafe { table.dyn_memos_unchecked(id) };
 
                 memo_table.insert(
                     memo_ingredient_index,
