@@ -143,6 +143,13 @@ macro_rules! setup_tracked_fn {
 
             $zalsa::macro_if! {
                 if $needs_interner {
+                    #[allow(unused_lifetimes)]
+                    fn _assert_interned_inputs_are_salsa_values<$db_lt>() {
+                        use $zalsa::SalsaValueFallback as _;
+                        $($assert_interned_inputs_are_salsa_values)*
+                    }
+                    let _ = _assert_interned_inputs_are_salsa_values;
+
                     #[derive(Copy, Clone)]
                     struct $InternedData<$db_lt>(
                         ::salsa::Id,
@@ -201,13 +208,9 @@ macro_rules! setup_tracked_fn {
                         }
                     }
 
-                    // SAFETY: The generated assertions prove every field
+                    // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
-                        fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                            $($assert_interned_inputs_are_salsa_values)*
-                        }
-
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
                             line: line!(),
@@ -307,14 +310,12 @@ macro_rules! setup_tracked_fn {
                 }
             }
 
-            // SAFETY: The generated assertion proves the output is either
+            $($assert_output_is_salsa_value_or_static)*
+
+            // SAFETY: The generated assertion above proves the output is either
             // a `SalsaValue` or the same `'static` type for every database lifetime.
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
             unsafe impl $zalsa::function::Configuration for $Configuration {
-                fn __salsa_assert_output<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                    $($assert_output_is_salsa_value_or_static)*
-                }
-
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),

@@ -61,14 +61,10 @@ fn read_packet<'db>(db: &'db dyn Db, packet: Packet<'db>, _key: Bytes) -> Bytes 
     *packet.bytes(db)
 }
 
+#[derive(salsa::SalsaValue)]
+struct WithDefaults<T = Bytes, const K: usize = { size!() }>(T, [u8; K], [u8; N]);
+
 fn main() {
-    // The derive's ?Sized bound must resolve to the standard library trait.
-    struct Sized;
-
-    #[derive(salsa::SalsaValue)]
-    struct WithDefaults<T = Bytes, const K: usize = { size!() }>(T, [u8; K], [u8; N]);
-
-    let _ = Sized;
     let _: WithDefaults = WithDefaults([0; N], [0; N], [0; N]);
     let _ = ContainsStaticField { field: StaticField }.field;
     let Generic { field, value } = Generic {

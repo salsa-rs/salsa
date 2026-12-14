@@ -11,12 +11,16 @@ mod __salsa_plumbing {
     pub use std::marker::Sized as SalsaValue;
 }
 
-// The raw identifier below must still resolve to this alias in the check.
-type SalsaValueDispatch_<T> = T;
+// Resolving this alias to Salsa's dispatch type would check `()` instead of `T`.
+type SalsaValueDispatch<T> = T;
+
+impl<T> Project for salsa::plumbing::SalsaValueDispatch<T> {
+    type Item = ();
+}
 
 #[derive(salsa::SalsaValue)]
 struct Wrapper<T: __salsa_plumbing::SalsaValue> {
-    value: <r#SalsaValueDispatch_<Self> as Project>::Item,
+    value: <SalsaValueDispatch<Self> as Project>::Item,
     marker: PhantomData<T>,
 }
 

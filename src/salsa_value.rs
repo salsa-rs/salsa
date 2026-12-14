@@ -35,9 +35,45 @@ use crate::sync::Arc;
 )]
 pub unsafe trait SalsaValue {}
 
-/// Gives the derive a place to check its fields with `Self` and the impl bounds in scope.
+/// Selects an explicit [`SalsaValue`] implementation or an unchanged `'static` value.
 #[doc(hidden)]
-pub trait AssertSalsaValueFields {
+pub mod helper {
+    use std::marker::PhantomData;
+
+    use super::SalsaValue;
+
+    /// Implemented by `#[derive(SalsaValue)]` so rustc checks the fields in
+    /// the same context as the generated `SalsaValue` impl.
+    pub trait AssertSalsaValueFields {
+        fn assert_fields();
+    }
+
+    pub struct Dispatch<T: ?Sized>(PhantomData<T>);
+
+    impl<T: ?Sized + SalsaValue> Dispatch<T> {
+        pub fn assert_salsa_value() {}
+    }
+
+    /// A downstream crate must not be able to replace the `'static` check by
+    /// supplying a local type as a trait argument.
+    ///
+    /// ```compile_fail
+    /// use salsa::plumbing::{SalsaValueDispatch as Dispatch, SalsaValueFallback as Fallback};
+    ///
+    /// struct Local;
+    ///
+    /// impl<T: Copy> Fallback<Local> for Dispatch<T> {
+    ///     fn assert_salsa_value() {}
+    /// }
+    /// ```
+    pub trait Fallback {
+        fn assert_salsa_value();
+    }
+
+    impl<T: ?Sized + 'static> Fallback for Dispatch<T> {
+        fn assert_salsa_value() {}
+    }
+
     /// Generated paths must resolve to Salsa even when the field comes from
     /// Rust 2015, where an absolute path can name a local module.
     ///
@@ -46,8 +82,9 @@ pub trait AssertSalsaValueFields {
     /// extern crate salsa as real;
     ///
     /// mod salsa {
-    ///     pub trait SalsaValue {}
-    ///     impl<T: ?Sized> SalsaValue for T {}
+    ///     pub mod plumbing {
+    ///         pub fn assert_salsa_value<T>() {}
+    ///     }
     /// }
     ///
     /// type Borrow<'a> = &'a str;
@@ -56,8 +93,7 @@ pub trait AssertSalsaValueFields {
     /// pub struct Bad<'db>(pub Borrow<'db>);
     /// # fn main() {}
     /// ```
-    #[doc(hidden)]
-    fn assert_fields();
+    pub const fn assert_salsa_value<T: ?Sized + SalsaValue>() {}
 }
 
 macro_rules! salsa_values {

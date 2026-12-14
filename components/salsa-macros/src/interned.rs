@@ -151,19 +151,19 @@ impl Macro {
         } else {
             syn::parse_quote!(#struct_ident)
         };
-        let assert_fields_are_salsa_values = field_tys
+        let assert_fields_are_salsa_values: TokenStream = field_tys
             .iter()
             .zip(field_manual_retention_proofs)
             .map(|(field_ty, proof)| {
                 if self.args.non_salsa_values.is_some() && proof.is_none() {
-                    Ok(quote! {})
+                    quote! {}
                 } else {
                     crate::salsa_value::assert_salsa_value_field_with_proof(
                         &db_lt, field_ty, proof, &self_type,
                     )
                 }
             })
-            .collect::<syn::Result<TokenStream>>()?;
+            .collect();
 
         Ok(crate::debug::dump_tokens(
             struct_ident,

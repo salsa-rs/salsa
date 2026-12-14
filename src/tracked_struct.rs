@@ -41,10 +41,6 @@ pub mod tracked_field;
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
 pub unsafe trait Configuration: Sized + 'static {
-    // The signature ties the generated field checks to this crate's SalsaValue.
-    #[doc(hidden)]
-    fn __salsa_assert_fields(_: &dyn crate::SalsaValue) {}
-
     const LOCATION: crate::ingredient::Location;
 
     /// The debug name of the tracked struct.

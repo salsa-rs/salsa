@@ -20,7 +20,7 @@ help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
              (A, B, C, D, E)
              (A, B, C, D, E, F)
            and $N others
-note: required by a bound in `_::<impl salsa::plumbing::interned::Configuration for ConditionalInterned<'static>>::__salsa_assert_fields::_assert_manual_retention_proof`
+note: required by a bound in `_::_assert_fields_are_salsa_values::_assert_manual_retention_proof`
   --> tests/compile-fail/salsa_struct_conditional_proof.rs:11:52
    |
  9 | #[salsa::interned]
@@ -51,7 +51,7 @@ help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
              (A, B, C, D, E)
              (A, B, C, D, E, F)
            and $N others
-note: required by a bound in `_::<impl salsa::plumbing::interned::Configuration for ConditionalInternedWithItemEscape<'static>>::__salsa_assert_fields::_assert_manual_retention_proof`
+note: required by a bound in `_::_assert_fields_are_salsa_values::_assert_manual_retention_proof`
   --> tests/compile-fail/salsa_struct_conditional_proof.rs:17:52
    |
 15 | #[salsa::interned(unsafe(non_salsa_values))]
@@ -82,7 +82,7 @@ help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
              (A, B, C, D, E)
              (A, B, C, D, E, F)
            and $N others
-note: required by a bound in `_::<impl salsa::plumbing::tracked_struct::Configuration for ConditionalTracked<'static>>::__salsa_assert_fields::_assert_manual_retention_proof`
+note: required by a bound in `_::_assert_fields_are_salsa_values::_assert_manual_retention_proof`
   --> tests/compile-fail/salsa_struct_conditional_proof.rs:23:52
    |
 21 | #[salsa::tracked]

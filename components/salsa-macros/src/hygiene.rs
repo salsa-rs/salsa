@@ -55,9 +55,7 @@ impl Hygiene {
         // cases where people wrote `foo` instead of `#foo` or `$foo` in the generated code.
         let mut buffer = format!("{}_", text.as_ref());
 
-        while self.user_tokens.contains(&buffer)
-            || self.user_tokens.contains(&format!("r#{buffer}"))
-        {
+        while self.user_tokens.contains(&buffer) {
             buffer.push('_');
         }
 
