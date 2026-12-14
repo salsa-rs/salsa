@@ -175,6 +175,7 @@ pub fn current_revision<Db: ?Sized + Database>(db: &Db) -> Revision {
 #[cfg(feature = "persistence")]
 mod persistence {
     use crate::plumbing::Ingredient;
+    use crate::table::Table;
     use crate::zalsa::Zalsa;
     use crate::{Database, IngredientIndex, Runtime};
 
@@ -374,14 +375,9 @@ mod persistence {
             while let Some(index) = access.next_key::<u32>()? {
                 let index = IngredientIndex::new(index);
 
-                // Remove the ingredient temporarily, to avoid holding an overlapping mutable borrow
-                // to the ingredient as well as the database.
-                let mut ingredient = zalsa.take_ingredient(index);
-
-                // Deserialize the ingredient.
-                access.next_value_seed(DeserializeIngredient(&mut *ingredient, zalsa))?;
-
-                zalsa.replace_ingredient(index, ingredient);
+                // Keep cached ingredient indices valid even if deserialization fails or panics.
+                let (ingredient, runtime) = zalsa.lookup_ingredient_mut(index);
+                access.next_value_seed(DeserializeIngredient(ingredient, runtime.table_mut()))?;
             }
 
             Ok(())
@@ -399,7 +395,7 @@ mod persistence {
         }
     }
 
-    struct DeserializeIngredient<'db>(&'db mut dyn Ingredient, &'db mut Zalsa);
+    struct DeserializeIngredient<'db>(&'db mut dyn Ingredient, &'db mut Table);
 
     impl<'de> serde::de::DeserializeSeed<'de> for DeserializeIngredient<'_> {
         type Value = ();
@@ -410,9 +406,9 @@ mod persistence {
         {
             let deserializer = &mut <dyn erased_serde::Deserializer>::erase(deserializer);
 
-            self.0
-                .deserialize(self.1, deserializer)
-                .map_err(serde::de::Error::custom)
+            // SAFETY: `DeserializeIngredients` borrows the ingredient and its runtime
+            // together from the same database via `lookup_ingredient_mut`.
+            unsafe { self.0.deserialize(self.1, deserializer) }.map_err(serde::de::Error::custom)
         }
     }
 }

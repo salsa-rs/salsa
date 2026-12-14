@@ -1226,13 +1226,13 @@ where
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut crate::table::Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -1674,6 +1674,7 @@ mod persistence {
 
     use super::{AtomicDurability, AtomicRevision, Configuration, IngredientImpl, LruEntry, Value};
     use crate::plumbing::Ingredient;
+    use crate::table::Table;
     use crate::table::memo::MemoTable;
     use crate::zalsa::Zalsa;
     use crate::{Durability, Id, Revision};
@@ -1769,7 +1770,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -1801,7 +1802,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((id, value)) = access.next_entry::<u64, DeserializeValue<C>>()? {
                 let id = Id::from_bits(id);
@@ -1827,7 +1828,7 @@ mod persistence {
                 };
 
                 // Force initialize the relevant page.
-                zalsa.table_mut().force_page::<Value<C>>(
+                table.force_page::<Value<C>>(
                     page_idx,
                     ingredient.ingredient_index(),
                     ingredient.memo_table_types(),
@@ -1835,10 +1836,9 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: We have a mutable reference to the database.
+                // SAFETY: The exclusive table borrow makes us the only writer to this page.
                 let (allocated_id, value) = unsafe {
-                    zalsa
-                        .table()
+                    table
                         .page(page_idx)
                         .allocate(page_idx, |_| value)
                         .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))

@@ -220,11 +220,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         unimplemented!("called `serialize` on ingredient where `should_serialize` returns `false`")
     }
 
-    /// Deserialize the ingredient.
+    /// Restore the ingredient and its entries in the database's table.
+    ///
+    /// # Safety
+    ///
+    /// `table` must belong to the same database as this ingredient. Interned
+    /// ingredients retain pointers to the slots allocated during deserialization.
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        _zalsa: &mut Zalsa,
+        _table: &mut Table,
         _deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         unimplemented!(
