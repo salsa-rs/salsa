@@ -208,6 +208,11 @@ fn unsized_fields() {
 
     assert_salsa_value::<Box<Slice<u8>>>();
     assert_salsa_value::<std::sync::Arc<Markers<'_>>>();
-    let db = salsa::DatabaseImpl::default();
-    assert_eq!(&bytes(&db).0, &[1, 2, 3]);
+    assert_salsa_value::<Box<Tail<[u8]>>>();
+
+    #[cfg(feature = "inventory")]
+    {
+        let db = salsa::DatabaseImpl::default();
+        assert_eq!(&bytes(&db).0, &[1, 2, 3]);
+    }
 }
