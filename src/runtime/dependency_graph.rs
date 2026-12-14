@@ -226,26 +226,16 @@ impl DependencyGraph {
     pub(super) fn thread_id_of_transferred_query(
         &self,
         database_key: DatabaseKeyIndex,
-        skip_over: Option<DatabaseKeyIndex>,
+        transferring: Option<DatabaseKeyIndex>,
     ) -> Option<ThreadId> {
-        let &(mut resolved_thread, owner) = self.transferred.get(&database_key)?;
-
-        let mut current_owner = owner;
-
-        while let Some(&(next_thread, next_key)) = self.transferred.get(&current_owner) {
-            current_owner = next_key;
-
-            // Ignore the `skip_over` key. E.g. if we have `a -> b -> c` and we want to resolve `a` but are transferring `b` to `c`, then
-            // we don't want to resolve `a` to the owner of `c`. But for `a -> c -> b`, we want resolve `a` to the owner of `c` and not `b`
-            // (because `b` will be owned by `a`).
-            if Some(next_key) == skip_over {
-                continue;
-            }
-
-            resolved_thread = next_thread;
+        let mut current = database_key;
+        let mut thread = None;
+        while let Some(&(owner_thread, owner)) = self.transferred.get(&current) {
+            debug_assert_ne!(Some(owner), transferring, "transfer to a descendant");
+            current = owner;
+            thread = Some(owner_thread);
         }
-
-        Some(resolved_thread)
+        thread
     }
 
     /// Modifies the graph so that the lock on `query` (currently owned by `current_thread`) is
@@ -268,8 +258,7 @@ impl DependencyGraph {
         let new_owner_thread = match new_owner_id {
             SyncOwner::Thread(thread) => thread,
             SyncOwner::Transferred => {
-                // Skip over `query` to skip over any existing mapping from `new_owner` to `query` that may
-                // exist from previous transfers.
+                // The destination must be outside the subtree we're transferring.
                 dg.thread_id_of_transferred_query(new_owner, Some(query))
                     .expect("new owner should be blocked on `query`")
             }
@@ -280,91 +269,18 @@ impl DependencyGraph {
             "new owner {new_owner:?} ({new_owner_thread:?}) must be blocked on {query:?} ({current_thread:?})"
         );
 
-        let thread_changed = match dg.transferred.entry(query) {
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                // Transfer `c -> b` and there's no existing entry for `c`.
-                entry.insert((new_owner_thread, new_owner));
-                current_thread != new_owner_thread
-            }
-            std::collections::hash_map::Entry::Occupied(mut entry) => {
-                // If we transfer to the same owner as before, return immediately as this is a no-op.
-                if entry.get() == &(new_owner_thread, new_owner) {
-                    return None;
-                }
+        // Reexecution detaches the old transfer before running the query.
+        // Even when a later iteration picks a different cycle head, the
+        // transferring query is always the root of its own lock tree.
+        debug_assert_ne!(query, new_owner);
+        let previous = dg.transferred.insert(query, (new_owner_thread, new_owner));
+        debug_assert!(previous.is_none(), "transferring a non-root query");
+        dg.transferred_dependents
+            .entry(new_owner)
+            .or_default()
+            .push(query);
 
-                // `Transfer `c -> b` after a previous `c -> d` mapping.
-                // Update the owner and remove the query from the old owner's dependents.
-                let &(old_owner_thread, old_owner) = entry.get();
-
-                // For the example below, remove `d` from `b`'s dependents.`
-                dg.transferred_dependents
-                    .get_mut(&old_owner)
-                    .unwrap()
-                    .remove(&query);
-
-                entry.insert((new_owner_thread, new_owner));
-
-                // If we have `c -> a -> d` and we now insert a mapping `d -> c`, rewrite the mapping to
-                // `d -> c -> a` to avoid cycles.
-                //
-                // Or, starting with `e -> c -> a -> d -> b` insert `d -> c`. We need to rewrite the tree to
-                // ```
-                // e -> c -> a -> b
-                // d /
-                // ```
-                //
-                // A cycle between transfers can occur when a later iteration has a different outer most query than
-                // a previous iteration. The second iteration then hits `cycle_initial` for a different head, (e.g. for `c` where it previously was `d`).
-                let mut last_segment = dg.transferred.entry(new_owner);
-
-                while let std::collections::hash_map::Entry::Occupied(mut entry) = last_segment {
-                    let source = *entry.key();
-                    let next_target = entry.get().1;
-
-                    // If it's `a -> d`, remove `a -> d` and insert an edge from `a -> b`
-                    if next_target == query {
-                        tracing::trace!(
-                            "Remap edge {source:?} -> {next_target:?} to {source:?} -> {old_owner:?} to prevent a cycle",
-                        );
-
-                        // Remove `a` from the dependents of `d` and remove the mapping from `a -> d`.
-                        dg.transferred_dependents
-                            .get_mut(&query)
-                            .unwrap()
-                            .remove(&source);
-
-                        // if the old mapping was `c -> d` and we now insert `d -> c`, remove `c -> d`
-                        if old_owner == new_owner {
-                            entry.remove();
-                        } else {
-                            // otherwise (when `d` pointed to some other query, e.g. `b` in the example),
-                            // add an edge from `a` to `b`
-                            entry.insert((old_owner_thread, old_owner));
-                            dg.transferred_dependents
-                                .get_mut(&old_owner)
-                                .unwrap()
-                                .push(source);
-                        }
-
-                        break;
-                    }
-
-                    last_segment = dg.transferred.entry(next_target);
-                }
-
-                // We simply assume here that the thread has changed because we'd have to walk the entire
-                // transferred chaine of `old_owner` to know if the thread has changed. This won't save us much
-                // compared to just updating all dependent threads.
-                true
-            }
-        };
-
-        // Register `c` as a dependent of `b`.
-        let all_dependents = dg.transferred_dependents.entry(new_owner).or_default();
-        debug_assert!(!all_dependents.contains(&new_owner));
-        all_dependents.push(query);
-
-        if thread_changed {
+        if current_thread != new_owner_thread {
             tracing::debug!("Unblocking new owner of transfer target {new_owner:?}");
             dg.unblock_transfer_target(query, new_owner_thread);
             dg.update_transferred_edges(query, new_owner_thread);
@@ -372,9 +288,7 @@ impl DependencyGraph {
             // Block on the new owner, unless new owner is blocked on this query.
             // This is necessary to avoid a race between `fetch` completing and `provisional_retry` blocking on the
             // first cycle head.
-            if current_thread != new_owner_thread
-                && !dg.depends_on(new_owner_thread, current_thread)
-            {
+            if !dg.depends_on(new_owner_thread, current_thread) {
                 crate::tracing::debug!(
                     "block_on: thread {current_thread:?} is blocking on {new_owner:?} in thread {new_owner_thread:?}",
                 );
@@ -530,10 +444,6 @@ where
         debug_assert!(!self.0.contains(&value));
 
         self.0.push(value);
-    }
-
-    fn contains(&self, value: &T) -> bool {
-        self.0.contains(value)
     }
 
     fn remove(&mut self, value: &T) -> bool {
