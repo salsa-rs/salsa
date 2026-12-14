@@ -29,7 +29,7 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     let mut declared_lifetimes = input.generics.lifetimes();
     let declared_lifetime = declared_lifetimes
         .next()
-        .map(|parameter| &parameter.lifetime);
+        .map(|parameter| parameter.lifetime.clone());
     if declared_lifetimes.next().is_some() {
         return Err(syn::Error::new_spanned(
             &input.generics,
@@ -75,13 +75,14 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     // The assertion function is outside the impl, so expand `Self` in its bounds too.
     ChangeSelfPath::new(&derived_type, None).visit_generics_mut(&mut generics);
     let (impl_generics, _, where_clause) = generics.split_for_impl();
-    let field_assertions = checked_fields
-        .iter()
-        .filter(|field| field.proof.is_none())
-        .map(|field| {
-            let ty = replace_self_type(field.ty, &derived_type);
-            assert_salsa_value_or_static_expr(declared_lifetime, &zalsa, &ty)
-        });
+    let assertion_lifetime =
+        declared_lifetime.unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
+
+    let field_assertions = checked_fields.iter().map(|CheckedField { ty, proof }| {
+        let ty = replace_self_type(ty, &derived_type);
+
+        assert_salsa_value_field(&assertion_lifetime, &zalsa, &ty, proof.is_some())
+    });
 
     let tokens = quote! {
         #implementation
@@ -281,13 +282,26 @@ pub(crate) fn assert_salsa_value_or_static(
         return assert_tracked_output_is_salsa_value(db_lt, zalsa, ty);
     }
 
-    let assertion = assert_salsa_value_or_static_expr(Some(db_lt), zalsa, ty);
+    let assertion = assert_salsa_value_or_static_expr(db_lt, zalsa, ty);
     quote! {
         fn _assert_output_is_salsa_value_or_static() {
             use #zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
             #assertion
         }
         let _ = _assert_output_is_salsa_value_or_static;
+    }
+}
+
+pub(crate) fn assert_salsa_value_field(
+    db_lt: &syn::Lifetime,
+    zalsa: &syn::Ident,
+    ty: &syn::Type,
+    has_manual_retention_proof: bool,
+) -> TokenStream {
+    if has_manual_retention_proof {
+        quote! {}
+    } else {
+        assert_salsa_value_or_static_expr(db_lt, zalsa, ty)
     }
 }
 
@@ -299,7 +313,7 @@ pub(crate) fn assert_salsa_value_field_with_proof(
     self_type: &syn::Type,
 ) -> TokenStream {
     match proof {
-        None => assert_salsa_value_or_static_expr(Some(db_lt), zalsa, ty),
+        None => assert_salsa_value_or_static_expr(db_lt, zalsa, ty),
         Some(ManualRetentionProof::Unconditional) => quote! {},
         Some(ManualRetentionProof::Conditional(predicates)) => {
             let predicates = predicates
@@ -345,14 +359,12 @@ fn assert_tracked_output_is_salsa_value(
     }
 }
 
-pub(crate) fn assert_salsa_value_or_static_expr(
-    db_lt: Option<&syn::Lifetime>,
+fn assert_salsa_value_or_static_expr(
+    db_lt: &syn::Lifetime,
     zalsa: &syn::Ident,
     ty: &syn::Type,
 ) -> TokenStream {
-    if let Some(db_lt) = db_lt
-        && crate::xform::uses_lifetime(ty, db_lt)
-    {
+    if crate::xform::uses_lifetime(ty, db_lt) {
         if is_db_reference(ty, db_lt) {
             return syn::Error::new_spanned(
                 ty,
