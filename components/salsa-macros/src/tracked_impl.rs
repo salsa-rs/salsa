@@ -13,27 +13,12 @@ use crate::xform::{ChangeLt, ChangeSelfPath};
 pub(crate) fn tracked_impl(
     args: proc_macro::TokenStream,
     item: syn::ItemImpl,
+    input: &proc_macro::TokenStream,
 ) -> syn::Result<TokenStream> {
-    // Generated names are local to the tracked methods. Ordinary methods
-    // cannot capture them and can be large, so avoid walking their tokens.
-    let hygiene = if item.trait_.is_none()
-        && item
-            .items
-            .iter()
-            .any(|m| matches!(m, syn::ImplItem::Verbatim(_)))
-    {
-        let attrs = &item.attrs;
-        let generics = &item.generics;
-        let ty = &item.self_ty;
-        let where_clause = &generics.where_clause;
-        let members = item
-            .items
-            .iter()
-            .filter(|m| !matches!(m, syn::ImplItem::Verbatim(_)));
-        Hygiene::from2(&quote!(#(#attrs)* #generics #ty #where_clause #(#members)*))
-    } else {
-        Hygiene::from2(&item)
-    };
+    // An ordinary method can mention a name used indirectly by a macro
+    // inside a tracked method. Keep reserving names from the entire impl,
+    // including the bodies we leave unparsed.
+    let hygiene = Hygiene::from1(input);
     let _: Nothing = syn::parse(args)?;
     let m = Macro { hygiene };
     let generated = m.try_generate(item)?;

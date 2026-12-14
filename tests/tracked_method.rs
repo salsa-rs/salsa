@@ -74,3 +74,35 @@ fn debug_name() {
             "salsa_event(WillExecute { database_key: MyInput::tracked_trait_fn_(Id(0)) })",
         ]"#]]);
 }
+
+// The macro hides the reference to `read_` from the tracked method. The
+// ordinary method still reserves that name for the module-level helper.
+fn read_(db: &dyn salsa::Database, input: MyInput) -> u32 {
+    input.field(db)
+}
+
+macro_rules! invoke {
+    ($db:expr, $input:expr) => {
+        read_($db, $input)
+    };
+}
+
+#[salsa::tracked]
+impl MyInput {
+    fn ordinary_read(self, db: &dyn salsa::Database) -> u32 {
+        read_(db, self)
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn read(self, db: &dyn salsa::Database) -> u32 {
+        invoke!(db, self)
+    }
+}
+
+#[test]
+fn ordinary_method_reserves_helper_name() {
+    let db = salsa::DatabaseImpl::new();
+    let input = MyInput::new(&db, 42);
+    assert_eq!(input.ordinary_read(&db), 42);
+    assert_eq!(input.read(&db), 42);
+}
