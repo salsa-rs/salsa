@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
-use proc_macro2::TokenStream;
-use syn::{Attribute, parse::Parse, spanned::Spanned, visit::Visit, visit_mut::VisitMut};
+use proc_macro2::{Span, TokenStream};
+use syn::{Attribute, parse::Parse, spanned::Spanned, visit::Visit};
 
 use crate::kw;
 use crate::xform::{ChangeLt, ChangeSelfPath};
@@ -52,11 +52,9 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     }
 
     let ident = &input.ident;
-    let (_, type_generics, _) = input.generics.split_for_impl();
-    let derived_type = syn::parse_quote!(#ident #type_generics);
-
-    let mut generics = add_field_bounds(input.generics.clone(), &checked_fields, &derived_type);
-    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let generics = add_field_bounds(input.generics, &checked_fields);
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+    let derived_type = quote!(#ident #type_generics);
 
     let implementation = quote! {
         #[automatically_derived]
@@ -71,29 +69,25 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
         return Ok(crate::debug::dump_tokens(&input.ident, implementation));
     }
 
-    // The assertion function is outside the impl, so expand `Self` in its bounds too.
-    ChangeSelfPath::new(&derived_type, None).visit_generics_mut(&mut generics);
-    let (impl_generics, _, where_clause) = generics.split_for_impl();
     let assertion_lifetime =
         declared_lifetime.unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
 
     let field_assertions = checked_fields.iter().map(|CheckedField { ty, proof }| {
-        let ty = replace_self_type(ty, &derived_type);
-
-        assert_salsa_value_field(&assertion_lifetime, &ty, proof.is_some())
+        assert_salsa_value_field(&assertion_lifetime, ty, proof.is_some())
     });
 
+    // An associated function keeps `Self` in scope and cannot shadow a constant
+    // referenced by a field type or a bound.
     let tokens = quote! {
         #implementation
 
-        const _: () = {
-            #[allow(dead_code)]
-            #[allow(unused_lifetimes)]
-            fn _assert_fields_are_salsa_values #impl_generics () #where_clause {
+        #[automatically_derived]
+        impl #impl_generics ::salsa::plumbing::AssertSalsaValueFields for #derived_type #where_clause {
+            fn assert_fields() {
                 use ::salsa::plumbing::SalsaValueFallback as _;
                 #(#field_assertions)*
             }
-        };
+        }
     };
 
     Ok(crate::debug::dump_tokens(&input.ident, tokens))
@@ -102,7 +96,6 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
 fn add_field_bounds(
     mut generics: syn::Generics,
     checked_fields: &[CheckedField<'_>],
-    derived_type: &syn::Type,
 ) -> syn::Generics {
     let type_params = generics
         .type_params()
@@ -112,11 +105,10 @@ fn add_field_bounds(
     for CheckedField { ty, proof } in checked_fields {
         match proof {
             Some(ManualRetentionProof::Conditional(predicates)) => {
-                generics.make_where_clause().predicates.extend(
-                    predicates
-                        .iter()
-                        .map(|predicate| replace_self_in_predicate(predicate, derived_type)),
-                );
+                generics
+                    .make_where_clause()
+                    .predicates
+                    .extend(predicates.iter().cloned());
             }
             Some(ManualRetentionProof::Unconditional) => {}
             None if type_uses_type_param(ty, &type_params) => {
@@ -262,12 +254,6 @@ fn replace_self_in_predicate(
     predicate
 }
 
-fn replace_self_type(ty: &syn::Type, self_type: &syn::Type) -> syn::Type {
-    let mut ty = ty.clone();
-    syn::visit_mut::VisitMut::visit_type_mut(&mut ChangeSelfPath::new(self_type, None), &mut ty);
-    ty
-}
-
 pub(crate) fn assert_salsa_value_or_static(db_lt: &syn::Lifetime, ty: &syn::Type) -> TokenStream {
     // Prefer the direct bound when the return type names the database lifetime,
     // so rustc reports a missing `SalsaValue` impl instead of a failed `'static` fallback.
@@ -324,6 +310,12 @@ pub(crate) fn assert_salsa_value_field_with_proof(
     }
 }
 
+// Point diagnostics at the user's type without inheriting its edition. With a
+// Rust 2015 span, `::salsa` can resolve to a local module instead of the crate.
+fn assertion_span(ty: &syn::Type) -> Span {
+    Span::call_site().located_at(ty.span())
+}
+
 fn assert_tracked_output_is_salsa_value(db_lt: &syn::Lifetime, ty: &syn::Type) -> TokenStream {
     if is_db_reference(ty, db_lt) {
         return syn::Error::new_spanned(
@@ -335,7 +327,7 @@ fn assert_tracked_output_is_salsa_value(db_lt: &syn::Lifetime, ty: &syn::Type) -
 
     let assertion_lifetime = syn::Lifetime::new(&format!("'{}", db_lt.ident), ty.span());
     let ty = ChangeLt::named_to(db_lt, &assertion_lifetime).in_type(ty);
-    let assertion = quote_spanned! {ty.span() =>
+    let assertion = quote_spanned! {assertion_span(&ty) =>
         ::salsa::plumbing::assert_salsa_value::<#ty>();
     };
     quote! {
@@ -356,13 +348,13 @@ fn assert_salsa_value_or_static_expr(db_lt: &syn::Lifetime, ty: &syn::Type) -> T
             .into_compile_error();
         }
 
-        return quote_spanned! {ty.span() =>
+        return quote_spanned! {assertion_span(ty) =>
             ::salsa::plumbing::assert_salsa_value::<#ty>();
         };
     }
 
     // Qualify the dispatch type so it cannot shadow a name in the type being checked.
-    quote_spanned! {ty.span() =>
+    quote_spanned! {assertion_span(ty) =>
         let _ = ::salsa::plumbing::SalsaValueDispatch::<#ty>::assert_salsa_value;
     }
 }

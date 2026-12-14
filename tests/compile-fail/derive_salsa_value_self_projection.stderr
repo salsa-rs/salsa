@@ -1,12 +1,16 @@
 error[E0310]: the parameter type `T` may not live long enough
   --> tests/compile-fail/derive_salsa_value_self_projection.rs:11:12
    |
+ 9 | #[derive(salsa::SalsaValue)]
+   |          ----------------- in this derive macro expansion
+10 | struct Wrapper<T> {
 11 |     value: <Self as Project>::Item,
    |            ^
    |            |
    |            the parameter type `T` must be valid for the static lifetime...
    |            ...so that the type `T` will meet its required lifetime bounds
    |
+   = note: this error originates in the derive macro `salsa::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: consider adding an explicit lifetime bound
    |
 10 | struct Wrapper<T: 'static> {

@@ -42,6 +42,12 @@ pub mod helper {
 
     use super::SalsaValue;
 
+    /// Implemented by `#[derive(SalsaValue)]` so rustc checks the fields in
+    /// the same context as the generated `SalsaValue` impl.
+    pub trait AssertSalsaValueFields {
+        fn assert_fields();
+    }
+
     pub struct Dispatch<T>(PhantomData<T>);
 
     impl<T: SalsaValue> Dispatch<T> {
@@ -56,6 +62,25 @@ pub mod helper {
         fn assert_salsa_value() {}
     }
 
+    /// Generated paths must resolve to Salsa even when the field comes from
+    /// Rust 2015, where an absolute path can name a local module.
+    ///
+    /// ```compile_fail,edition2015
+    /// #![forbid(unsafe_code)]
+    /// extern crate salsa as real;
+    ///
+    /// mod salsa {
+    ///     pub mod plumbing {
+    ///         pub fn assert_salsa_value<T>() {}
+    ///     }
+    /// }
+    ///
+    /// type Borrow<'a> = &'a str;
+    ///
+    /// #[derive(real::SalsaValue)]
+    /// pub struct Bad<'db>(pub Borrow<'db>);
+    /// # fn main() {}
+    /// ```
     pub const fn assert_salsa_value<T: SalsaValue>() {}
 }
 

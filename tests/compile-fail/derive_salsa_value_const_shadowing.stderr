@@ -1,0 +1,12 @@
+error: lifetime may not live long enough
+  --> tests/compile-fail/derive_salsa_value_const_shadowing.rs:16:12
+   |
+11 | #[derive(salsa::SalsaValue)]
+   |          ----------------- in this derive macro expansion
+12 | struct Wrapper<'db>
+   |                --- lifetime `'db` defined here
+...
+16 |     value: <Self as Project<{ size_of_val(&_assert_fields_are_salsa_values) }>>::Item,
+   |            ^ requires that `'db` must outlive `'static`
+   |
+   = note: this error originates in the derive macro `salsa::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)
