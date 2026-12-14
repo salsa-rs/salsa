@@ -1,5 +1,6 @@
 use proc_macro2::{Delimiter, Group, TokenStream, TokenTree};
 use syn::Item;
+use syn::parse::discouraged::Speculative;
 use syn::parse::{ParseStream, Parser};
 use syn::spanned::Spanned;
 
@@ -60,21 +61,28 @@ fn parse_fn_body(item: &mut syn::ItemFn, body: Group) -> Option<()> {
     // Keep inner attributes on the function so attribute filtering sees them.
     // Avoid buffering the full body in syn when there are none.
     let mut stmts = body.stream();
-    let mut prefix = stmts.clone().into_iter();
-    if matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
-        && matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-    {
+    if starts_with_inner_attr(&stmts) {
         let parse = |input: ParseStream<'_>| {
             item.attrs.extend(input.call(syn::Attribute::parse_inner)?);
             input.parse::<TokenStream>()
         };
         stmts = parse.parse2(stmts).ok()?;
     }
-    item.block.brace_token = syn::token::Brace(body.delim_span());
-    item.block
-        .stmts
-        .push(syn::Stmt::Expr(syn::Expr::Verbatim(stmts), None));
+    *item.block = verbatim_block(&body, stmts);
     Some(())
+}
+
+fn starts_with_inner_attr(stmts: &TokenStream) -> bool {
+    let mut prefix = stmts.clone().into_iter();
+    matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
+        && matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+}
+
+fn verbatim_block(body: &Group, stmts: TokenStream) -> syn::Block {
+    syn::Block {
+        brace_token: syn::token::Brace(body.delim_span()),
+        stmts: vec![syn::Stmt::Expr(syn::Expr::Verbatim(stmts), None)],
+    }
 }
 
 fn parse_impl_body(item: &mut syn::ItemImpl, body: Group) -> Option<()> {
@@ -93,16 +101,32 @@ fn parse_impl_item(input: ParseStream<'_>) -> syn::Result<syn::ImplItem> {
     // Probe on a fork so syn can still parse the whole item from its first attribute.
     let ahead = input.fork();
     let attrs = ahead.call(syn::Attribute::parse_outer)?;
-    if attrs.iter().any(crate::tracked_impl::is_tracked_attr) {
+    let vis = ahead.parse()?;
+    let mut modifiers = syn::FnModifiers::default();
+    modifiers.defaultness = ahead.parse()?;
+    let Ok(sig) = ahead.parse::<syn::Signature>() else {
+        return input.parse();
+    };
+    if !ahead.peek(syn::token::Brace) {
         return input.parse();
     }
+    let body = ahead.parse::<Group>()?;
 
-    ahead.parse::<syn::Visibility>()?;
-    ahead.parse::<Option<syn::Token![default]>>()?;
-    if ahead.parse::<syn::Signature>().is_err() || !ahead.peek(syn::token::Brace) {
-        return input.parse();
+    if attrs.iter().any(crate::tracked_impl::is_tracked_attr) {
+        let stmts = body.stream();
+        // Let syn attach inner attributes to the method for attribute filtering.
+        if starts_with_inner_attr(&stmts) {
+            return input.parse();
+        }
+        input.advance_to(&ahead);
+        return Ok(syn::ImplItem::Fn(syn::ImplItemFn {
+            attrs,
+            vis,
+            modifiers,
+            sig,
+            block: verbatim_block(&body, stmts),
+        }));
     }
-    ahead.parse::<Group>()?;
 
     // Copy the original method, including the body as a single token tree.
     let mut method = TokenStream::new();
@@ -167,21 +191,46 @@ mod tests {
     }
 
     #[test]
-    fn only_parse_tracked_method_bodies() {
+    fn preserve_inherent_method_bodies() {
+        let body = quote! {
+            #[allow(unused)]
+            let this: Self = self;
+            true
+        };
         let Item::Impl(item) = parse_tracked_item(quote! {
             impl<'db> Ty<'db> {
                 pub fn ordinary(&self) { self.run(); }
                 #[salsa::tracked(returns(copy))]
-                fn query(self, db: &'db dyn Db) -> bool { true }
+                fn query(self, db: &'db dyn Db) -> bool { #body }
             }
         })
         .unwrap() else {
             panic!("unexpected item")
         };
-        assert!(matches!(
-            item.items.as_slice(),
-            [syn::ImplItem::Verbatim(_), syn::ImplItem::Fn(_)]
-        ));
+        let [syn::ImplItem::Verbatim(_), syn::ImplItem::Fn(query)] = item.items.as_slice() else {
+            panic!("expected an ordinary method and a tracked method");
+        };
+        let [syn::Stmt::Expr(syn::Expr::Verbatim(tokens), None)] = query.block.stmts.as_slice()
+        else {
+            panic!("expected a verbatim method body");
+        };
+        assert_eq!(tokens.to_string(), body.to_string());
+    }
+
+    #[test]
+    fn parse_tracked_methods_with_inner_attributes() {
+        let tokens = quote! {
+            impl Ty {
+                #[salsa::tracked]
+                fn query(self, db: &dyn Db) -> u32 {
+                    #![allow(unused)]
+                    let x = 0;
+                    1
+                }
+            }
+        };
+        let item = parse_tracked_item(tokens.clone()).unwrap();
+        assert_eq!(item, syn::parse2::<Item>(tokens).unwrap());
     }
 
     #[test]
@@ -228,7 +277,8 @@ mod tests {
         for invalid in [
             quote! { const VALUE: usize = ; },
             quote! { fn bad(,) {} },
-            quote! { #[salsa::tracked] fn bad() { let = 1; } },
+            // Only bodies that go through syn can trigger a parse error here.
+            quote! { #[salsa::tracked] fn bad() { #![allow(unused)] let = 1; } },
             quote! { unfinished },
         ] {
             assert!(

@@ -107,7 +107,14 @@ impl Macro {
             _ => None,
         };
         let mut change = ChangeSelfPath::new(self_ty, trait_);
-        change.visit_impl_item_fn_mut(fn_item);
+        if impl_item.trait_.is_some() {
+            // Qualify associated types like `Self::Output` with the original trait.
+            change.visit_impl_item_fn_mut(fn_item);
+        } else {
+            // The generated inner impl has the same `Self` as the inherent impl.
+            // Only the signature is also used outside that impl.
+            change.visit_signature_mut(&mut fn_item.sig);
+        }
 
         let mut args: FnArgs = match &salsa_tracked_attr.meta {
             syn::Meta::Path(..) => Default::default(),
