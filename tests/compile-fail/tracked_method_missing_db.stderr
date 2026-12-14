@@ -1,4 +1,4 @@
-error: #[salsa::tracked] must also be applied to the impl block for tracked methods
+error: use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block
   --> tests/compile-fail/tracked_method_missing_db.rs:21:14
    |
 21 |     fn no_db(self) {}

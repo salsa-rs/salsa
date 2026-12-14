@@ -22,7 +22,7 @@ error: `constructor` option not allowed here
 23 | #[salsa::tracked(constructor = TrackedFn3)]
    |                  ^^^^^^^^^^^
 
-error: #[salsa::tracked] must also be applied to the impl block for tracked methods
+error: use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block
   --> tests/compile-fail/tracked_fn_incompatibles.rs:32:55
    |
 32 | fn tracked_fn_with_receiver_not_applied_to_impl_block(&self, db: &dyn Db) -> u32 {}

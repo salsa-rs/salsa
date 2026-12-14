@@ -1,0 +1,11 @@
+error: write the concrete receiver type in place of `Self`
+ --> tests/compile-fail/tracked_typed_receiver.rs:8:27
+  |
+8 |     fn missing_type(self: Self, _db: &dyn salsa::Database) -> u32 {
+  |                           ^^^^
+
+error: expected a concrete by-value receiver type
+  --> tests/compile-fail/tracked_typed_receiver.rs:13:23
+   |
+13 |     fn borrowed(self: &File, _db: &dyn salsa::Database) -> u32 {
+   |                       ^^^^^

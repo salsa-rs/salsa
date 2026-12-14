@@ -1,4 +1,4 @@
-error: #[salsa::tracked] must also be applied to the impl block for tracked methods
+error: use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block
  --> tests/compile-fail/tracked_method_incompatibles.rs:9:17
   |
 9 |     fn ref_self(&self, db: &dyn salsa::Database) {}
@@ -10,7 +10,7 @@ error: tracked methods's first argument must be declared as `self`, not `&self` 
 9 |     fn ref_self(&self, db: &dyn salsa::Database) {}
   |                 ^
 
-error: #[salsa::tracked] must also be applied to the impl block for tracked methods
+error: use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block
   --> tests/compile-fail/tracked_method_incompatibles.rs:15:21
    |
 15 |     fn ref_mut_self(&mut self, db: &dyn salsa::Database) {}
@@ -22,7 +22,7 @@ error: tracked methods's first argument must be declared as `self`, not `&self` 
 15 |     fn ref_mut_self(&mut self, db: &dyn salsa::Database) {}
    |                     ^
 
-error: #[salsa::tracked] must also be applied to the impl block for tracked methods
+error: use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block
   --> tests/compile-fail/tracked_method_incompatibles.rs:21:33
    |
 21 |     fn multiple_lifetimes<'db1>(&mut self, db: &'db1 dyn salsa::Database) {}

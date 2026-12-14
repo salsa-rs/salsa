@@ -30,9 +30,13 @@ macro_rules! setup_tracked_method_body {
                 $inner_fn
             }
 
-            $tracked_fn
+            // The method body can invoke a macro that refers to a function
+            // with the same name as our local query. Keep it out of scope.
+            {
+                $tracked_fn
 
-            $inner_fn_name($db, $self, $($input_id),*)
+                $inner_fn_name($db, $self, $($input_id),*)
+            }
         }
     };
 }

@@ -21,6 +21,65 @@ pub(crate) fn tracked_impl(
     Ok(generated)
 }
 
+/// A method attribute sees only the method. An explicit receiver supplies
+/// the self type and, if present, the lifetime normally declared on the impl.
+pub(crate) fn typed_method(
+    args: TokenStream,
+    ty: syn::Type,
+    item: syn::ItemFn,
+) -> syn::Result<TokenStream> {
+    let syn::Type::Path(path) = &ty else {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "expected a concrete by-value receiver type",
+        ));
+    };
+    if path.qself.is_some() || path.path.segments.iter().any(|s| s.ident == "Self") {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "write the concrete receiver type in place of `Self`",
+        ));
+    }
+
+    let mut generics = syn::Generics::default();
+    for segment in &path.path.segments {
+        if segment.arguments.is_empty() {
+            continue;
+        }
+        let syn::PathArguments::AngleBracketed(params) = &segment.arguments else {
+            return Err(syn::Error::new_spanned(
+                segment,
+                "expected a concrete receiver type",
+            ));
+        };
+        if let Some(syn::GenericArgument::Lifetime(lt)) = params.args.first()
+            && params.args.len() == 1
+            && lt.ident != "static"
+        {
+            if lt.ident != "_" {
+                generics.params.push(parse_quote!(#lt));
+            }
+        } else {
+            return Err(syn::Error::new_spanned(
+                &segment.arguments,
+                "expected a single database lifetime",
+            ));
+        }
+    }
+
+    let attr: syn::Attribute = syn::parse_quote!(#[salsa::tracked(#args)]);
+    let hygiene = Hygiene::from2(&quote!(#attr #item));
+    let mut method = syn::ImplItemFn {
+        attrs: item.attrs,
+        vis: item.vis,
+        modifiers: item.modifiers,
+        sig: item.sig,
+        block: *item.block,
+    };
+    Macro { hygiene }.modify_method(&ty, &generics, None, &mut method, attr)?;
+    Ok(method.into_token_stream())
+}
+
 struct Macro {
     hygiene: Hygiene,
 }
@@ -61,7 +120,6 @@ impl Macro {
         ))
     }
 
-    #[allow(non_snake_case)]
     fn modify_member(
         &self,
         impl_item: &syn::ItemImpl,
@@ -74,7 +132,7 @@ impl Macro {
 
         let self_ty = &*impl_item.self_ty;
 
-        let Some(mut salsa_tracked_attr) = fn_item
+        let Some(salsa_tracked_attr) = fn_item
             .attrs
             .extract_if(.., |attr| self.is_tracked_attr(attr))
             .next()
@@ -88,6 +146,24 @@ impl Macro {
             }
             _ => None,
         };
+        self.modify_method(
+            self_ty,
+            &impl_item.generics,
+            trait_,
+            fn_item,
+            salsa_tracked_attr,
+        )
+    }
+
+    #[allow(non_snake_case)]
+    fn modify_method(
+        &self,
+        self_ty: &syn::Type,
+        impl_generics: &syn::Generics,
+        trait_: Option<(&syn::Path, &HashSet<syn::Ident>)>,
+        fn_item: &mut syn::ImplItemFn,
+        mut salsa_tracked_attr: syn::Attribute,
+    ) -> syn::Result<()> {
         let mut change = ChangeSelfPath::new(self_ty, trait_);
         change.visit_impl_item_fn_mut(fn_item);
 
@@ -108,7 +184,7 @@ impl Macro {
             input_ids,
             input_tys,
             output_ty,
-        } = self.validity_check(impl_item, fn_item)?;
+        } = self.validity_check(self_ty, impl_generics, fn_item)?;
         // We do not rename the database lifetime: the inner function carries the
         // user's original body, which may refer to the lifetime by name. Instead
         // we normalize elided lifetimes (`'_`) to the (possibly conjured) `db_lt`.
@@ -231,13 +307,14 @@ impl Macro {
 
     fn validity_check<'syn>(
         &self,
-        impl_item: &'syn syn::ItemImpl,
+        self_ty: &syn::Type,
+        impl_generics: &syn::Generics,
         fn_item: &'syn syn::ImplItemFn,
     ) -> syn::Result<AssociatedFunctionArguments<'syn>> {
-        let explicit_db_lt = self.extract_db_lifetime(impl_item, fn_item)?;
+        let explicit_db_lt = self.extract_db_lifetime(impl_generics, fn_item)?;
         let db_lt = match explicit_db_lt {
             Some(db_lt) => db_lt.clone(),
-            None => self.conjure_db_lifetime(impl_item, fn_item),
+            None => self.conjure_db_lifetime(self_ty, fn_item),
         };
 
         // Use `first()` so a zero-argument method doesn't panic with
@@ -301,13 +378,12 @@ impl Macro {
 
     fn extract_db_lifetime<'syn>(
         &self,
-        impl_item: &'syn syn::ItemImpl,
+        impl_generics: &'syn syn::Generics,
         fn_item: &'syn syn::ImplItemFn,
     ) -> syn::Result<Option<&'syn syn::Lifetime>> {
         // Either the impl XOR the fn can have generics, and it must be at most a lifetime
         let mut db_lt = None;
-        for param in impl_item
-            .generics
+        for param in impl_generics
             .params
             .iter()
             .chain(fn_item.sig.generics.params.iter())
@@ -347,13 +423,9 @@ impl Macro {
     /// We default to `'db`, but fall back to `'db1`, `'db2`, ... if that name is
     /// already used elsewhere in the signature or self type (for example by a
     /// higher-ranked `for<'db>` binder), to avoid shadowing it.
-    fn conjure_db_lifetime(
-        &self,
-        impl_item: &syn::ItemImpl,
-        fn_item: &syn::ImplItemFn,
-    ) -> syn::Lifetime {
+    fn conjure_db_lifetime(&self, self_ty: &syn::Type, fn_item: &syn::ImplItemFn) -> syn::Lifetime {
         let mut used = UsedLifetimes(HashSet::new());
-        used.visit_type(&impl_item.self_ty);
+        used.visit_type(self_ty);
         used.visit_signature(&fn_item.sig);
 
         let span = fn_item.sig.ident.span();
@@ -386,9 +458,12 @@ impl Macro {
 
         match &receiver.kind {
             syn::ReceiverKind::Value => Ok(&receiver.self_token),
-            syn::ReceiverKind::Typed(colon_token, _) => Err(syn::Error::new_spanned(
-                colon_token,
-                "tracked method's `self` argument must not have an explicit type",
+            syn::ReceiverKind::Typed(_, ty) if matches!(**ty, syn::Type::Path(_)) => {
+                Ok(&receiver.self_token)
+            }
+            syn::ReceiverKind::Typed(_, ty) => Err(syn::Error::new_spanned(
+                ty,
+                "expected a concrete by-value receiver type",
             )),
             syn::ReceiverKind::Reference(and_token, _, _) => Err(syn::Error::new_spanned(
                 and_token,

@@ -482,6 +482,15 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 ///   checks. The caller becomes responsible for ensuring retained values remain valid across
 ///   revisions. Prefer deriving or implementing [`salsa::SalsaValue`] for those types.
 ///
+/// # Tracked methods with an explicit receiver
+///
+/// On an inherent method, spell out the concrete receiver type, such as
+/// `self: File` or `self: Symbol<'db>`, to omit the attribute on the impl.
+/// This lets Salsa expand the method without processing the rest of the impl.
+/// The receiver can have one database lifetime. The call site is unchanged.
+/// Use the impl attribute for plain `self`, trait implementations and
+/// associated functions without a receiver.
+///
 /// # Tracked impl blocks
 ///
 /// Applying `#[salsa::tracked]` to an inherent or trait `impl` allows individual methods and
@@ -511,6 +520,13 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 ///     #[salsa::tracked(returns(copy))]
 ///     fn line_count(self, db: &dyn salsa::Database) -> usize {
 ///         self.text(db).lines().count()
+///     }
+/// }
+///
+/// impl File {
+///     #[salsa::tracked(returns(copy))]
+///     fn byte_count(self: File, db: &dyn salsa::Database) -> usize {
+///         self.text(db).len()
 ///     }
 /// }
 /// ```

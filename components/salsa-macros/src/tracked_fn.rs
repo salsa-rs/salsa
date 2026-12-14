@@ -16,6 +16,11 @@ use crate::{db_lifetime, fn_util};
 // }
 
 pub(crate) fn tracked_fn(args: proc_macro::TokenStream, item: ItemFn) -> syn::Result<TokenStream> {
+    if let Some(syn::FnArg::Receiver(receiver)) = item.sig.inputs.first()
+        && let syn::ReceiverKind::Typed(_, ty) = &receiver.kind
+    {
+        return crate::tracked_impl::typed_method(args.into(), ty.as_ref().clone(), item);
+    }
     let hygiene = Hygiene::from2(&item);
     let args: FnArgs = syn::parse(args)?;
     let db_macro = Macro { hygiene, args };
@@ -348,7 +353,7 @@ pub fn check_db_argument<'arg>(
             // that `#[tracked]` was applied to a method.
             Err(syn::Error::new_spanned(
                 fn_arg,
-                "#[salsa::tracked] must also be applied to the impl block for tracked methods",
+                "use a concrete receiver such as `self: Type` or apply #[salsa::tracked] to the impl block",
             ))
         }
         syn::FnArg::Typed(typed) => {
