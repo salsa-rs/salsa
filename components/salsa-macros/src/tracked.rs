@@ -9,12 +9,9 @@ pub(crate) fn tracked(
     args: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let item = if let Some(item) = parse_inherent_impl(input.clone().into()) {
-        Item::Impl(item)
-    } else if let Some(function) = parse_tracked_fn(input.clone().into()) {
-        Item::Fn(function)
-    } else {
-        parse_macro_input!(input as Item)
+    let item = match parse_tracked_item(input.clone().into()) {
+        Some(item) => item,
+        None => parse_macro_input!(input as Item),
     };
     let res = match item {
         syn::Item::Struct(item) => crate::tracked_struct::tracked_struct(args, item),
@@ -31,10 +28,9 @@ pub(crate) fn tracked(
     }
 }
 
-/// Salsa inspects a free function's signature and copies its body into the
-/// generated inner function. Keep the statements as tokens so we can still
-/// scan their identifiers for hygiene without building an expression tree.
-fn parse_tracked_fn(input: TokenStream) -> Option<syn::ItemFn> {
+/// Let syn parse the header with an empty body. We can then decide which
+/// bodies need expression parsing without walking the rest of the item.
+fn parse_tracked_item(input: TokenStream) -> Option<Item> {
     let mut tokens: Vec<_> = input.into_iter().collect();
     let TokenTree::Group(body) = tokens.pop()? else {
         return None;
@@ -43,67 +39,51 @@ fn parse_tracked_fn(input: TokenStream) -> Option<syn::ItemFn> {
         return None;
     }
 
-    // Let syn parse the full signature, including attributes and where clauses.
-    tokens.push(TokenTree::Group(Group::new(
-        Delimiter::Brace,
-        TokenStream::new(),
-    )));
-    let mut item = syn::parse2::<syn::ItemFn>(tokens.into_iter().collect()).ok()?;
-    if matches!(item.sig.inputs.first(), Some(syn::FnArg::Receiver(_))) {
-        return None;
+    let mut empty = Group::new(Delimiter::Brace, TokenStream::new());
+    empty.set_span(body.span());
+    tokens.push(TokenTree::Group(empty));
+    let mut item = syn::parse2::<Item>(tokens.into_iter().collect()).ok()?;
+    match &mut item {
+        Item::Fn(function) if function.sig.receiver().is_none() => {
+            parse_fn_body(function, body)?;
+        }
+        Item::Impl(imp) if imp.trait_.is_none() => {
+            parse_impl_body(imp, body)?;
+        }
+        // Other items, including structs, need their original bodies.
+        _ => return None,
     }
+    Some(item)
+}
 
-    // syn moves inner attributes onto the function. Fall back to the full
-    // parser so that attribute filtering still sees them.
-    let stmts = body.stream();
+fn parse_fn_body(item: &mut syn::ItemFn, body: Group) -> Option<()> {
+    // Keep inner attributes on the function so attribute filtering sees them.
+    // Avoid buffering the full body in syn when there are none.
+    let mut stmts = body.stream();
     let mut prefix = stmts.clone().into_iter();
     if matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
         && matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
     {
-        return None;
+        let parse = |input: ParseStream<'_>| {
+            item.attrs.extend(input.call(syn::Attribute::parse_inner)?);
+            input.parse::<TokenStream>()
+        };
+        stmts = parse.parse2(stmts).ok()?;
     }
-
     item.block.brace_token = syn::token::Brace(body.delim_span());
     item.block
         .stmts
         .push(syn::Stmt::Expr(syn::Expr::Verbatim(stmts), None));
-    Some(item)
+    Some(())
 }
 
-/// Only tracked methods use the self-type and lifetime rewrites. Preserve
-/// ordinary methods as tokens, so we never parse their bodies as expressions.
-fn parse_inherent_impl(input: TokenStream) -> Option<syn::ItemImpl> {
-    // An impl can start with an outer attribute, including a doc comment.
-    let mut tokens = input.into_iter().peekable();
-    if !matches!(tokens.peek(), Some(TokenTree::Ident(ident)) if ident == "impl")
-        && !matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
-    {
-        return None;
-    }
-
-    let mut header: Vec<_> = tokens.collect();
-    let TokenTree::Group(body) = header.pop()? else {
-        return None;
-    };
-    if body.delimiter() != Delimiter::Brace {
-        return None;
-    }
-    // Let syn parse the impl header, including the generic parameters and
-    // where clause, without descending into the methods.
-    let mut shell = Group::new(Delimiter::Brace, TokenStream::new());
-    shell.set_span(body.span());
-    header.push(TokenTree::Group(shell));
-    let mut item = syn::parse2::<syn::ItemImpl>(header.into_iter().collect()).ok()?;
-    if item.trait_.is_some() {
-        return None;
-    }
-
+fn parse_impl_body(item: &mut syn::ItemImpl, body: Group) -> Option<()> {
     let parse_body = |input: ParseStream<'_>| {
         item.attrs.extend(input.call(syn::Attribute::parse_inner)?);
         while !input.is_empty() {
             item.items.push(parse_impl_item(input)?);
         }
-        Ok(item)
+        Ok(())
     };
     // On failure, let the normal parser report errors against the original input.
     parse_body.parse2(body.stream()).ok()
@@ -134,7 +114,8 @@ fn parse_impl_item(input: ParseStream<'_>) -> syn::Result<syn::ImplItem> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_inherent_impl, parse_tracked_fn};
+    use super::parse_tracked_item;
+    use syn::Item;
 
     #[test]
     fn preserve_query_body_as_tokens() {
@@ -142,10 +123,12 @@ mod tests {
             let x = input.value(db);
             x + 1
         };
-        let item = parse_tracked_fn(quote! {
+        let Item::Fn(item) = parse_tracked_item(quote! {
             pub fn query(db: &dyn Db, input: Input) -> u32 { #body }
         })
-        .unwrap();
+        .unwrap() else {
+            panic!("unexpected item")
+        };
         let [syn::Stmt::Expr(syn::Expr::Verbatim(tokens), None)] = item.block.stmts.as_slice()
         else {
             panic!("expected a verbatim body");
@@ -154,21 +137,47 @@ mod tests {
     }
 
     #[test]
-    fn fall_back_for_receivers_and_inner_attributes() {
-        assert!(parse_tracked_fn(quote! { fn query(self, db: &dyn Db) {} }).is_none());
-        assert!(parse_tracked_fn(quote! { fn query(db: &dyn Db) { #![allow(unused)] } }).is_none());
+    fn preserve_function_attributes() {
+        let tokens = quote! {
+            #[inline]
+            pub fn query(db: &dyn Db) -> u32 {
+                #![allow(unused_variables)]
+                #![cfg_attr(all(), allow(unused_mut))]
+                #[allow(unused)]
+                let x = 1;
+                2
+            }
+        };
+        let Item::Fn(item) = parse_tracked_item(tokens.clone()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(item.attrs.len(), 3);
+        assert!(matches!(
+            item.block.stmts.as_slice(),
+            [syn::Stmt::Expr(syn::Expr::Verbatim(_), None)]
+        ));
+        assert_eq!(quote!(#item).to_string(), tokens.to_string());
+    }
+
+    #[test]
+    fn fall_back_for_receivers_structs_and_invalid_attributes() {
+        assert!(parse_tracked_item(quote! { fn query(self, db: &dyn Db) {} }).is_none());
+        assert!(parse_tracked_item(quote! { struct S<'db> { field: u32 } }).is_none());
+        assert!(parse_tracked_item(quote! { fn query(db: &dyn Db) { #![123] } }).is_none());
     }
 
     #[test]
     fn only_parse_tracked_method_bodies() {
-        let item = parse_inherent_impl(quote! {
+        let Item::Impl(item) = parse_tracked_item(quote! {
             impl<'db> Ty<'db> {
                 pub fn ordinary(&self) { self.run(); }
                 #[salsa::tracked(returns(copy))]
                 fn query(self, db: &'db dyn Db) -> bool { true }
             }
         })
-        .unwrap();
+        .unwrap() else {
+            panic!("unexpected item")
+        };
         assert!(matches!(
             item.items.as_slice(),
             [syn::ImplItem::Verbatim(_), syn::ImplItem::Fn(_)]
@@ -181,7 +190,7 @@ mod tests {
             #[inline]
             pub const fn f() -> Array<{ N + 1 }> { todo!() }
         };
-        let item = parse_inherent_impl(quote! {
+        let Item::Impl(item) = parse_tracked_item(quote! {
             /// Documented impl.
             #[allow(dead_code)]
             impl Ty {
@@ -195,7 +204,9 @@ mod tests {
                 generate_more!();
             }
         })
-        .unwrap();
+        .unwrap() else {
+            panic!("unexpected item")
+        };
         assert_eq!(item.attrs.len(), 3);
         let [
             syn::ImplItem::Const(_),
@@ -213,7 +224,7 @@ mod tests {
 
     #[test]
     fn fall_back_for_trait_impls_and_parse_errors() {
-        assert!(parse_inherent_impl(quote! { impl Trait for Ty { fn f() {} } }).is_none());
+        assert!(parse_tracked_item(quote! { impl Trait for Ty { fn f() {} } }).is_none());
         for invalid in [
             quote! { const VALUE: usize = ; },
             quote! { fn bad(,) {} },
@@ -221,7 +232,7 @@ mod tests {
             quote! { unfinished },
         ] {
             assert!(
-                parse_inherent_impl(quote! {
+                parse_tracked_item(quote! {
                     impl Ty { fn ordinary() {} #invalid }
                 })
                 .is_none(),

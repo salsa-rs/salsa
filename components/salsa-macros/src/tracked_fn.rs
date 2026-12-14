@@ -83,7 +83,9 @@ impl Macro {
     fn try_fn(&self, item: syn::ItemFn) -> syn::Result<TokenStream> {
         let ValidFn { db_ident, db_path } = self.validity_check(&item)?;
 
-        let attrs = &item.attrs;
+        // The wrapper takes outer attributes, even when the original
+        // attribute was written inside the function body.
+        let attrs = item.attrs.iter().map(|attr| &attr.meta);
         let fn_name = &item.sig.ident;
         let vis = &item.vis;
         let db_lt = db_lifetime::db_lifetime(&item.sig.generics);
@@ -214,7 +216,7 @@ impl Macro {
         Ok(crate::debug::dump_tokens(
             fn_name,
             quote![salsa::plumbing::setup_tracked_fn! {
-                attrs: [#(#attrs),*],
+                attrs: [#(#[#attrs]),*],
                 vis: #vis,
                 fn_name: #fn_name,
                 db_lt: #db_lt,
