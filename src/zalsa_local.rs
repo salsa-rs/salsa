@@ -517,6 +517,7 @@ impl QueryRevisionsExtra {
     /// accumulate nor participate in a cycle. Moving them out unconditionally would drop (and
     /// free) the empty containers owned by the reusable query stack frame on every query
     /// completion, even though the result is discarded right away.
+    #[inline]
     pub fn new(
         #[cfg(feature = "accumulator")] accumulated: &mut AccumulatedMap,
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
@@ -989,7 +990,21 @@ where
 
 impl OriginAndExtra {
     #[inline]
-    pub(crate) fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
+    pub(crate) fn new(
+        input_outputs: impl ExactSizeIterator<Item = QueryEdge>,
+        untracked_read: bool,
+        extra: QueryRevisionsExtra,
+    ) -> Self {
+        let kind = if untracked_read {
+            DerivedOriginKind::DerivedUntracked
+        } else {
+            DerivedOriginKind::Derived
+        };
+        Self::new_derived_with_kind(input_outputs, kind, extra)
+    }
+
+    #[inline]
+    fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
         I: ExactSizeIterator<Item = QueryEdge>,
     {
@@ -997,7 +1012,7 @@ impl OriginAndExtra {
     }
 
     #[inline]
-    pub(crate) fn derived_untracked<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
+    fn derived_untracked<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
         I: ExactSizeIterator<Item = QueryEdge>,
     {
@@ -2038,7 +2053,10 @@ pub(crate) mod persistence {
     use crate::{Durability, Revision};
 
     impl OriginAndExtra {
-        pub(crate) fn new(origin: PersistentQueryOrigin, extra: QueryRevisionsExtra) -> Self {
+        fn from_persistent_origin(
+            origin: PersistentQueryOrigin,
+            extra: QueryRevisionsExtra,
+        ) -> Self {
             match origin {
                 PersistentQueryOrigin::Assigned(key) => match extra.0 {
                     Some(extra) => Self::assigned_with_extra(key, extra),
@@ -2193,7 +2211,10 @@ pub(crate) mod persistence {
             Ok(QueryRevisions {
                 changed_at: revisions.changed_at,
                 durability: revisions.durability,
-                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
+                origin_and_extra: OriginAndExtra::from_persistent_origin(
+                    revisions.origin,
+                    revisions.extra,
+                ),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
                 verified_final: revisions.verified_final,
