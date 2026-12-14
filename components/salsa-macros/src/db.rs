@@ -85,21 +85,32 @@ impl DbMacro {
         let db = &input.ident;
         let zalsa = self.hygiene.ident("zalsa");
 
+        // Span the parentheses so type errors point at the field. Keep `self` at
+        // the call site in case another macro supplied the field name.
+        let field = quote!(self.#storage);
+        let field_ref = quote_spanned!(storage.span()=> &(#field));
+        let field_mut = quote_spanned!(storage.span()=> &mut (#field));
+
         Ok(quote! {
             #[allow(clippy::all)]
             #[allow(dead_code)]
             const _: () = {
                 use salsa::plumbing as #zalsa;
 
+                // SAFETY: The patterns ensure `storage` is a field of `Self`, since
+                // field access alone can follow `Deref`. Its `StorageField`
+                // implementation guarantees both methods borrow the same storage.
                 unsafe impl #zalsa::HasStorage for #db {
                     #[inline(always)]
                     fn storage(&self) -> &#zalsa::Storage<Self> {
-                        &self.#storage
+                        let Self { #storage: _, .. } = self;
+                        <Self as #zalsa::HasStorage>::storage_from_field(#field_ref)
                     }
 
                     #[inline(always)]
                     fn storage_mut(&mut self) -> &mut #zalsa::Storage<Self> {
-                        &mut self.#storage
+                        let Self { #storage: _, .. } = self;
+                        <Self as #zalsa::HasStorage>::storage_from_field_mut(#field_mut)
                     }
                 }
             };
