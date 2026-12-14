@@ -1,0 +1,29 @@
+error[E0053]: method `__salsa_assert_output` has an incompatible type for trait
+  --> tests/compile-fail/salsa_value_spoofed_trait.rs:23:1
+   |
+23 | #[real::tracked]
+   | ^^^^^^^^^^^^^^^^ expected trait `real::SalsaValue`, found trait `SalsaValue`
+   |
+   = note: expected signature `fn(&dyn real::SalsaValue)`
+              found signature `fn(&dyn SalsaValue)`
+   = note: this error originates in the macro `salsa::plumbing::setup_tracked_fn` which comes from the expansion of the attribute macro `real::tracked` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0053]: method `__salsa_assert_fields` has an incompatible type for trait
+  --> tests/compile-fail/salsa_value_spoofed_trait.rs:28:1
+   |
+28 | #[real::interned]
+   | ^^^^^^^^^^^^^^^^^ expected trait `real::SalsaValue`, found trait `SalsaValue`
+   |
+   = note: expected signature `fn(&dyn real::SalsaValue)`
+              found signature `fn(&dyn SalsaValue)`
+   = note: this error originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `real::interned` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0053]: method `__salsa_assert_fields` has an incompatible type for trait
+  --> tests/compile-fail/salsa_value_spoofed_trait.rs:33:1
+   |
+33 | #[real::tracked]
+   | ^^^^^^^^^^^^^^^^ expected trait `real::SalsaValue`, found trait `SalsaValue`
+   |
+   = note: expected signature `fn(&dyn real::SalsaValue)`
+              found signature `fn(&dyn SalsaValue)`
+   = note: this error originates in the macro `salsa::plumbing::setup_tracked_struct` which comes from the expansion of the attribute macro `real::tracked` (in Nightly builds, run with -Z macro-backtrace for more info)

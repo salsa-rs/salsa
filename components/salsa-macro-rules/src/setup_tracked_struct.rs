@@ -123,13 +123,6 @@ macro_rules! setup_tracked_struct {
 
             type $Configuration = $Struct<'static>;
 
-            #[allow(unused_lifetimes)]
-            fn _assert_fields_are_salsa_values<$db_lt>() {
-                use $zalsa::SalsaValueFallback as _;
-                $($assert_fields_are_salsa_values)*
-            }
-            let _ = _assert_fields_are_salsa_values;
-
             impl<$db_lt> $zalsa::HasJar for $Struct<$db_lt> {
                 type Jar = $zalsa_struct::JarImpl<$Configuration>;
                 const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
@@ -139,9 +132,14 @@ macro_rules! setup_tracked_struct {
                 $zalsa::ErasedJar::erase::<$Struct<'static>>()
             }
 
-            // SAFETY: The generated assertions above prove every field can be
+            // SAFETY: The generated assertions prove every field can be
             // retained after erasing the database lifetime.
             unsafe impl $zalsa_struct::Configuration for $Configuration {
+                fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
+                    use ::salsa::SalsaValue as _;
+                    $($assert_fields_are_salsa_values)*
+                }
+
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),

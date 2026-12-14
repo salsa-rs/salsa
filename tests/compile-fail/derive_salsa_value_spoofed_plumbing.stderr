@@ -1,0 +1,29 @@
+error[E0310]: the parameter type `T` may not live long enough
+  --> tests/compile-fail/derive_salsa_value_spoofed_plumbing.rs:25:12
+   |
+23 | #[derive(real::SalsaValue)]
+   |          ---------------- in this derive macro expansion
+24 | struct Wrapper<'db, T> {
+25 |     value: <Self as Project>::Item,
+   |            ^
+   |            |
+   |            the parameter type `T` must be valid for the static lifetime...
+   |            ...so that the type `T` will meet its required lifetime bounds
+   |
+   = note: this error originates in the derive macro `real::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)
+help: consider adding an explicit lifetime bound
+   |
+24 | struct Wrapper<'db, T: 'static> {
+   |                      +++++++++
+
+error: lifetime may not live long enough
+  --> tests/compile-fail/derive_salsa_value_spoofed_plumbing.rs:36:20
+   |
+35 | #[derive(real::SalsaValue)]
+   |          ---------------- in this derive macro expansion
+36 | struct Direct<'db>(Borrow<'db>);
+   |               ---  ^^^^^^ requires that `'db` must outlive `'static`
+   |               |
+   |               lifetime `'db` defined here
+   |
+   = note: this error originates in the derive macro `real::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)

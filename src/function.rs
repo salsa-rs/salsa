@@ -51,6 +51,11 @@ pub type Memo<C> = memo::Memo<C>;
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
 pub unsafe trait Configuration: Any {
+    // The signature ties the generated output check to this crate's SalsaValue,
+    // even if the caller re-exports just part of Salsa.
+    #[doc(hidden)]
+    fn __salsa_assert_output(_: &dyn crate::SalsaValue) {}
+
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;

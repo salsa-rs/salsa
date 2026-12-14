@@ -33,47 +33,15 @@ use crate::sync::Arc;
     message = "`{Self}` doesn't implement `SalsaValue`",
     note = "add `#[derive(salsa::SalsaValue)]` to `{Self}`"
 )]
-pub unsafe trait SalsaValue {}
+pub unsafe trait SalsaValue {
+    /// The derive checks its fields under exactly the bounds of this impl.
+    #[doc(hidden)]
+    fn __salsa_assert_fields(&self) {}
+}
 
-/// Selects an explicit [`SalsaValue`] implementation or an unchanged `'static` value.
-#[doc(hidden)]
-pub mod helper {
-    use std::marker::PhantomData;
-
-    use super::SalsaValue;
-
-    /// Implemented by `#[derive(SalsaValue)]` so rustc checks the fields in
-    /// the same context as the generated `SalsaValue` impl.
-    pub trait AssertSalsaValueFields {
-        fn assert_fields();
-    }
-
-    pub struct Dispatch<T>(PhantomData<T>);
-
-    impl<T: SalsaValue> Dispatch<T> {
-        pub fn assert_salsa_value() {}
-    }
-
-    /// A downstream crate must not be able to replace the `'static` check by
-    /// supplying a local type as a trait argument.
-    ///
-    /// ```compile_fail
-    /// use salsa::plumbing::{SalsaValueDispatch as Dispatch, SalsaValueFallback as Fallback};
-    ///
-    /// struct Local;
-    ///
-    /// impl<T: Copy> Fallback<Local> for Dispatch<T> {
-    ///     fn assert_salsa_value() {}
-    /// }
-    /// ```
-    pub trait Fallback {
-        fn assert_salsa_value();
-    }
-
-    impl<T: 'static> Fallback for Dispatch<T> {
-        fn assert_salsa_value() {}
-    }
-
+// Resolve dispatch through the trait itself. Inherent functions on the
+// trait object are tied to the same trait even if a caller re-exports it.
+impl dyn SalsaValue {
     /// Generated paths must resolve to Salsa even when the field comes from
     /// Rust 2015, where an absolute path can name a local module.
     ///
@@ -82,9 +50,8 @@ pub mod helper {
     /// extern crate salsa as real;
     ///
     /// mod salsa {
-    ///     pub mod plumbing {
-    ///         pub fn assert_salsa_value<T>() {}
-    ///     }
+    ///     pub trait SalsaValue { fn __salsa_assert_fields(&self) {} }
+    ///     impl<T: ?Sized> SalsaValue for T {}
     /// }
     ///
     /// type Borrow<'a> = &'a str;
@@ -93,8 +60,23 @@ pub mod helper {
     /// pub struct Bad<'db>(pub Borrow<'db>);
     /// # fn main() {}
     /// ```
-    pub const fn assert_salsa_value<T: SalsaValue>() {}
+    #[doc(hidden)]
+    pub fn __salsa_dispatch<T: ?Sized>() -> Dispatch<T> {
+        Dispatch(PhantomData)
+    }
 }
+
+#[doc(hidden)]
+pub struct Dispatch<T: ?Sized>(PhantomData<T>);
+
+// Method lookup prefers the inherent method when T implements SalsaValue.
+impl<T: ?Sized + SalsaValue> Dispatch<T> {
+    pub fn __salsa_assert_fields(&self) {}
+}
+
+// SAFETY: Dispatch contains no data. Its trait method provides the fallback
+// only for 'static types, and downstream crates cannot replace this impl.
+unsafe impl<T: ?Sized + 'static> SalsaValue for Dispatch<T> {}
 
 macro_rules! salsa_values {
     ($($ty:ty),* $(,)?) => {

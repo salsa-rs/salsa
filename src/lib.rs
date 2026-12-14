@@ -363,10 +363,7 @@ pub mod plumbing {
     pub use crate::revision::{AtomicRevision, Revision};
     pub use crate::runtime::{Runtime, Stamp, stamp};
     pub use crate::salsa_struct::{SalsaStructInDb, assert_supertype_no_overlap};
-    pub use crate::salsa_value::helper::{
-        AssertSalsaValueFields, Dispatch as SalsaValueDispatch, Fallback as SalsaValueFallback,
-        assert_salsa_value,
-    };
+    pub use crate::salsa_value::Dispatch as SalsaValueDispatch;
     pub use crate::storage::{HasStorage, Storage};
     pub use crate::table::memo::MemoTableWithTypes;
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};

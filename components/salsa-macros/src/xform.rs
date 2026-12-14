@@ -13,26 +13,12 @@ use syn::visit_mut::VisitMut;
 /// binder is either bound by it or higher-ranked, and so is never the database
 /// lifetime.
 pub(crate) struct ChangeLt {
-    from: syn::Ident,
     to: syn::Lifetime,
-    skip_higher_ranked: bool,
 }
 
 impl ChangeLt {
     pub fn elided_to(db_lt: &syn::Lifetime) -> Self {
-        ChangeLt {
-            from: syn::Ident::new("_", db_lt.span()),
-            to: db_lt.clone(),
-            skip_higher_ranked: true,
-        }
-    }
-
-    pub fn named_to(from: &syn::Lifetime, to: &syn::Lifetime) -> Self {
-        ChangeLt {
-            from: from.ident.clone(),
-            to: to.clone(),
-            skip_higher_ranked: false,
-        }
+        ChangeLt { to: db_lt.clone() }
     }
 
     pub fn in_type(mut self, ty: &syn::Type) -> syn::Type {
@@ -44,21 +30,17 @@ impl ChangeLt {
 
 impl syn::visit_mut::VisitMut for ChangeLt {
     fn visit_lifetime_mut(&mut self, i: &mut syn::Lifetime) {
-        if i.ident == self.from {
+        if i.ident == "_" {
             *i = self.to.clone();
         }
     }
 
     // Function-pointer lifetimes are independently bound.
-    fn visit_type_fn_ptr_mut(&mut self, ty: &mut syn::TypeFnPtr) {
-        if !self.skip_higher_ranked {
-            syn::visit_mut::visit_type_fn_ptr_mut(self, ty);
-        }
-    }
+    fn visit_type_fn_ptr_mut(&mut self, _: &mut syn::TypeFnPtr) {}
 
     fn visit_trait_bound_mut(&mut self, i: &mut syn::TraitBound) {
         // Only `for<...>` introduces a higher-ranked binder.
-        if !self.skip_higher_ranked || i.lifetimes.is_none() {
+        if i.lifetimes.is_none() {
             syn::visit_mut::visit_trait_bound_mut(self, i);
         }
     }

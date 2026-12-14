@@ -116,13 +116,6 @@ macro_rules! setup_interned_struct {
                 $zalsa::ErasedJar::erase::<$StructWithStatic>()
             }
 
-            #[allow(unused_lifetimes)]
-            fn _assert_fields_are_salsa_values<$db_lt>() {
-                use $zalsa::SalsaValueFallback as _;
-                $($assert_fields_are_salsa_values)*
-            }
-            let _ = _assert_fields_are_salsa_values;
-
             type $StructDataIdent<$db_lt> = ($($field_ty,)*);
 
             /// Key to use during hash lookups. Each field is some type that implements `Lookup<T>`
@@ -155,9 +148,14 @@ macro_rules! setup_interned_struct {
                 }
             }
 
-            // SAFETY: The generated assertions above prove every field can be
+            // SAFETY: The generated assertions prove every field can be
             // retained after erasing the database lifetime.
             unsafe impl $zalsa::interned::Configuration for $StructWithStatic {
+                fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
+                    use ::salsa::SalsaValue as _;
+                    $($assert_fields_are_salsa_values)*
+                }
+
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
