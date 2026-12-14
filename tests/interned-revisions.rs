@@ -86,6 +86,64 @@ fn panic_during_reuse_does_not_orphan_slot() {
     assert_eq!(recovered_id, second_id.next_generation().unwrap());
 }
 
+#[test]
+fn changed_hash_during_reuse_leaves_value_in_lru() {
+    use std::cell::Cell;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use salsa::plumbing::AsId;
+
+    thread_local! {
+        static HASH_A: Cell<u8> = const { Cell::new(0) };
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq, salsa::SalsaValue)]
+    enum Key {
+        A,
+        B,
+    }
+
+    impl std::hash::Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            state.write_u8(match self {
+                Key::A => HASH_A.get(),
+                Key::B => 0,
+            });
+        }
+    }
+
+    #[salsa::interned(revisions = 1)]
+    struct Value<'db> {
+        key: Key,
+    }
+
+    #[salsa::tracked(returns(copy))]
+    fn intern_a(db: &dyn Database) -> Value<'_> {
+        // Give A low durability so its slot can be reused in the next revision.
+        db.report_untracked_read();
+        Value::new(db, Key::A)
+    }
+
+    let mut db = common::LoggerDatabase::default();
+    let a_id = intern_a(&db).as_id();
+    db.synthetic_write(Durability::LOW);
+
+    // B hashes to A's original shard, but rehashing A during reuse fails to find its entry.
+    HASH_A.set(1);
+    let result = catch_unwind(AssertUnwindSafe(|| Value::new(&db, Key::B)));
+    assert!(result.is_err());
+
+    // A cache hit in this revision moves A to the front of the LRU.
+    HASH_A.set(0);
+    assert_eq!(Value::new(&db, Key::A).as_id(), a_id);
+
+    db.synthetic_write(Durability::LOW);
+    assert_eq!(
+        Value::new(&db, Key::B).as_id(),
+        a_id.next_generation().unwrap()
+    );
+}
+
 #[salsa::interned]
 #[derive(Debug)]
 struct NestedInterned<'db> {
