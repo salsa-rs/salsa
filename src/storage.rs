@@ -1,5 +1,6 @@
 //! Public API facades for the implementation details of [`Zalsa`] and [`ZalsaLocal`].
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::panic::RefUnwindSafe;
 
 use crate::sync::{Arc, Condvar, Mutex};
@@ -78,21 +79,61 @@ pub unsafe trait HasStorage: Database + Sized {
     fn storage(&self) -> &Storage<Self>;
     fn storage_mut(&mut self) -> &mut Storage<Self>;
 
+    // Resolve `StorageField` here so it stays private and the caller can't shadow
+    // its path independently of the trait the macro implements.
     #[doc(hidden)]
     #[inline(always)]
-    fn assert_storage_field(_: &impl StorageField<Self>) {}
+    fn storage_from_field(field: &impl StorageField<Self>) -> &Storage<Self> {
+        StorageField::get(field)
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn storage_from_field_mut(field: &mut impl StorageField<Self>) -> &mut Storage<Self> {
+        StorageField::get_mut(field)
+    }
 }
 
-// Do not re-export this trait. Both accessors must reach the same storage, which
-// arbitrary implementations of `Deref` and `DerefMut` need not guarantee.
+/// A field that can provide the storage for a `#[salsa::db]` struct.
+///
+/// # Safety
+///
+/// `get` and `get_mut` must always borrow the same `Storage<Db>` owned by `self`.
+/// The generated [`HasStorage`] implementation relies on this for exclusive access.
 #[diagnostic::on_unimplemented(
     message = "the `storage` field must have type `salsa::Storage<{Db}>` or `ManuallyDrop<salsa::Storage<{Db}>>`",
     label = "found `{Self}`"
 )]
-pub trait StorageField<Db> {}
+pub unsafe trait StorageField<Db> {
+    fn get(&self) -> &Storage<Db>;
+    fn get_mut(&mut self) -> &mut Storage<Db>;
+}
 
-impl<Db> StorageField<Db> for Storage<Db> {}
-impl<Db> StorageField<Db> for std::mem::ManuallyDrop<Storage<Db>> {}
+// SAFETY: Both methods borrow the storage itself.
+unsafe impl<Db> StorageField<Db> for Storage<Db> {
+    #[inline(always)]
+    fn get(&self) -> &Storage<Db> {
+        self
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Storage<Db> {
+        self
+    }
+}
+
+// SAFETY: Both deref implementations on `ManuallyDrop` borrow its single owned value.
+unsafe impl<Db> StorageField<Db> for ManuallyDrop<Storage<Db>> {
+    #[inline(always)]
+    fn get(&self) -> &Storage<Db> {
+        std::ops::Deref::deref(self)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Storage<Db> {
+        std::ops::DerefMut::deref_mut(self)
+    }
+}
 
 /// Concrete implementation of the [`Database`] trait with local state that can be used to drive computations.
 pub struct Storage<Db> {

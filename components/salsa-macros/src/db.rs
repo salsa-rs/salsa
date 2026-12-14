@@ -93,19 +93,19 @@ impl DbMacro {
             const _: () = {
                 use salsa::plumbing as #zalsa;
 
-                // SAFETY: Destructuring requires a field on the database itself. Check its
-                // type before either accessor can apply a user-defined deref coercion.
+                // SAFETY: Both methods borrow the same field of the database. Its
+                // `StorageField` implementation guarantees they reach the same storage.
                 unsafe impl #zalsa::HasStorage for #db {
                     #[inline(always)]
                     fn storage(&self) -> &#zalsa::Storage<Self> {
                         let Self { #storage: #field, .. } = self;
-                        <Self as #zalsa::HasStorage>::assert_storage_field(#field);
-                        #field
+                        <Self as #zalsa::HasStorage>::storage_from_field(#field)
                     }
 
                     #[inline(always)]
                     fn storage_mut(&mut self) -> &mut #zalsa::Storage<Self> {
-                        &mut self.#storage
+                        let Self { #storage: #field, .. } = self;
+                        <Self as #zalsa::HasStorage>::storage_from_field_mut(#field)
                     }
                 }
             };
