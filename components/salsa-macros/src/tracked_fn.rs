@@ -200,7 +200,11 @@ impl Macro {
             interned_input_tys
                 .iter()
                 .map(|input_ty| {
-                    crate::salsa_value::assert_salsa_value_field(&db_lt, &zalsa, input_ty, false)
+                    crate::salsa_value::assert_salsa_value_or_static_expr(
+                        Some(&db_lt),
+                        &zalsa,
+                        input_ty,
+                    )
                 })
                 .collect()
         } else {

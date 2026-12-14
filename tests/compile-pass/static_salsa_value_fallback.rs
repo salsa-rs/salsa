@@ -11,6 +11,15 @@ struct ContainsStaticField {
     field: StaticField,
 }
 
+#[derive(salsa::SalsaValue)]
+struct Generic<T>
+where
+    Self: Sized,
+{
+    field: StaticField,
+    value: T,
+}
+
 #[salsa::input]
 struct MyInput {
     field: StaticField,
@@ -34,4 +43,9 @@ fn tracked_fn(db: &dyn Db, input: MyInput, _field: StaticField) -> StaticQueryRe
 
 fn main() {
     let _ = ContainsStaticField { field: StaticField }.field;
+    let Generic { field, value } = Generic {
+        field: StaticField,
+        value: String::new(),
+    };
+    let _ = (field, value);
 }

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use proc_macro2::TokenStream;
-use syn::{Attribute, parse::Parse, spanned::Spanned, visit::Visit};
+use syn::{Attribute, parse::Parse, spanned::Spanned, visit::Visit, visit_mut::VisitMut};
 
 use crate::kw;
 use crate::xform::{ChangeLt, ChangeSelfPath};
@@ -29,7 +29,7 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     let mut declared_lifetimes = input.generics.lifetimes();
     let declared_lifetime = declared_lifetimes
         .next()
-        .map(|parameter| parameter.lifetime.clone());
+        .map(|parameter| &parameter.lifetime);
     if declared_lifetimes.next().is_some() {
         return Err(syn::Error::new_spanned(
             &input.generics,
@@ -56,7 +56,7 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     let derived_type = syn::parse_quote!(#ident #type_generics);
     let zalsa = quote::format_ident!("__salsa_plumbing");
 
-    let generics = add_field_bounds(input.generics.clone(), &checked_fields, &derived_type);
+    let mut generics = add_field_bounds(input.generics.clone(), &checked_fields, &derived_type);
     let (impl_generics, _, where_clause) = generics.split_for_impl();
 
     let implementation = quote! {
@@ -66,15 +66,22 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
         unsafe impl #impl_generics ::salsa::SalsaValue for #derived_type #where_clause {}
     };
 
-    let Some(assertion_lifetime) = declared_lifetime else {
+    // A projection like `<Self as Trait>::Item` can hide a borrow carried by a type
+    // parameter. Have rustc check the fields even when no lifetime is declared.
+    if declared_lifetime.is_none() && generics.type_params().next().is_none() {
         return Ok(crate::debug::dump_tokens(&input.ident, implementation));
-    };
+    }
 
-    let field_assertions = checked_fields.iter().map(|CheckedField { ty, proof }| {
-        let ty = replace_self_type(ty, &derived_type);
-
-        assert_salsa_value_field(&assertion_lifetime, &zalsa, &ty, proof.is_some())
-    });
+    // The assertion function is outside the impl, so expand `Self` in its bounds too.
+    ChangeSelfPath::new(&derived_type, None).visit_generics_mut(&mut generics);
+    let (impl_generics, _, where_clause) = generics.split_for_impl();
+    let field_assertions = checked_fields
+        .iter()
+        .filter(|field| field.proof.is_none())
+        .map(|field| {
+            let ty = replace_self_type(field.ty, &derived_type);
+            assert_salsa_value_or_static_expr(declared_lifetime, &zalsa, &ty)
+        });
 
     let tokens = quote! {
         #implementation
@@ -274,26 +281,13 @@ pub(crate) fn assert_salsa_value_or_static(
         return assert_tracked_output_is_salsa_value(db_lt, zalsa, ty);
     }
 
-    let assertion = assert_salsa_value_or_static_expr(db_lt, zalsa, ty);
+    let assertion = assert_salsa_value_or_static_expr(Some(db_lt), zalsa, ty);
     quote! {
         fn _assert_output_is_salsa_value_or_static() {
             use #zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
             #assertion
         }
         let _ = _assert_output_is_salsa_value_or_static;
-    }
-}
-
-pub(crate) fn assert_salsa_value_field(
-    db_lt: &syn::Lifetime,
-    zalsa: &syn::Ident,
-    ty: &syn::Type,
-    has_manual_retention_proof: bool,
-) -> TokenStream {
-    if has_manual_retention_proof {
-        quote! {}
-    } else {
-        assert_salsa_value_or_static_expr(db_lt, zalsa, ty)
     }
 }
 
@@ -305,7 +299,7 @@ pub(crate) fn assert_salsa_value_field_with_proof(
     self_type: &syn::Type,
 ) -> TokenStream {
     match proof {
-        None => assert_salsa_value_or_static_expr(db_lt, zalsa, ty),
+        None => assert_salsa_value_or_static_expr(Some(db_lt), zalsa, ty),
         Some(ManualRetentionProof::Unconditional) => quote! {},
         Some(ManualRetentionProof::Conditional(predicates)) => {
             let predicates = predicates
@@ -351,12 +345,14 @@ fn assert_tracked_output_is_salsa_value(
     }
 }
 
-fn assert_salsa_value_or_static_expr(
-    db_lt: &syn::Lifetime,
+pub(crate) fn assert_salsa_value_or_static_expr(
+    db_lt: Option<&syn::Lifetime>,
     zalsa: &syn::Ident,
     ty: &syn::Type,
 ) -> TokenStream {
-    if crate::xform::uses_lifetime(ty, db_lt) {
+    if let Some(db_lt) = db_lt
+        && crate::xform::uses_lifetime(ty, db_lt)
+    {
         if is_db_reference(ty, db_lt) {
             return syn::Error::new_spanned(
                 ty,
