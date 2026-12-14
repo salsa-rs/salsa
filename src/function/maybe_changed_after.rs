@@ -108,19 +108,8 @@ where
                 return VerifyResult::changed();
             };
 
-            let header = memo.header();
-            if self.shallow_verify_final_memo(
-                zalsa,
-                id,
-                header,
-                #[cfg(feature = "detailed-trace")]
-                memo.has_value(),
-            ) {
-                return if header.revisions.changed_at > revision {
-                    VerifyResult::changed()
-                } else {
-                    VerifyResult::unchanged_for_memo(&header.revisions)
-                };
+            if let Some(result) = self.maybe_changed_after_hot(zalsa, id, memo, revision) {
+                return result;
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
@@ -134,6 +123,32 @@ where
                 return result;
             }
         }
+    }
+
+    #[inline]
+    pub(super) fn maybe_changed_after_hot(
+        &self,
+        zalsa: &Zalsa,
+        id: Id,
+        memo: ErasedMemo<'_>,
+        revision: Revision,
+    ) -> Option<VerifyResult> {
+        let header = memo.header();
+        if !self.shallow_verify_final_memo(
+            zalsa,
+            id,
+            header,
+            #[cfg(feature = "detailed-trace")]
+            memo.has_value(),
+        ) {
+            return None;
+        }
+
+        Some(if header.revisions.changed_at > revision {
+            VerifyResult::changed()
+        } else {
+            VerifyResult::unchanged_for_memo(&header.revisions)
+        })
     }
 
     fn maybe_changed_after_cold(
@@ -244,7 +259,7 @@ where
             } => {
                 let old_memo = old_memo.downcast::<C>();
 
-                if old_memo.value.is_none() {
+                if !old_memo.can_compare() {
                     return Some(VerifyResult::changed());
                 }
 
