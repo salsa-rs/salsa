@@ -127,7 +127,7 @@ impl Macro {
             .zip(field_manual_retention_proofs)
             .map(|(ty, proof)| {
                 crate::salsa_value::assert_salsa_value_field_with_proof(
-                    &db_lt, &zalsa, ty, proof, &self_type,
+                    &db_lt, ty, proof, &self_type,
                 )
             })
             .collect::<TokenStream>();
