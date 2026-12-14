@@ -3,7 +3,6 @@ use indexmap::map::Entry;
 use crate::active_query::CompletedQuery;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::function::memo::{Memo, MemoHeader};
-use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
@@ -125,7 +124,7 @@ where
         claim_guard: &mut ClaimGuard<'db>,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> (C::Output<'db>, CompletedQuery) {
-        claim_guard.set_release_mode(ReleaseMode::Default);
+        claim_guard.start_execution();
 
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
@@ -770,7 +769,7 @@ fn complete_cycle_participant(
     // transfer it to an outer cycle head. This prevents any other thread
     // from claiming this query (all cycle heads are potential entry points to the same cycle),
     // which would result in them competing for the same locks (we want the locks to converge to a single cycle head).
-    claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
+    claim_guard.transfer_to(outer_cycle);
     let zalsa = claim_guard.zalsa();
 
     let database_key_index = active_query.database_key_index;
@@ -835,7 +834,7 @@ fn try_complete_cycle_head(
 
         // Transfer ownership of this query to the outer cycle, so that it can claim it
         // and other threads don't compete for the same lock.
-        claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
+        claim_guard.transfer_to(outer_cycle);
 
         return Ok(completed_query);
     }

@@ -400,6 +400,13 @@ impl Runtime {
             .unblock_runtimes_blocked_on_transferred_queries_owned_by(database_key, wait_result);
     }
 
+    /// The caller holds the claim on `query` and is about to reexecute it.
+    pub(super) fn reclaim_for_execution(&self, query: DatabaseKeyIndex) {
+        self.dependency_graph
+            .lock()
+            .reclaim_for_execution(query, current_thread_id());
+    }
+
     /// Removes the ownership transfer of `query`'s lock if it exists.
     ///
     /// If `query` has transferred its lock ownership to another query, this function will remove that transfer,

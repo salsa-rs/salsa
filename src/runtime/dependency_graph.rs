@@ -183,6 +183,33 @@ impl DependencyGraph {
         unblock_recursive(self, database_key, wait_result);
     }
 
+    /// With `a -> q -> d`, D can reexecute A and call Q. Detach A before
+    /// that call so a transfer of Q to B doesn't take the still-running A
+    /// along with it.
+    pub(super) fn reclaim_for_execution(&mut self, query: DatabaseKeyIndex, thread: ThreadId) {
+        tracing::trace!("Reclaiming {query:?} for execution on {thread:?}");
+        let redirect_waiters = !self.query_dependents.is_empty()
+            && self
+                .thread_id_of_transferred_query(query, None)
+                .is_some_and(|owner| owner != thread);
+        self.undo_transfer_lock(query);
+
+        // A future reader of X in `x -> a` now stops at A. The last edge
+        // supplies the thread id, even if nobody is waiting on X yet.
+        if let Some(children) = self.transferred_dependents.get(&query) {
+            for child in children {
+                let (owner_thread, owner) = self.transferred.get_mut(child).unwrap();
+                debug_assert_eq!(*owner, query);
+                *owner_thread = thread;
+            }
+        }
+
+        // The executing thread isn't blocked, so no reader needs to wake up.
+        if redirect_waiters {
+            self.update_transferred_edges(query, thread);
+        }
+    }
+
     pub(super) fn undo_transfer_lock(&mut self, database_key: DatabaseKeyIndex) {
         if let Some((_, owner)) = self.transferred.remove(&database_key) {
             self.transferred_dependents
@@ -600,5 +627,48 @@ mod edge {
         pub(super) fn notify(self) {
             self.condvar.condvar.notify_one();
         }
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::{DatabaseKeyIndex, DependencyGraph, EdgeCondvar, WaitResult};
+    use crate::sync::thread;
+    use crate::{Id, IngredientIndex};
+
+    #[test]
+    fn reclaim_moves_existing_and_future_readers_of_children() {
+        let owner = thread::spawn(|| thread::current().id()).join().unwrap();
+        let reader = thread::spawn(|| thread::current().id()).join().unwrap();
+        let executor = thread::current().id();
+        let [x, a, b] =
+            [1, 2, 3].map(|id| DatabaseKeyIndex::new(IngredientIndex::new(0), Id::from_bits(id)));
+
+        // X -> A -> B. A is about to reexecute on another thread.
+        let cv = std::pin::pin!(EdgeCondvar::default());
+        let mut graph = DependencyGraph::default();
+        for (child, parent) in [(x, a), (a, b)] {
+            graph.transferred.insert(child, (owner, parent));
+            graph
+                .transferred_dependents
+                .entry(parent)
+                .or_default()
+                .push(child);
+        }
+        // SAFETY: The pinned condition variable outlives the graph and its edge.
+        unsafe { graph.add_edge(reader, x, owner, cv.as_ref()) };
+
+        graph.reclaim_for_execution(a, executor);
+        assert_eq!(graph.edges.0[&reader].blocked_on_id, executor);
+        assert_eq!(
+            graph.thread_id_of_transferred_query(x, None),
+            Some(executor)
+        );
+
+        // Completing B must leave the reader blocked until A releases X.
+        graph.unblock_runtimes_blocked_on_transferred_queries_owned_by(b, WaitResult::Completed);
+        assert!(graph.wait_results.is_empty());
+        graph.unblock_runtimes_blocked_on_transferred_queries_owned_by(a, WaitResult::Cancelled);
+        assert!(matches!(graph.wait_results[&reader], WaitResult::Cancelled));
     }
 }
