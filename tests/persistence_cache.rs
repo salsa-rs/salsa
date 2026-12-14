@@ -520,7 +520,7 @@ struct Temporary<'db> {
     value: u32,
 }
 
-fn hash_temporary(value: &Temporary<'_>) -> u128 {
+fn hash_handle(value: &impl serde::Serialize) -> u128 {
     serde_json::to_vec(value)
         .unwrap()
         .iter()
@@ -529,7 +529,7 @@ fn hash_temporary(value: &Temporary<'_>) -> u128 {
         })
 }
 
-#[salsa::tracked(persist(fingerprint = hash_temporary), returns(copy))]
+#[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
 fn digest_only(db: &dyn Database, source: Source) -> Temporary<'_> {
     Temporary::new(db, *source.value(db))
 }
@@ -770,4 +770,219 @@ fn replacement_keeps_only_inputs_referenced_by_surviving_cached_origins() {
     }
     sources[1].set_value(&mut db).to(100);
     assert_eq!(read_reference(&db, references[1]), 100);
+}
+
+#[salsa::interned(persist, revisions = usize::MAX)]
+struct Wrapper<'db> {
+    inner: Temporary<'db>,
+}
+
+#[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+fn wrapped(db: &dyn Database, source: Source) -> Wrapper<'_> {
+    Wrapper::new(db, Temporary::new(db, *source.value(db) % 10))
+}
+
+#[salsa::tracked(persist, returns(copy))]
+fn observe_wrapped(db: &dyn Database, source: Source) -> u32 {
+    *wrapped(db, source).inner(db).value(db)
+}
+
+#[test]
+fn fingerprint_distinguishes_different_values_in_the_same_slot() {
+    use salsa::plumbing::AsId;
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    let id = wrapped(&db, source).as_id();
+    assert_eq!(observe_wrapped(&db, source), 6);
+    let root = observe_wrapped::cache_key(&db, source);
+    let mut db = restore(&save(&mut db, &[root]));
+    source.set_value(&mut db).to(7);
+    assert_eq!(wrapped(&db, source).as_id(), id);
+    assert_eq!(observe_wrapped(&db, source), 7);
+}
+
+#[test]
+fn fingerprint_ignores_nested_interned_slot_numbers() {
+    use salsa::plumbing::{AsId, SalsaStructInDb, ZalsaDatabase};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[salsa::tracked(persist, returns(copy))]
+    fn observe(db: &dyn Database, source: Source) -> u32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        *wrapped(db, source).inner(db).value(db)
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    assert_eq!(observe(&db, source), 6);
+    let id = wrapped(&db, source).as_id();
+    let root = observe::cache_key(&db, source);
+    let mut db = restore(&save(&mut db, &[root]));
+    assert_eq!(Wrapper::entries(db.zalsa()).count(), 0);
+    assert_eq!(Temporary::entries(db.zalsa()).count(), 0);
+    source.set_value(&mut db).to(16);
+    let _other = Wrapper::new(&db, Temporary::new(&db, 100));
+    assert_ne!(wrapped(&db, source).as_id(), id);
+    assert_eq!(observe(&db, source), 6);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fingerprint_does_not_backdate_a_recycled_handle() {
+    use salsa::plumbing::AsId;
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy), lru = 1)]
+    fn make(db: &dyn Database, source: Source) -> Recycled<'_> {
+        Recycled::new(db, Colliding(*source.value(db)))
+    }
+
+    #[salsa::tracked(persist, returns(copy))]
+    fn forward(db: &dyn Database, source: Source) -> Recycled<'_> {
+        make(db, source)
+    }
+
+    let mut db = Db::default();
+    let a = Source::new(&db, 1);
+    let b = Source::new(&db, 2);
+    let old = forward(&db, a).as_id();
+    db.synthetic_write(salsa::Durability::LOW);
+    assert_eq!(make(&db, b).as_id(), old.next_generation().unwrap());
+    db.trigger_eviction();
+    // Re-interning 1 creates a new, live handle. Forwarding the old handle
+    // would expose a slot which now belongs to 2.
+    let live = make(&db, a).as_id();
+    assert_ne!(live, old);
+    assert_eq!(forward(&db, a).as_id(), live);
+}
+
+#[test]
+fn fingerprint_keeps_tracked_identity_across_rewrites() {
+    use salsa::plumbing::{AsId, SalsaStructInDb, ZalsaDatabase};
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+    fn projected(db: &dyn Database, source: Source) -> Node<'_> {
+        produce_pair(db, source).0
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    let other = Source::new(&db, 7);
+    let expected = projected(&db, source).as_id();
+    let root = projected::cache_key(&db, source);
+    let other_root = salsa::DatabaseKeyIndex::for_struct(&db, other);
+    let mut db = restore(&save(&mut db, &[root, other_root]));
+    // Change the roots to force a rewrite without materializing the value.
+    let db = restore(&save(&mut db, &[root]));
+    assert_eq!(Node::entries(db.zalsa()).count(), 1);
+    assert_eq!(Source::entries(db.zalsa()).count(), 1);
+    assert_eq!(projected(&db, source).as_id(), expected);
+}
+
+#[test]
+fn fingerprint_distinguishes_inputs_with_equal_fields() {
+    #[salsa::input(persist)]
+    struct Choice {
+        selected: Source,
+    }
+
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+    fn select(db: &dyn Database, choice: Choice) -> Source {
+        *choice.selected(db)
+    }
+
+    #[salsa::tracked(persist, returns(copy))]
+    fn selected(db: &dyn Database, choice: Choice) -> Source {
+        select(db, choice)
+    }
+
+    let mut db = Db::default();
+    let first = Source::new(&db, 7);
+    let choice = Choice::new(&db, first);
+    assert!(selected(&db, choice) == first);
+    let root = selected::cache_key(&db, choice);
+    let mut db = restore(&save(&mut db, &[root]));
+    let second = Source::new(&db, 7);
+    choice.set_selected(&mut db).to(second);
+    assert!(selected(&db, choice) == second);
+}
+
+#[test]
+fn fingerprint_bounds_recursion_through_deep_interned_keys() {
+    #[salsa::interned(persist, revisions = usize::MAX)]
+    struct Link<'db> {
+        parent: Option<Link<'db>>,
+    }
+
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+    fn chain(db: &dyn Database, source: Source) -> Link<'_> {
+        let mut link = Link::new(db, None);
+        for _ in 0..*source.value(db) {
+            link = Link::new(db, Some(link));
+        }
+        link
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 512);
+    chain(&db, source);
+    let root = chain::cache_key(&db, source);
+    let db = restore(&save(&mut db, &[root]));
+    let mut link = chain(&db, source);
+    for _ in 0..512 {
+        link = link.parent(&db).unwrap();
+    }
+    assert!(link.parent(&db).is_none());
+}
+
+#[test]
+fn fingerprint_survives_a_durability_promotion() {
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+    fn make(db: &dyn Database, source: Source) -> Recycled<'_> {
+        Recycled::new(db, Colliding(*source.value(db) % 10))
+    }
+
+    #[salsa::tracked(persist, returns(copy))]
+    fn observe(db: &dyn Database, source: Source) -> u32 {
+        CALLS.fetch_add(1, Ordering::SeqCst);
+        make(db, source).value(db).0
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    assert_eq!(observe(&db, source), 6);
+    let root = observe::cache_key(&db, source);
+    let mut db = restore(&save(&mut db, &[root]));
+    source
+        .set_value(&mut db)
+        .with_durability(salsa::Durability::HIGH)
+        .to(16);
+    assert_eq!(observe(&db, source), 6);
+    assert_eq!(CALLS.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_fallible_key_serializer_does_not_prevent_query_execution() {
+    #[derive(Clone, Eq, PartialEq, Hash, salsa::SalsaValue, serde::Deserialize)]
+    struct Fallible(u32);
+
+    impl serde::Serialize for Fallible {
+        fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+            Err(serde::ser::Error::custom("cannot encode key"))
+        }
+    }
+
+    #[salsa::interned(persist, revisions = usize::MAX)]
+    struct Key<'db> {
+        value: Fallible,
+    }
+
+    #[salsa::tracked(persist(fingerprint = hash_handle), returns(copy))]
+    fn key(db: &dyn Database, source: Source) -> Key<'_> {
+        Key::new(db, Fallible(*source.value(db)))
+    }
+
+    let mut db = Db::default();
+    let source = Source::new(&db, 6);
+    assert_eq!(key(&db, source).value(&db).0, 6);
+    let root = key::cache_key(&db, source);
+    let error = <dyn Database>::write_cache(&mut db, &mut Vec::new(), 12345, &[root]).unwrap_err();
+    assert!(error.to_string().contains("cannot encode key"), "{error}");
 }

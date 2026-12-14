@@ -476,6 +476,16 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 ///   hash that includes every observable part of the result. Equal hashes allow callers to
 ///   reuse their results after a dependency changes. Fetching the output after a restart
 ///   executes the query. The output can contain types without serde implementations.
+///   Salsa computes the fingerprint while the result is valid, even before a snapshot
+///   is requested.
+///
+///   For results containing Salsa handles, serialize them with serde on the calling
+///   thread inside `PATH`. During fingerprinting, Salsa hashes immutable interned
+///   keys by their fields, recursively. It retains the identities of inputs, tracked
+///   structs and reusable interner slots across snapshot rewrites. Use a deterministic
+///   encoding that supports `u128` and preserves all identity fields. Handle `Hash`
+///   implementations and raw ID bits are database-local and are unsuitable for
+///   persistent fingerprints.
 /// - `self_ty = TYPE` prefixes the query's debug name with `TYPE`. The impl-block form supplies
 ///   this automatically for methods and associated functions.
 ///

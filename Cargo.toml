@@ -48,6 +48,8 @@ triomphe = { version = "0.1", optional = true }
 shuttle = { version = "0.9.1", optional = true }
 
 # Persistent caching
+scoped-tls = { version = "1", optional = true }
+sha2 = { version = "0.10", optional = true }
 crc32fast = { version = "1", optional = true }
 bytes = { version = "1.10", features = ["serde"], optional = true }
 bincode = { version = "2.0.1", default-features = false, features = ["serde", "std"], optional = true }
@@ -64,6 +66,8 @@ inventory = ["dep:inventory"]
 detailed-trace = []
 persistence = [
     "dep:bincode",
+    "dep:scoped-tls",
+    "dep:sha2",
     "dep:crc32fast",
     "dep:bytes",
     "rayon",

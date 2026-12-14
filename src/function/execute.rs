@@ -78,6 +78,23 @@ where
             }
         };
 
+        // Resolve interned IDs while the result is validated in this revision.
+        // Later eviction and snapshot writes must not dereference stale handles.
+        #[cfg(feature = "persistence")]
+        let (fingerprint, unchanged) = if let Some(hash) = C::FINGERPRINT {
+            use super::{Fingerprint, StoredFingerprint};
+            let previous = opt_old_memo
+                .and_then(|memo| memo.fingerprint.as_ref())
+                .map(StoredFingerprint::get);
+            let (fingerprint, unchanged) =
+                Fingerprint::compute(zalsa, previous, || hash(&new_value));
+            (Some(C::StoredFingerprint::new(fingerprint)), unchanged)
+        } else {
+            (None, None)
+        };
+        #[cfg(not(feature = "persistence"))]
+        let (fingerprint, unchanged) = (None, None);
+
         if let Some(old_memo) = opt_old_memo {
             // If the new value is equal to the old one, then it didn't
             // really change, even if some of its inputs have. So we can
@@ -88,6 +105,7 @@ where
                 database_key_index,
                 &mut completed_query.revisions,
                 &new_value,
+                unchanged,
             );
 
             // Diff the new outputs with the old, to discard any no-longer-emitted
@@ -100,16 +118,13 @@ where
         #[cfg(not(feature = "persistence"))]
         completed_query.revisions.discard_edges_if_never_change();
 
-        let memo = self.insert_memo(
-            zalsa,
-            id,
-            Memo::new(
-                Some(new_value),
-                zalsa.current_revision(),
-                completed_query.revisions,
-            ),
-            memo_ingredient_index,
+        let mut memo = Memo::new(
+            Some(new_value),
+            zalsa.current_revision(),
+            completed_query.revisions,
         );
+        memo.fingerprint = fingerprint;
+        let memo = self.insert_memo(zalsa, id, memo, memo_ingredient_index);
 
         if claim_guard.complete() {
             None

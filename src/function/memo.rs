@@ -4,7 +4,9 @@ use std::marker::PhantomData;
 use std::ptr::NonNull;
 
 use crate::cycle::{CycleHeads, empty_cycle_heads};
-use crate::function::{CachedValue, Configuration, IngredientImpl, StoredFingerprint};
+#[cfg(all(feature = "salsa_unstable", feature = "persistence"))]
+use crate::function::StoredFingerprint;
+use crate::function::{CachedValue, Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
 use crate::sync::atomic::Ordering;
@@ -88,12 +90,6 @@ impl<C: Configuration> IngredientImpl<C> {
     ) {
         let map = |memo: &mut Memo<C>| {
             if memo.header.can_evict_value() {
-                #[cfg(feature = "persistence")]
-                if let Some(fingerprint) = memo.fingerprint() {
-                    memo.value =
-                        MemoValue::Fingerprint(C::StoredFingerprint::from_bytes(fingerprint));
-                    return;
-                }
                 memo.value = MemoValue::Evicted;
             }
         };
@@ -119,15 +115,14 @@ pub struct Memo<C: Configuration> {
     pub(super) header: MemoHeader,
 
     /// The result of the query, if we decide to memoize it.
-    value: MemoValue<C::Output<'static>, C::StoredFingerprint, C::CachedValue>,
+    value: MemoValue<C::Output<'static>, C::CachedValue>,
+    pub(super) fingerprint: Option<C::StoredFingerprint>,
 }
 
 #[derive(Debug)]
-enum MemoValue<V, F, L> {
+enum MemoValue<V, L> {
     Computed(V),
     Evicted,
-    #[cfg_attr(not(feature = "persistence"), allow(dead_code))]
-    Fingerprint(F),
     #[cfg_attr(not(feature = "persistence"), allow(dead_code))]
     Cached(L),
 }
@@ -363,6 +358,7 @@ impl<C: Configuration> Memo<C> {
         revisions: QueryRevisions,
     ) -> Self {
         Self {
+            fingerprint: None,
             value: value.map_or(MemoValue::Evicted, |value| {
                 // SAFETY: Guaranteed by `Configuration` and retained only in this memo.
                 MemoValue::Computed(unsafe {
@@ -377,7 +373,7 @@ impl<C: Configuration> Memo<C> {
         let value = match &self.value {
             MemoValue::Computed(value) => value,
             MemoValue::Cached(lazy) => lazy.get()?,
-            MemoValue::Evicted | MemoValue::Fingerprint(_) => return None,
+            MemoValue::Evicted => return None,
         };
         // SAFETY: The Configuration contract permits rebranding a retained output.
         Some(unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) })
@@ -387,7 +383,7 @@ impl<C: Configuration> Memo<C> {
         let value = match &self.value {
             MemoValue::Computed(value) => value,
             MemoValue::Cached(lazy) => lazy.resident()?,
-            MemoValue::Evicted | MemoValue::Fingerprint(_) => return None,
+            MemoValue::Evicted => return None,
         };
         // SAFETY: Configuration permits rebranding a retained output to this borrow.
         Some(unsafe { std::mem::transmute::<&C::Output<'static>, &C::Output<'_>>(value) })
@@ -397,7 +393,7 @@ impl<C: Configuration> Memo<C> {
         match &self.value {
             MemoValue::Computed(_) => true,
             MemoValue::Cached(lazy) => lazy.available(),
-            MemoValue::Evicted | MemoValue::Fingerprint(_) => false,
+            MemoValue::Evicted => false,
         }
     }
 
@@ -420,24 +416,7 @@ impl<C: Configuration> Memo<C> {
     }
 
     pub(super) fn can_compare(&self) -> bool {
-        !matches!(self.value, MemoValue::Evicted)
-    }
-
-    pub(super) fn matches_value<'db>(&'db self, value: &C::Output<'db>) -> bool {
-        if let MemoValue::Fingerprint(saved) = &self.value {
-            return C::FINGERPRINT.is_some_and(|hash| hash(value).to_le_bytes() == saved.bytes());
-        }
-        self.value().is_some_and(|old| C::values_equal(old, value))
-    }
-
-    #[cfg(feature = "persistence")]
-    fn fingerprint(&self) -> Option<[u8; 16]> {
-        if let MemoValue::Fingerprint(saved) = &self.value {
-            return Some(saved.bytes());
-        }
-        let hash = C::FINGERPRINT?;
-        let value = self.value()?;
-        Some(crate::persistence::without_references(|| hash(value)).to_le_bytes())
+        self.fingerprint.is_some() || !matches!(self.value, MemoValue::Evicted)
     }
 
     /// Returns `true` if this memo should be serialized.
@@ -464,6 +443,12 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
     #[cfg(feature = "salsa_unstable")]
     fn memory_usage(&self) -> crate::database::MemoInfo {
         let size_of = std::mem::size_of::<Memo<C>>() + self.header.revisions.allocation_size();
+        #[cfg(feature = "persistence")]
+        let size_of = size_of
+            + self
+                .fingerprint
+                .as_ref()
+                .map_or(0, |f| std::mem::size_of_val(f.get().anchors.as_slice()));
         let heap_size = self.resident_value().map_or(Some(0), C::heap_size);
 
         crate::database::MemoInfo {
@@ -482,7 +467,7 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
 #[cfg(feature = "persistence")]
 pub(super) mod persistence {
     use crate::function::memo::{Memo, MemoHeader, MemoValue};
-    use crate::function::{CachedValue, Configuration, StoredFingerprint};
+    use crate::function::{CachedValue, Configuration, Fingerprint, StoredFingerprint};
     use crate::revision::AtomicRevision;
     use crate::zalsa_local::QueryRevisions;
     use crate::zalsa_local::persistence::{MappedQueryRevisions, PersistentQueryOrigin};
@@ -539,8 +524,8 @@ pub(super) mod persistence {
                 verified_at,
                 revisions,
             } = self.0;
-            if let Some(fingerprint) = memo.fingerprint() {
-                return (fingerprint, verified_at, revisions).serialize(serializer);
+            if let Some(fingerprint) = &memo.fingerprint {
+                return (fingerprint.get(), verified_at, revisions).serialize(serializer);
             }
             let value = memo.value().expect("only computed outputs are persisted");
             let bytes = crate::persistence::encode(&SerializeValue::<C>(value))
@@ -559,18 +544,20 @@ pub(super) mod persistence {
         type Value = Memo<C>;
 
         fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<Self::Value, D::Error> {
-            let (value, verified_at, revisions) = if !C::PERSIST {
+            let (value, fingerprint, verified_at, revisions) = if !C::PERSIST {
                 let ids = thin_vec::ThinVec::deserialize(de)?;
                 (
                     MemoValue::Evicted,
+                    None,
                     AtomicRevision::new(self.1.current_revision()),
                     QueryRevisions::cached_identities(ids),
                 )
             } else if C::FINGERPRINT.is_some() {
                 let (hash, at, revisions) =
-                    <([u8; 16], AtomicRevision, QueryRevisions)>::deserialize(de)?;
+                    <(Fingerprint, AtomicRevision, QueryRevisions)>::deserialize(de)?;
                 (
-                    MemoValue::Fingerprint(C::StoredFingerprint::from_bytes(hash)),
+                    MemoValue::Evicted,
+                    Some(C::StoredFingerprint::new(hash)),
                     at,
                     revisions,
                 )
@@ -597,9 +584,10 @@ pub(super) mod persistence {
                 let revisions = revisions
                     .restore(self.0)
                     .map_err(serde::de::Error::custom)?;
-                (MemoValue::Cached(lazy), at, revisions)
+                (MemoValue::Cached(lazy), None, at, revisions)
             };
             Ok(Memo {
+                fingerprint,
                 value,
                 header: MemoHeader::new(verified_at.load(), revisions),
             })
@@ -621,8 +609,8 @@ pub(super) mod persistence {
             } = self;
 
             let mut s = serializer.serialize_struct("Memo", 3)?;
-            if let Some(fingerprint) = memo.fingerprint() {
-                s.serialize_field("value", &fingerprint)?;
+            if let Some(fingerprint) = &memo.fingerprint {
+                s.serialize_field("value", fingerprint.get())?;
             } else {
                 let value = memo
                     .value()
@@ -653,7 +641,8 @@ pub(super) mod persistence {
             }
 
             struct DeserializeValue<C: Configuration>(
-                MemoValue<C::Output<'static>, C::StoredFingerprint, C::CachedValue>,
+                MemoValue<C::Output<'static>, C::CachedValue>,
+                Option<C::StoredFingerprint>,
             );
 
             impl<'de, C> serde::Deserialize<'de> for DeserializeValue<C>
@@ -665,14 +654,15 @@ pub(super) mod persistence {
                     D: serde::Deserializer<'de>,
                 {
                     if C::FINGERPRINT.is_some() {
-                        <[u8; 16]>::deserialize(deserializer).map(|hash| {
-                            DeserializeValue(MemoValue::Fingerprint(
-                                C::StoredFingerprint::from_bytes(hash),
-                            ))
+                        Fingerprint::deserialize(deserializer).map(|hash| {
+                            DeserializeValue(
+                                MemoValue::Evicted,
+                                Some(C::StoredFingerprint::new(hash)),
+                            )
                         })
                     } else {
                         C::deserialize(deserializer)
-                            .map(|value| DeserializeValue(MemoValue::Computed(value)))
+                            .map(|value| DeserializeValue(MemoValue::Computed(value), None))
                     }
                 }
             }
@@ -681,6 +671,7 @@ pub(super) mod persistence {
 
             Ok(Memo {
                 value: memo.value.0,
+                fingerprint: memo.value.1,
                 header: MemoHeader::new(memo.verified_at.load(), memo.revisions),
             })
         }

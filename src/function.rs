@@ -32,9 +32,13 @@ mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;
+mod fingerprint;
 pub use cached_value::CachedValue;
 #[cfg(feature = "persistence")]
 pub use cached_value::LazyValue;
+#[cfg(feature = "persistence")]
+pub use fingerprint::Fingerprint;
+pub use fingerprint::StoredFingerprint;
 mod maybe_changed_after;
 mod memo;
 mod specify;
@@ -45,32 +49,6 @@ pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
 
 pub type Memo<C> = memo::Memo<C>;
-
-/// Storage for a fingerprint in a value-less memo. An uninhabited fingerprint
-/// keeps ordinary memos the same size as an `Option<Output>` plus the header.
-#[doc(hidden)]
-pub trait StoredFingerprint: Copy + std::fmt::Debug + Send + Sync + 'static {
-    fn from_bytes(bytes: [u8; 16]) -> Self;
-    fn bytes(self) -> [u8; 16];
-}
-
-impl StoredFingerprint for [u8; 16] {
-    fn from_bytes(bytes: [u8; 16]) -> Self {
-        bytes
-    }
-    fn bytes(self) -> [u8; 16] {
-        self
-    }
-}
-
-impl StoredFingerprint for std::convert::Infallible {
-    fn from_bytes(_: [u8; 16]) -> Self {
-        unreachable!("this query persists no fingerprint")
-    }
-    fn bytes(self) -> [u8; 16] {
-        match self {}
-    }
-}
 
 /// Configuration for a Salsa function ingredient.
 ///

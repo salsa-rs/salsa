@@ -199,6 +199,13 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         false
     }
 
+    /// Encoded identity fields and whether callers must also validate the
+    /// generation of the slot. Other objects keep their identity by slot.
+    #[cfg(feature = "persistence")]
+    fn interned_key(&self, _zalsa: &Zalsa, _id: Id) -> Option<(Vec<u8>, bool)> {
+        None
+    }
+
     /// Whether complete, reachable blocks of this ingredient can be copied from a snapshot.
     #[cfg(feature = "persistence")]
     fn supports_cache_pages(&self) -> bool {

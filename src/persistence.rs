@@ -53,7 +53,7 @@ impl Drop for ReferenceScope {
     }
 }
 
-/// A fingerprint may use serde internally, but its value is not part of the snapshot.
+/// Suppress reference collection for IDs already traced by the enclosing record.
 pub(crate) fn without_references<T>(f: impl FnOnce() -> T) -> T {
     let _scope = ReferenceScope(REFERENCES.take());
     f()
@@ -114,7 +114,7 @@ fn visit_references(mut bytes: &[u8], mut visit: impl FnMut(Id)) -> io::Result<(
     Ok(())
 }
 
-const MAGIC: &[u8; 8] = b"SALSADB5";
+const MAGIC: &[u8; 8] = b"SALSADB6";
 
 #[derive(Default)]
 pub struct IdentityRows(

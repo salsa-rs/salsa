@@ -427,12 +427,12 @@ pub mod plumbing {
     }
 
     pub mod function {
-        #[cfg(feature = "persistence")]
-        pub use crate::function::LazyValue;
         #[cfg(feature = "salsa_unstable")]
         pub use crate::function::Sieve;
         pub use crate::function::{Configuration, IngredientImpl, Memo};
         pub use crate::function::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
+        #[cfg(feature = "persistence")]
+        pub use crate::function::{Fingerprint, LazyValue};
         pub use crate::table::memo::MemoEntryType;
     }
 

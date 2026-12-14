@@ -18,8 +18,15 @@ where
         index: DatabaseKeyIndex,
         revisions: &mut QueryRevisions,
         value: &C::Output<'db>,
+        fingerprint_matches: Option<bool>,
     ) {
-        if old_memo.header.can_backdate(revisions) && old_memo.matches_value(value) {
+        if old_memo.header.can_backdate(revisions)
+            && fingerprint_matches.unwrap_or_else(|| {
+                old_memo
+                    .value()
+                    .is_some_and(|old| C::values_equal(old, value))
+            })
+        {
             old_memo.header.backdate(index, revisions);
         }
     }

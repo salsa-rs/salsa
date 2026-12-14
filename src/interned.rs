@@ -1247,6 +1247,19 @@ where
     }
 
     #[cfg(feature = "persistence")]
+    fn interned_key(&self, zalsa: &Zalsa, id: Id) -> Option<(Vec<u8>, bool)> {
+        if !C::PERSIST {
+            return None;
+        }
+        let fields = Self::fields_by_id(zalsa, id);
+        // An encoding error must not break an ordinary query. Keep this slot
+        // by identity and let the snapshot writer report the error if needed.
+        let key = crate::persistence::encode(&persistence::SerializeFields::<C>(fields)).ok()?;
+        let value = zalsa.table().get::<Value<C>>(id);
+        Some((key, is_reusable::<C>(value.durability.load())))
+    }
+
+    #[cfg(feature = "persistence")]
     fn supports_cache_pages(&self) -> bool {
         C::PERSIST
     }
@@ -1842,13 +1855,16 @@ mod persistence {
 
             value.serialize_field("durability", &durability)?;
             value.serialize_field("last_interned_at", &last_interned_at)?;
-            value.serialize_field("fields", &SerializeFields::<C>(fields))?;
+            value.serialize_field(
+                "fields",
+                &SerializeFields::<C>(IngredientImpl::<C>::from_internal_data(fields)),
+            )?;
 
             value.end()
         }
     }
 
-    struct SerializeFields<'db, C: Configuration>(&'db C::Fields<'static>);
+    pub(super) struct SerializeFields<'db, C: Configuration>(pub(super) &'db C::Fields<'db>);
 
     impl<C> serde::Serialize for SerializeFields<'_, C>
     where
@@ -1858,7 +1874,7 @@ mod persistence {
         where
             S: serde::Serializer,
         {
-            C::serialize(IngredientImpl::<C>::from_internal_data(self.0), serializer)
+            C::serialize(self.0, serializer)
         }
     }
 

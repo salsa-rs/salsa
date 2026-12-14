@@ -325,9 +325,9 @@ macro_rules! setup_tracked_fn {
                 const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::", )? stringify!($fn_name));
                 const PERSIST: bool = $persist;
                 type CachedValue = $zalsa::macro_if! { if $persist_value { $zalsa::function::LazyValue<Self> } else { ::std::convert::Infallible } };
-                type StoredFingerprint = $zalsa::macro_if! { iftt ($($fingerprint)?) { [u8; 16] } else { ::std::convert::Infallible } };
+                type StoredFingerprint = $zalsa::macro_if! { iftt ($($fingerprint)?) { $zalsa::function::Fingerprint } else { ::std::convert::Infallible } };
                 $(
-                    const FINGERPRINT: Option<for<'db> fn(&Self::Output<'db>) -> u128> = Some($fingerprint);
+                    const FINGERPRINT: Option<for<'db> fn(&Self::Output<'db>) -> u128> = Some(|value| $fingerprint(value));
                 )?
 
                 type DbView = dyn $Db;

@@ -146,6 +146,9 @@ impl serde::Serialize for Id {
     where
         S: serde::Serializer,
     {
+        if let Some(hash) = crate::function::Fingerprint::for_id(*self) {
+            return serializer.serialize_u128(hash);
+        }
         crate::persistence::trace_id(*self);
         serde::Serialize::serialize(&self.as_bits(), serializer)
     }
