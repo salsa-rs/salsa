@@ -21,6 +21,15 @@ struct MyInput {
 
 #[salsa::tracked]
 impl MyInput {
+    fn ordinary(self, db: &dyn salsa::Database) -> u32 {
+        #[salsa::tracked(returns(copy))]
+        fn nested(db: &dyn salsa::Database, input: MyInput) -> u32 {
+            *input.tracked_fn(db) + 1
+        }
+
+        nested(db, self)
+    }
+
     #[salsa::tracked]
     fn tracked_fn(self, db: &dyn salsa::Database) -> u32 {
         self.field(db) * 2
@@ -47,6 +56,7 @@ impl TrackedTrait for MyInput {
 fn execute() {
     let mut db = salsa::DatabaseImpl::new();
     let object = MyInput::new(&mut db, 22);
+    assert_eq!(object.ordinary(&db), 45);
     assert_eq!(*object.tracked_fn(&db), 44);
     assert_eq!(*object.tracked_fn_ref(&db), 66);
     assert_eq!(*object.tracked_trait_fn(&db), 88);

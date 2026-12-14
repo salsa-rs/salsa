@@ -8,7 +8,9 @@ pub(crate) fn tracked(
     args: proc_macro::TokenStream,
     input: proc_macro::TokenStream,
 ) -> proc_macro::TokenStream {
-    let item = if let Some(function) = parse_tracked_fn(input.clone().into()) {
+    let item = if let Some(item) = parse_inherent_impl(input.clone().into()) {
+        Item::Impl(item)
+    } else if let Some(function) = parse_tracked_fn(input.clone().into()) {
         Item::Fn(function)
     } else {
         parse_macro_input!(input as Item)
@@ -67,9 +69,62 @@ fn parse_tracked_fn(input: TokenStream) -> Option<syn::ItemFn> {
     Some(item)
 }
 
+/// Only tracked methods use the self-type and lifetime rewrites. Preserve
+/// ordinary methods as tokens, so we never parse their bodies as expressions.
+fn parse_inherent_impl(input: TokenStream) -> Option<syn::ItemImpl> {
+    // This entry point also handles tracked functions and structs. Avoid
+    // collecting their tokens or trying to parse them as an impl.
+    let mut tokens = input.into_iter().peekable();
+    if !matches!(tokens.peek(), Some(TokenTree::Ident(ident)) if ident == "impl") {
+        return None;
+    }
+
+    let mut header: Vec<_> = tokens.collect();
+    let TokenTree::Group(body) = header.pop()? else {
+        return None;
+    };
+    if body.delimiter() != Delimiter::Brace {
+        return None;
+    }
+    // Let syn parse the impl header, including the generic parameters and
+    // where clause, without descending into the methods.
+    let mut shell = Group::new(Delimiter::Brace, TokenStream::new());
+    shell.set_span(body.span());
+    header.push(TokenTree::Group(shell));
+    let mut item = syn::parse2::<syn::ItemImpl>(header.into_iter().collect()).ok()?;
+    if item.trait_.is_some() {
+        return None;
+    }
+
+    // Only take this path for impls consisting of methods. Fall back to the
+    // regular parser if a brace group is not the end of a method signature.
+    let mut prefix = TokenStream::new();
+    for token in body.stream() {
+        if let TokenTree::Group(group) = &token
+            && group.delimiter() == Delimiter::Brace
+        {
+            let method_header = syn::parse2::<syn::ImplItemFn>(quote!(#prefix {})).ok()?;
+            prefix.extend([token]);
+            let method = std::mem::take(&mut prefix);
+            if method_header
+                .attrs
+                .iter()
+                .any(crate::tracked_impl::is_tracked_attr)
+            {
+                item.items.push(syn::parse2(method).ok()?);
+            } else {
+                item.items.push(syn::ImplItem::Verbatim(method));
+            }
+        } else {
+            prefix.extend([token]);
+        }
+    }
+    prefix.is_empty().then_some(item)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::parse_tracked_fn;
+    use super::{parse_inherent_impl, parse_tracked_fn};
 
     #[test]
     fn preserve_query_body_as_tokens() {
@@ -92,5 +147,43 @@ mod tests {
     fn fall_back_for_receivers_and_inner_attributes() {
         assert!(parse_tracked_fn(quote! { fn query(self, db: &dyn Db) {} }).is_none());
         assert!(parse_tracked_fn(quote! { fn query(db: &dyn Db) { #![allow(unused)] } }).is_none());
+    }
+
+    #[test]
+    fn only_parse_tracked_method_bodies() {
+        let item = parse_inherent_impl(quote! {
+            impl<'db> Ty<'db> {
+                pub fn ordinary(&self) { self.run(); }
+                #[salsa::tracked(returns(copy))]
+                fn query(self, db: &'db dyn Db) -> bool { true }
+            }
+        })
+        .unwrap();
+        assert!(matches!(
+            item.items.as_slice(),
+            [syn::ImplItem::Verbatim(_), syn::ImplItem::Fn(_)]
+        ));
+    }
+
+    #[test]
+    fn fall_back_for_trait_impls_and_other_items() {
+        assert!(parse_inherent_impl(quote! { impl Trait for Ty { fn f() {} } }).is_none());
+        assert!(
+            parse_inherent_impl(quote! {
+                impl Ty {
+                    const VALUE: usize = { 1 };
+                    fn f() {}
+                }
+            })
+            .is_none()
+        );
+        assert!(
+            parse_inherent_impl(quote! {
+                impl Ty {
+                    fn f() -> Array<{ N + 1 }> { todo!() }
+                }
+            })
+            .is_none()
+        );
     }
 }

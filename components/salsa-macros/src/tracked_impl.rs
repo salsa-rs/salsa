@@ -14,11 +14,44 @@ pub(crate) fn tracked_impl(
     args: proc_macro::TokenStream,
     item: syn::ItemImpl,
 ) -> syn::Result<TokenStream> {
-    let hygiene = Hygiene::from2(&item);
+    // Generated names are local to the tracked methods. Ordinary methods
+    // cannot capture them and can be large, so avoid walking their tokens.
+    let hygiene = if item.trait_.is_none()
+        && item
+            .items
+            .iter()
+            .any(|m| matches!(m, syn::ImplItem::Verbatim(_)))
+    {
+        let attrs = &item.attrs;
+        let generics = &item.generics;
+        let ty = &item.self_ty;
+        let where_clause = &generics.where_clause;
+        let members = item
+            .items
+            .iter()
+            .filter(|m| !matches!(m, syn::ImplItem::Verbatim(_)));
+        Hygiene::from2(&quote!(#(#attrs)* #generics #ty #where_clause #(#members)*))
+    } else {
+        Hygiene::from2(&item)
+    };
     let _: Nothing = syn::parse(args)?;
     let m = Macro { hygiene };
     let generated = m.try_generate(item)?;
     Ok(generated)
+}
+
+pub(crate) fn is_tracked_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().segments.len() != 2 {
+        return false;
+    }
+
+    let seg0 = &attr.path().segments[0];
+    let seg1 = &attr.path().segments[1];
+
+    seg0.ident == "salsa"
+        && seg1.ident == "tracked"
+        && seg0.arguments.is_empty()
+        && seg1.arguments.is_empty()
 }
 
 struct Macro {
@@ -76,7 +109,7 @@ impl Macro {
 
         let Some(mut salsa_tracked_attr) = fn_item
             .attrs
-            .extract_if(.., |attr| self.is_tracked_attr(attr))
+            .extract_if(.., |attr| is_tracked_attr(attr))
             .next()
         else {
             return Ok(());
@@ -283,20 +316,6 @@ impl Macro {
             input_tys,
             output_ty,
         })
-    }
-
-    fn is_tracked_attr(&self, attr: &syn::Attribute) -> bool {
-        if attr.path().segments.len() != 2 {
-            return false;
-        }
-
-        let seg0 = &attr.path().segments[0];
-        let seg1 = &attr.path().segments[1];
-
-        seg0.ident == "salsa"
-            && seg1.ident == "tracked"
-            && seg0.arguments.is_empty()
-            && seg1.arguments.is_empty()
     }
 
     fn extract_db_lifetime<'syn>(
