@@ -323,14 +323,13 @@ impl ZalsaLocal {
         );
 
         self.with_active_query_mut(|query| {
-            let cycle_heads = if revisions.may_be_provisional() {
-                revisions.cycle_heads()
+            if revisions.may_be_provisional() {
+                query.add_provisional_read(input, revisions);
             } else if cfg!(feature = "accumulator") {
-                empty_cycle_heads()
+                query.add_read(input, revisions, empty_cycle_heads());
             } else {
-                return query.add_read_simple(input, revisions.durability, revisions.changed_at);
-            };
-            query.add_read(input, revisions, cycle_heads);
+                query.add_read_simple(input, revisions.durability, revisions.changed_at);
+            }
         });
     }
 

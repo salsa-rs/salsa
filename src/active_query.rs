@@ -95,6 +95,15 @@ impl ActiveQuery {
         DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
     }
 
+    #[cold]
+    pub(super) fn add_provisional_read(
+        &mut self,
+        input: DatabaseKeyIndex,
+        revisions: &QueryRevisions,
+    ) {
+        self.add_read(input, revisions, revisions.cycle_heads());
+    }
+
     pub(super) fn add_read(
         &mut self,
         input: DatabaseKeyIndex,
