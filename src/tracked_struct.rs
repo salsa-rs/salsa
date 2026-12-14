@@ -339,12 +339,21 @@ impl IdentityMap {
     /// The first entry contains the identity and IDs of any tracked structs that were
     /// created by the current execution of the query, while the second entry contains any
     /// tracked structs that were created in a previous execution but not the current one.
+    ///
+    /// Most queries have no tracked IDs. Keep the drain loop and stale ID sort in a
+    /// separate function so the empty check can inline into query completion.
     #[expect(clippy::type_complexity)]
+    #[inline]
     pub(crate) fn drain(&mut self) -> (ThinVec<(Identity, Id)>, Vec<(Identity, Id)>) {
         if self.table.is_empty() {
             return (ThinVec::new(), Vec::new());
         }
 
+        self.drain_nonempty()
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn drain_nonempty(&mut self) -> (ThinVec<(Identity, Id)>, Vec<(Identity, Id)>) {
         let mut stale = Vec::new();
         let mut active = ThinVec::with_capacity(self.table.len());
 

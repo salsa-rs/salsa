@@ -214,6 +214,7 @@ impl ActiveQuery {
         }
     }
 
+    #[inline(always)]
     fn prepare_completion(
         &mut self,
         iteration: IterationStamp,
@@ -566,11 +567,7 @@ impl QueryCompletion {
     }
 
     fn finish_edges(self, edges: impl ExactSizeIterator<Item = QueryEdge>) -> CompletedQuery {
-        let origin_and_extra = if self.untracked_read {
-            OriginAndExtra::derived_untracked(edges, self.extra)
-        } else {
-            OriginAndExtra::derived(edges, self.extra)
-        };
+        let origin_and_extra = OriginAndExtra::new(edges, self.untracked_read, self.extra);
         CompletedQuery {
             revisions: QueryRevisions {
                 changed_at: self.changed_at,
