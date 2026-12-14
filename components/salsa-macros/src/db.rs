@@ -82,10 +82,14 @@ impl DbMacro {
 
     fn has_storage_impl(&self, input: &syn::ItemStruct) -> syn::Result<TokenStream> {
         let storage = self.find_storage_field(input)?;
-        let mut field = self.hygiene.ident("storage");
-        field.set_span(storage.span());
         let db = &input.ident;
         let zalsa = self.hygiene.ident("zalsa");
+
+        // Span the parentheses so type errors point at the field. Keep `self` at
+        // the call site in case another macro supplied the field name.
+        let field = quote!(self.#storage);
+        let field_ref = quote_spanned!(storage.span()=> &(#field));
+        let field_mut = quote_spanned!(storage.span()=> &mut (#field));
 
         Ok(quote! {
             #[allow(clippy::all)]
@@ -93,19 +97,20 @@ impl DbMacro {
             const _: () = {
                 use salsa::plumbing as #zalsa;
 
-                // SAFETY: Both methods borrow the same field of the database. Its
-                // `StorageField` implementation guarantees they reach the same storage.
+                // SAFETY: The patterns ensure `storage` is a field of `Self`, since
+                // field access alone can follow `Deref`. Its `StorageField`
+                // implementation guarantees both methods borrow the same storage.
                 unsafe impl #zalsa::HasStorage for #db {
                     #[inline(always)]
                     fn storage(&self) -> &#zalsa::Storage<Self> {
-                        let Self { #storage: #field, .. } = self;
-                        <Self as #zalsa::HasStorage>::storage_from_field(#field)
+                        let Self { #storage: _, .. } = self;
+                        <Self as #zalsa::HasStorage>::storage_from_field(#field_ref)
                     }
 
                     #[inline(always)]
                     fn storage_mut(&mut self) -> &mut #zalsa::Storage<Self> {
-                        let Self { #storage: #field, .. } = self;
-                        <Self as #zalsa::HasStorage>::storage_from_field_mut(#field)
+                        let Self { #storage: _, .. } = self;
+                        <Self as #zalsa::HasStorage>::storage_from_field_mut(#field_mut)
                     }
                 }
             };
