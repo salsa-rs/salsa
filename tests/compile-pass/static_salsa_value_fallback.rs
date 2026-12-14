@@ -41,7 +41,21 @@ fn tracked_fn(db: &dyn Db, input: MyInput, _field: StaticField) -> StaticQueryRe
     StaticQueryResult
 }
 
+// Each macro is expanded once, outside the generated impls.
+macro_rules! size {
+    () => {
+        4
+    };
+}
+
+const N: usize = size!();
+type Bytes = [u8; size!()];
+
+#[derive(salsa::SalsaValue)]
+struct WithDefaults<T = Bytes, const K: usize = { size!() }>(T, [u8; K], [u8; N]);
+
 fn main() {
+    let _: WithDefaults = WithDefaults([0; N], [0; N], [0; N]);
     let _ = ContainsStaticField { field: StaticField }.field;
     let Generic { field, value } = Generic {
         field: StaticField,

@@ -542,6 +542,10 @@ pub fn tracked(args: TokenStream, input: TokenStream) -> TokenStream {
 /// The type may declare at most one lifetime parameter. Type and const parameters are supported;
 /// unions are not. Named fields, tuple fields, unit structs, and enum variants are supported.
 ///
+/// The derive repeats checked field types and bounds in generated code. A macro can expand
+/// differently each time, so these types and bounds cannot contain macros or nested attributes.
+/// Move the macro invocation into a type alias or a named constant instead.
+///
 /// # Field attributes
 ///
 /// These field attributes are supported by `derive(SalsaValue)` and by Salsa's `tracked` and

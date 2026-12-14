@@ -69,6 +69,8 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
         return Ok(crate::debug::dump_tokens(&input.ident, implementation));
     }
 
+    reject_nested_macros(&generics, &checked_fields)?;
+
     let assertion_lifetime =
         declared_lifetime.unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
 
@@ -91,6 +93,58 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     };
 
     Ok(crate::debug::dump_tokens(&input.ident, tokens))
+}
+
+// Rust expands a macro separately in the original type, the unsafe impl, and
+// the field checks. A stateful macro could make them disagree about the type.
+fn reject_nested_macros(generics: &syn::Generics, fields: &[CheckedField<'_>]) -> syn::Result<()> {
+    struct Check(syn::Result<()>);
+
+    impl<'ast> Visit<'ast> for Check {
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            self.0 = Err(syn::Error::new_spanned(
+                mac,
+                "`derive(SalsaValue)` cannot safely expand this macro twice. Use a type alias or named constant",
+            ));
+        }
+
+        // An item inside a const argument can carry a procedural attribute.
+        fn visit_attribute(&mut self, attr: &'ast Attribute) {
+            self.0 = Err(syn::Error::new_spanned(
+                attr,
+                "`derive(SalsaValue)` does not support attributes inside field types or bounds",
+            ));
+        }
+
+        // Verbatim syntax that syn couldn't parse may also contain macros.
+        fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+            self.0 = Err(syn::Error::new_spanned(
+                tokens,
+                "`derive(SalsaValue)` cannot check this syntax for nested macros",
+            ));
+        }
+    }
+
+    let mut check = Check(Ok(()));
+    // Parameter defaults are never copied into the generated impls.
+    for param in generics.type_params() {
+        for bound in &param.bounds {
+            check.visit_type_param_bound(bound);
+        }
+    }
+    for param in generics.const_params() {
+        check.visit_type(&param.ty);
+    }
+    if let Some(clause) = &generics.where_clause {
+        check.visit_where_clause(clause);
+    }
+    for field in fields {
+        if field.proof.is_none() {
+            check.visit_type(field.ty);
+        }
+    }
+
+    check.0
 }
 
 fn add_field_bounds(
