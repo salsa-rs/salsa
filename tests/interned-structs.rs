@@ -212,6 +212,15 @@ fn interning_without_lifetimes() {
 }
 
 #[test]
+fn interned_handles_with_thread_safe_ids_are_send_and_sync() {
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    assert_send_sync::<InternedString<'_>>();
+    assert_send_sync::<InternedStringWithCustomId<'_>>();
+    assert_send_sync::<InternedStringWithCustomIdAndNoLifetime>();
+}
+
+#[test]
 fn interning_with_custom_ids() {
     let db = salsa::DatabaseImpl::new();
 
