@@ -54,11 +54,23 @@ pub mod helper {
         pub fn assert_salsa_value() {}
     }
 
-    pub trait Fallback<T> {
+    /// A downstream crate must not be able to replace the `'static` check by
+    /// supplying a local type as a trait argument.
+    ///
+    /// ```compile_fail
+    /// use salsa::plumbing::{SalsaValueDispatch as Dispatch, SalsaValueFallback as Fallback};
+    ///
+    /// struct Local;
+    ///
+    /// impl<T: Copy> Fallback<Local> for Dispatch<T> {
+    ///     fn assert_salsa_value() {}
+    /// }
+    /// ```
+    pub trait Fallback {
         fn assert_salsa_value();
     }
 
-    impl<T: 'static> Fallback<T> for Dispatch<T> {
+    impl<T: 'static> Fallback for Dispatch<T> {
         fn assert_salsa_value() {}
     }
 
