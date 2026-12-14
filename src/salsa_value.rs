@@ -42,21 +42,58 @@ pub mod helper {
 
     use super::SalsaValue;
 
-    pub struct Dispatch<T>(PhantomData<T>);
+    /// Implemented by `#[derive(SalsaValue)]` so rustc checks the fields in
+    /// the same context as the generated `SalsaValue` impl.
+    pub trait AssertSalsaValueFields {
+        fn assert_fields();
+    }
 
-    impl<T: SalsaValue> Dispatch<T> {
+    pub struct Dispatch<T: ?Sized>(PhantomData<T>);
+
+    impl<T: ?Sized + SalsaValue> Dispatch<T> {
         pub fn assert_salsa_value() {}
     }
 
-    pub trait Fallback<T> {
+    /// A downstream crate must not be able to replace the `'static` check by
+    /// supplying a local type as a trait argument.
+    ///
+    /// ```compile_fail
+    /// use salsa::plumbing::{SalsaValueDispatch as Dispatch, SalsaValueFallback as Fallback};
+    ///
+    /// struct Local;
+    ///
+    /// impl<T: Copy> Fallback<Local> for Dispatch<T> {
+    ///     fn assert_salsa_value() {}
+    /// }
+    /// ```
+    pub trait Fallback {
         fn assert_salsa_value();
     }
 
-    impl<T: 'static> Fallback<T> for Dispatch<T> {
+    impl<T: ?Sized + 'static> Fallback for Dispatch<T> {
         fn assert_salsa_value() {}
     }
 
-    pub const fn assert_salsa_value<T: SalsaValue>() {}
+    /// Generated paths must resolve to Salsa even when the field comes from
+    /// Rust 2015, where an absolute path can name a local module.
+    ///
+    /// ```compile_fail,edition2015
+    /// #![forbid(unsafe_code)]
+    /// extern crate salsa as real;
+    ///
+    /// mod salsa {
+    ///     pub mod plumbing {
+    ///         pub fn assert_salsa_value<T>() {}
+    ///     }
+    /// }
+    ///
+    /// type Borrow<'a> = &'a str;
+    ///
+    /// #[derive(real::SalsaValue)]
+    /// pub struct Bad<'db>(pub Borrow<'db>);
+    /// # fn main() {}
+    /// ```
+    pub const fn assert_salsa_value<T: ?Sized + SalsaValue>() {}
 }
 
 macro_rules! salsa_values {

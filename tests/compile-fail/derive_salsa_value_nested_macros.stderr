@@ -1,0 +1,29 @@
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/derive_salsa_value_nested_macros.rs:16:31
+   |
+16 |     value: <Self as Project<{ index!() }>>::Item,
+   |                               ^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/derive_salsa_value_nested_macros.rs:25:28
+   |
+25 | struct Inline<T: Project<{ index!() }>>(T);
+   |                            ^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/derive_salsa_value_nested_macros.rs:30:18
+   |
+30 |     T: Project<{ index!() }>;
+   |                  ^^^^^^^^
+
+error: Salsa does not support attributes inside checked types or bounds
+  --> tests/compile-fail/derive_salsa_value_nested_macros.rs:36:9
+   |
+36 |         #[allow(dead_code)]
+   |         ^^^^^^^^^^^^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/derive_salsa_value_nested_macros.rs:50:21
+   |
+50 |     Value(T, Option<field_type!()>),
+   |                     ^^^^^^^^^^^^^

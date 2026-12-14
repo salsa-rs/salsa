@@ -187,3 +187,32 @@ fn derives_salsa_value() {
     >();
     assert_salsa_value::<salsa::Id>();
 }
+
+#[test]
+fn unsized_fields() {
+    #[derive(salsa::SalsaValue)]
+    struct Slice<T>([T]);
+
+    #[derive(salsa::SalsaValue)]
+    struct Markers<'db> {
+        _markers: [std::marker::PhantomData<&'db ()>],
+    }
+
+    #[derive(salsa::SalsaValue, PartialEq)]
+    struct Tail<T: ?Sized>(T);
+
+    #[salsa::tracked]
+    fn bytes(_db: &dyn salsa::Database) -> Box<Tail<[u8]>> {
+        Box::new(Tail([1, 2, 3]))
+    }
+
+    assert_salsa_value::<Box<Slice<u8>>>();
+    assert_salsa_value::<std::sync::Arc<Markers<'_>>>();
+    assert_salsa_value::<Box<Tail<[u8]>>>();
+
+    #[cfg(feature = "inventory")]
+    {
+        let db = salsa::DatabaseImpl::default();
+        assert_eq!(&bytes(&db).0, &[1, 2, 3]);
+    }
+}
