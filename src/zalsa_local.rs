@@ -353,10 +353,10 @@ impl ZalsaLocal {
         });
     }
 
-    /// Update the active query's changed revision and return its durability.
-    pub(crate) fn report_tracked_read_revision(&self, changed_at: Revision) -> Option<Durability> {
+    /// Record a read of a non-reusable interned value and return the active query's durability.
+    pub(crate) fn report_interned_read(&self, current_revision: Revision) -> Option<Durability> {
         self.with_active_query_mut(|query| {
-            query.add_changed_at(changed_at);
+            query.add_current_revision(current_revision);
             query.stamp().durability
         })
     }

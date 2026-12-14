@@ -142,7 +142,7 @@ impl ActiveQuery {
         durability: Durability,
         revision: Revision,
     ) {
-        self.add_changed_at(revision);
+        self.changed_at = self.changed_at.max(revision);
 
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
             self.durability = self.durability.min(durability);
@@ -151,14 +151,15 @@ impl ActiveQuery {
     }
 
     #[inline]
-    pub(super) fn add_changed_at(&mut self, revision: Revision) {
-        self.changed_at = self.changed_at.max(revision);
+    pub(super) fn add_current_revision(&mut self, current_revision: Revision) {
+        debug_assert!(self.changed_at <= current_revision);
+        self.changed_at = current_revision;
     }
 
-    pub(super) fn add_untracked_read(&mut self, changed_at: Revision) {
+    pub(super) fn add_untracked_read(&mut self, current_revision: Revision) {
         self.untracked_read = true;
         self.durability = Durability::MIN;
-        self.changed_at = changed_at;
+        self.add_current_revision(current_revision);
     }
 
     pub(super) fn add_previous_result_read(&mut self, previous: &QueryRevisions) {

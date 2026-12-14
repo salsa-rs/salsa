@@ -275,7 +275,7 @@ fn report_tracked_read_if_reusable<C: Configuration>(
         // The value cannot be reused, so the dependency edge is unnecessary. Its durability
         // is derived from the active query, but its revision must still contribute to the
         // query's stamp because the interned ID may have changed due to reuse.
-        zalsa_local.report_tracked_read_revision(current_revision);
+        zalsa_local.report_interned_read(current_revision);
     }
 }
 
@@ -485,8 +485,7 @@ where
 
             // Non-reusable slots need only contribute their revision to the active query.
             if !is_reusable::<C>(durability) {
-                if let Some(query_durability) =
-                    zalsa_local.report_tracked_read_revision(current_revision)
+                if let Some(query_durability) = zalsa_local.report_interned_read(current_revision)
                     && query_durability > durability
                 {
                     value.durability.store(query_durability);
