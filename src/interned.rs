@@ -570,10 +570,6 @@ where
         // inserted using this ingredient's type list.
         unsafe { self.clear_memos(zalsa, &mut *value.memos.get(), slot.old_id) };
 
-        // Remove the value from the LRU list.
-        // SAFETY: We hold the shard lock and `value` is currently in the LRU.
-        unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
-
         // Remove the previous value from the key map.
         //
         // The pointer stays the same when a slot is reused, but the fields and thus the hash can
@@ -585,6 +581,11 @@ where
             .find_entry(old_hash, |found_value| found_value.0 == value_key.0)
             .unwrap_or_else(|_| panic!("interned value in LRU so must be in key_map"))
             .remove();
+
+        // If the old key's hash changed and the lookup above panics, a later cache hit
+        // still needs the value to be linked in the LRU.
+        // SAFETY: We hold the shard lock and `value` is currently in the LRU.
+        unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
 
         // Replace the fields without dropping the previous value until the slot is consistent.
         //
