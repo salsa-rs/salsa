@@ -51,6 +51,16 @@ macro_rules! size {
 const N: usize = size!();
 type Bytes = [u8; size!()];
 
+#[salsa::interned]
+struct Packet<'db> {
+    bytes: Bytes,
+}
+
+#[salsa::tracked]
+fn read_packet<'db>(db: &'db dyn Db, packet: Packet<'db>, _key: Bytes) -> Bytes {
+    *packet.bytes(db)
+}
+
 #[derive(salsa::SalsaValue)]
 struct WithDefaults<T = Bytes, const K: usize = { size!() }>(T, [u8; K], [u8; N]);
 

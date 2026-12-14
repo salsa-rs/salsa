@@ -130,7 +130,7 @@ impl Macro {
                     &db_lt, ty, proof, &self_type,
                 )
             })
-            .collect::<TokenStream>();
+            .collect::<syn::Result<TokenStream>>()?;
         let tracked_tys = salsa_struct.tracked_tys();
         let untracked_tys = salsa_struct.untracked_tys();
 

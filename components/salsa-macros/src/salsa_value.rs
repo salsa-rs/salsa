@@ -69,14 +69,16 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
         return Ok(crate::debug::dump_tokens(&input.ident, implementation));
     }
 
-    reject_nested_macros(&generics, &checked_fields)?;
+    reject_macros_in_bounds(&generics)?;
 
     let assertion_lifetime =
         declared_lifetime.unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
 
-    let field_assertions = checked_fields.iter().map(|CheckedField { ty, proof }| {
-        assert_salsa_value_field(&assertion_lifetime, ty, proof.is_some())
-    });
+    let field_assertions = checked_fields
+        .iter()
+        .filter(|field| field.proof.is_none())
+        .map(|field| assert_salsa_value_field(&assertion_lifetime, field.ty))
+        .collect::<syn::Result<TokenStream>>()?;
 
     // An associated function keeps `Self` in scope and cannot shadow a constant
     // referenced by a field type or a bound.
@@ -87,7 +89,7 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
         impl #impl_generics ::salsa::plumbing::AssertSalsaValueFields for #derived_type #where_clause {
             fn assert_fields() {
                 use ::salsa::plumbing::SalsaValueFallback as _;
-                #(#field_assertions)*
+                #field_assertions
             }
         }
     };
@@ -95,37 +97,43 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     Ok(crate::debug::dump_tokens(&input.ident, tokens))
 }
 
-// Rust expands a macro separately in the original type, the unsafe impl, and
-// the field checks. A stateful macro could make them disagree about the type.
-fn reject_nested_macros(generics: &syn::Generics, fields: &[CheckedField<'_>]) -> syn::Result<()> {
-    struct Check(syn::Result<()>);
+// Rust expands a macro separately in the stored type and its retention check.
+// A stateful macro could make them disagree about the type.
+struct RejectNestedMacros(syn::Result<()>);
 
-    impl<'ast> Visit<'ast> for Check {
-        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-            self.0 = Err(syn::Error::new_spanned(
-                mac,
-                "`derive(SalsaValue)` cannot safely expand this macro twice. Use a type alias or named constant",
-            ));
-        }
-
-        // An item inside a const argument can carry a procedural attribute.
-        fn visit_attribute(&mut self, attr: &'ast Attribute) {
-            self.0 = Err(syn::Error::new_spanned(
-                attr,
-                "`derive(SalsaValue)` does not support attributes inside field types or bounds",
-            ));
-        }
-
-        // Verbatim syntax that syn couldn't parse may also contain macros.
-        fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
-            self.0 = Err(syn::Error::new_spanned(
-                tokens,
-                "`derive(SalsaValue)` cannot check this syntax for nested macros",
-            ));
-        }
+impl<'ast> Visit<'ast> for RejectNestedMacros {
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        self.0 = Err(syn::Error::new_spanned(
+            mac,
+            "Salsa cannot safely expand this macro twice. Use a type alias or named constant",
+        ));
     }
 
-    let mut check = Check(Ok(()));
+    // An item inside a const argument can carry a procedural attribute.
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        self.0 = Err(syn::Error::new_spanned(
+            attr,
+            "Salsa does not support attributes inside checked types or bounds",
+        ));
+    }
+
+    // Verbatim syntax that syn couldn't parse may also contain macros.
+    fn visit_token_stream(&mut self, tokens: &'ast TokenStream) {
+        self.0 = Err(syn::Error::new_spanned(
+            tokens,
+            "Salsa cannot check this syntax for nested macros",
+        ));
+    }
+}
+
+fn reject_nested_macros(ty: &syn::Type) -> syn::Result<()> {
+    let mut check = RejectNestedMacros(Ok(()));
+    check.visit_type(ty);
+    check.0
+}
+
+fn reject_macros_in_bounds(generics: &syn::Generics) -> syn::Result<()> {
+    let mut check = RejectNestedMacros(Ok(()));
     // Parameter defaults are never copied into the generated impls.
     for param in generics.type_params() {
         for bound in &param.bounds {
@@ -137,11 +145,6 @@ fn reject_nested_macros(generics: &syn::Generics, fields: &[CheckedField<'_>]) -
     }
     if let Some(clause) = &generics.where_clause {
         check.visit_where_clause(clause);
-    }
-    for field in fields {
-        if field.proof.is_none() {
-            check.visit_type(field.ty);
-        }
     }
 
     check.0
@@ -308,33 +311,56 @@ fn replace_self_in_predicate(
     predicate
 }
 
-pub(crate) fn assert_salsa_value_or_static(db_lt: &syn::Lifetime, ty: &syn::Type) -> TokenStream {
+// Return errors before generating storage code. Emitting only a diagnostic in
+// the assertion would let a caller shadow `::core::compile_error!` and keep
+// the unchecked implementation.
+pub(crate) fn assert_salsa_value_or_static(
+    db_lt: &syn::Lifetime,
+    ty: &syn::Type,
+) -> syn::Result<TokenStream> {
+    reject_nested_macros(ty)?;
+    if is_db_reference(ty, db_lt) {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "a reference tied to the database lifetime does not implement `SalsaValue`; return an owned value instead",
+        ));
+    }
+
     // Prefer the direct bound when the return type names the database lifetime,
     // so rustc reports a missing `SalsaValue` impl instead of a failed `'static` fallback.
     if crate::xform::uses_lifetime(ty, db_lt) {
-        return assert_tracked_output_is_salsa_value(db_lt, ty);
+        return Ok(assert_tracked_output_is_salsa_value(db_lt, ty));
     }
 
-    let assertion = assert_salsa_value_or_static_expr(db_lt, ty);
-    quote! {
+    let assertion = assert_salsa_value_dispatch(ty);
+    Ok(quote! {
         fn _assert_output_is_salsa_value_or_static() {
             use ::salsa::plumbing::SalsaValueFallback as _;
             #assertion
         }
         let _ = _assert_output_is_salsa_value_or_static;
-    }
+    })
 }
 
 pub(crate) fn assert_salsa_value_field(
     db_lt: &syn::Lifetime,
     ty: &syn::Type,
-    has_manual_retention_proof: bool,
-) -> TokenStream {
-    if has_manual_retention_proof {
-        quote! {}
-    } else {
-        assert_salsa_value_or_static_expr(db_lt, ty)
+) -> syn::Result<TokenStream> {
+    reject_nested_macros(ty)?;
+    if is_db_reference(ty, db_lt) {
+        return Err(syn::Error::new_spanned(
+            ty,
+            "a reference tied to the database lifetime does not implement `SalsaValue`; store owned data or a Salsa struct instead",
+        ));
     }
+
+    if crate::xform::uses_lifetime(ty, db_lt) {
+        return Ok(quote_spanned! {assertion_span(ty) =>
+            ::salsa::plumbing::assert_salsa_value::<#ty>();
+        });
+    }
+
+    Ok(assert_salsa_value_dispatch(ty))
 }
 
 pub(crate) fn assert_salsa_value_field_with_proof(
@@ -342,15 +368,15 @@ pub(crate) fn assert_salsa_value_field_with_proof(
     ty: &syn::Type,
     proof: Option<&ManualRetentionProof>,
     self_type: &syn::Type,
-) -> TokenStream {
+) -> syn::Result<TokenStream> {
     match proof {
-        None => assert_salsa_value_or_static_expr(db_lt, ty),
-        Some(ManualRetentionProof::Unconditional) => quote! {},
+        None => assert_salsa_value_field(db_lt, ty),
+        Some(ManualRetentionProof::Unconditional) => Ok(quote! {}),
         Some(ManualRetentionProof::Conditional(predicates)) => {
             let predicates = predicates
                 .iter()
                 .map(|predicate| replace_self_in_predicate(predicate, self_type));
-            quote! {
+            Ok(quote! {
                 {
                     #[allow(unused_lifetimes)]
                     fn _assert_manual_retention_proof<#db_lt>()
@@ -359,7 +385,7 @@ pub(crate) fn assert_salsa_value_field_with_proof(
                     {}
                     _assert_manual_retention_proof::<#db_lt>();
                 }
-            }
+            })
         }
     }
 }
@@ -371,14 +397,6 @@ fn assertion_span(ty: &syn::Type) -> Span {
 }
 
 fn assert_tracked_output_is_salsa_value(db_lt: &syn::Lifetime, ty: &syn::Type) -> TokenStream {
-    if is_db_reference(ty, db_lt) {
-        return syn::Error::new_spanned(
-            ty,
-            "a reference tied to the database lifetime does not implement `SalsaValue`; return an owned value instead",
-        )
-        .into_compile_error();
-    }
-
     let assertion_lifetime = syn::Lifetime::new(&format!("'{}", db_lt.ident), ty.span());
     let ty = ChangeLt::named_to(db_lt, &assertion_lifetime).in_type(ty);
     let assertion = quote_spanned! {assertion_span(&ty) =>
@@ -392,21 +410,7 @@ fn assert_tracked_output_is_salsa_value(db_lt: &syn::Lifetime, ty: &syn::Type) -
     }
 }
 
-fn assert_salsa_value_or_static_expr(db_lt: &syn::Lifetime, ty: &syn::Type) -> TokenStream {
-    if crate::xform::uses_lifetime(ty, db_lt) {
-        if is_db_reference(ty, db_lt) {
-            return syn::Error::new_spanned(
-                ty,
-                "a reference tied to the database lifetime does not implement `SalsaValue`; store owned data or a Salsa struct instead",
-            )
-            .into_compile_error();
-        }
-
-        return quote_spanned! {assertion_span(ty) =>
-            ::salsa::plumbing::assert_salsa_value::<#ty>();
-        };
-    }
-
+fn assert_salsa_value_dispatch(ty: &syn::Type) -> TokenStream {
     // Qualify the dispatch type so it cannot shadow a name in the type being checked.
     quote_spanned! {assertion_span(ty) =>
         let _ = ::salsa::plumbing::SalsaValueDispatch::<#ty>::assert_salsa_value;

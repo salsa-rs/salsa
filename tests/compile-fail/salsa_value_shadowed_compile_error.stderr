@@ -1,0 +1,38 @@
+error[E0277]: `Borrowed<'_>` doesn't implement `SalsaValue`
+  --> tests/compile-fail/salsa_value_shadowed_compile_error.rs:23:26
+   |
+23 |     assert_salsa_value::<Borrowed<'_>>();
+   |                          ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `SalsaValue` is not implemented for `Borrowed<'_>`
+  --> tests/compile-fail/salsa_value_shadowed_compile_error.rs:13:1
+   |
+13 | struct Borrowed<'db>(&'db str);
+   | ^^^^^^^^^^^^^^^^^^^^
+   = note: add `#[derive(salsa::SalsaValue)]` to `Borrowed<'_>`
+   = help: the following other types implement trait `SalsaValue`:
+             !
+             &'static T
+             ()
+             (A, B)
+             (A, B, C)
+             (A, B, C, D)
+             (A, B, C, D, E)
+             (A, B, C, D, E, F)
+           and $N others
+note: required by a bound in `assert_salsa_value`
+  --> tests/compile-fail/salsa_value_shadowed_compile_error.rs:20:26
+   |
+20 | fn assert_salsa_value<T: salsa::SalsaValue>() {}
+   |                          ^^^^^^^^^^^^^^^^^ required by this bound in `assert_salsa_value`
+
+error[E0308]: mismatched types
+  --> tests/compile-fail/salsa_value_shadowed_compile_error.rs:24:20
+   |
+24 |     let _: &&str = query(&salsa::DatabaseImpl::default());
+   |            -----   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `&&str`, found `&str`
+   |            |
+   |            expected due to this
+   |
+   = note: expected reference `&&str`
+              found reference `&str`

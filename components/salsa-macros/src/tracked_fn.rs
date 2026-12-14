@@ -192,17 +192,15 @@ impl Macro {
         let persist = self.args.persist();
 
         let assert_output_is_salsa_value_or_static = if requires_salsa_value {
-            crate::salsa_value::assert_salsa_value_or_static(&db_lt, &output_ty)
+            crate::salsa_value::assert_salsa_value_or_static(&db_lt, &output_ty)?
         } else {
             quote! {}
         };
-        let assert_interned_inputs_are_salsa_values = if requires_salsa_value {
+        let assert_interned_inputs_are_salsa_values = if requires_salsa_value && needs_interner {
             interned_input_tys
                 .iter()
-                .map(|input_ty| {
-                    crate::salsa_value::assert_salsa_value_field(&db_lt, input_ty, false)
-                })
-                .collect()
+                .map(|input_ty| crate::salsa_value::assert_salsa_value_field(&db_lt, input_ty))
+                .collect::<syn::Result<TokenStream>>()?
         } else {
             quote! {}
         };
