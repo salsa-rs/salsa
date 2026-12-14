@@ -16,14 +16,14 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    /// Executes the query function for the given `active_query`. Creates and stores
+    /// Executes the query function for the given `claim_guard`. Creates and stores
     /// a new memo with the result, backdated if possible. Once this completes,
     /// the query will have been popped off the active query stack.
     ///
     /// # Parameters
     ///
     /// * `db`, the database.
-    /// * `active_query`, the active stack frame for the query to execute.
+    /// * `claim_guard`, the claim on the query to execute.
     /// * `opt_old_memo`, the older memo, if any existed. Used for backdating.
     ///
     /// # Returns
@@ -37,28 +37,21 @@ where
         mut claim_guard: ClaimGuard<'db>,
         opt_old_memo: Option<&'db Memo<C>>,
     ) -> Option<&'db Memo<C>> {
+        // A callback can reexecute Q before A's body runs. Detach A from
+        // Q first, or transferring Q back to A would create A -> Q -> A.
+        claim_guard.start_execution();
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
         let id = database_key_index.key_index();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
 
-        crate::tracing::info!("{:?}: executing query", database_key_index);
-
-        zalsa.event(&|| {
-            Event::new(EventKind::WillExecute {
-                database_key: database_key_index,
-            })
-        });
-
         let (new_value, mut completed_query) = match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
-                let (new_value, active_query) = Self::execute_query(
-                    db,
-                    zalsa,
-                    claim_guard.zalsa_local().push_query(database_key_index),
-                    opt_old_memo.map(|memo| &memo.header),
-                );
+                // Keep callback reads out of an ordinary query's dependencies.
+                will_execute(zalsa, database_key_index);
+                let active_query = Self::push_query(&claim_guard, opt_old_memo);
+                let (new_value, active_query) = Self::execute_query(db, zalsa, active_query);
 
                 // Ordinary queries don't need a cycle iteration stamp. Keeping the default avoids
                 // allocating `QueryRevisionsExtra` after a revision-preserving cancellation.
@@ -124,8 +117,6 @@ where
         claim_guard: &mut ClaimGuard<'db>,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> (C::Output<'db>, CompletedQuery) {
-        claim_guard.start_execution();
-
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
@@ -166,13 +157,11 @@ where
         let _poison_guard =
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
-        let active_query = claim_guard.zalsa_local().push_query(database_key_index);
-        let (new_value, active_query) = Self::execute_query(
-            db,
-            zalsa,
-            active_query,
-            opt_old_memo.map(|memo| &memo.header),
-        );
+        // A WillExecute callback can read Q while reexecuting A. Record
+        // Q's cycle heads on A before the caller resumes its own iteration.
+        let active_query = Self::push_query(claim_guard, opt_old_memo);
+        will_execute(zalsa, database_key_index);
+        let (new_value, active_query) = Self::execute_query(db, zalsa, active_query);
 
         // Most queries finish their first iteration without cycle heads. Pop directly
         // to avoid copying `CompletedQuery` into and out of `try_complete_query`'s result.
@@ -348,8 +337,25 @@ where
             // The next iteration may recreate tracked structs that were stale this time.
             // Seed their IDs so that we can reuse them or remove them on convergence.
             active_query.seed_tracked_struct_ids(&completed_query.stale_tracked_structs);
-            execution = Self::execute_query(db, zalsa, active_query, Some(&new_memo.header));
+            new_memo.header.seed_active_query(zalsa, &active_query);
+            execution = Self::execute_query(db, zalsa, active_query);
         }
+    }
+
+    #[inline]
+    fn push_query<'db>(
+        claim_guard: &ClaimGuard<'db>,
+        opt_old_memo: Option<&Memo<C>>,
+    ) -> ActiveQueryGuard<'db> {
+        let active_query = claim_guard
+            .zalsa_local()
+            .push_query(claim_guard.database_key_index());
+        if let Some(old_memo) = opt_old_memo {
+            old_memo
+                .header
+                .seed_active_query(claim_guard.zalsa(), &active_query);
+        }
+        active_query
     }
 
     #[inline]
@@ -357,12 +363,7 @@ where
         db: &'db C::DbView,
         zalsa: &'db Zalsa,
         active_query: ActiveQueryGuard<'db>,
-        opt_old_header: Option<&MemoHeader>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
-        if let Some(old_header) = opt_old_header {
-            old_header.seed_active_query(zalsa, &active_query);
-        }
-
         // Query was not previously executed, or value is potentially
         // stale, or value is absent. Let's execute!
         let new_value = C::execute(
@@ -372,6 +373,12 @@ where
 
         (new_value, active_query)
     }
+}
+
+#[inline]
+fn will_execute(zalsa: &Zalsa, database_key: DatabaseKeyIndex) {
+    tracing::info!("{database_key:?}: executing query");
+    zalsa.event(&|| Event::new(EventKind::WillExecute { database_key }));
 }
 
 struct PreviousIteration {

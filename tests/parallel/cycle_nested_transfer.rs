@@ -49,22 +49,93 @@ fn c(db: &dyn KnobsDatabase) -> u32 {
 
 #[test_log::test]
 fn reexecuting_query_stays_with_its_thread() {
-    crate::sync::check(|| {
-        let db = Knobs::default();
-        let db_b = db.clone();
-        let db_d = db.clone();
-        let db_c = db.clone();
+    crate::sync::check(|| run(Knobs::default()));
+}
 
-        db.signal_on_will_block(2);
-        let tb = thread::spawn(move || b(&db_b));
-        let td = thread::spawn(move || d(&db_d));
+fn run(db: Knobs) {
+    let db_b = db.clone();
+    let db_d = db.clone();
+    let db_c = db.clone();
 
-        db.wait_for(3);
-        db.signal_on_will_block(4);
-        let tc = thread::spawn(move || c(&db_c));
+    db.signal_on_will_block(2);
+    let tb = thread::spawn(move || b(&db_b));
+    let td = thread::spawn(move || d(&db_d));
 
-        for t in [td, tb, tc] {
-            assert_eq!(t.join().unwrap(), 1);
+    db.wait_for(3);
+    db.signal_on_will_block(4);
+    let tc = thread::spawn(move || c(&db_c));
+
+    for t in [td, tb, tc] {
+        assert_eq!(t.join().unwrap(), 1);
+    }
+}
+
+#[cfg(not(feature = "shuttle"))]
+mod will_execute {
+    use super::Knobs;
+    use salsa::Database;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn run_with_callback(run: fn(Knobs), on_second_a: fn(&Knobs)) {
+        let executions = Arc::new(AtomicUsize::new(0));
+        let count = executions.clone();
+        let db = Knobs::with_will_execute(move |key| {
+            salsa::with_attached_database(|db| {
+                if db.ingredient_debug_name(key.ingredient_index()) == "a"
+                    && count.fetch_add(1, Ordering::Relaxed) == 1
+                {
+                    on_second_a((db as &dyn std::any::Any).downcast_ref::<Knobs>().unwrap());
+                }
+            })
+            .unwrap();
+        });
+        run(db);
+        assert!(executions.load(Ordering::Relaxed) >= 2);
+    }
+
+    #[test]
+    fn nested_read_records_cycle_heads_on_a() {
+        // Run the same transfer from A's callback. Q's cycle heads must
+        // be recorded on A, even though A's body hasn't started yet.
+        run_with_callback(super::run, |db| {
+            super::q(db);
+        });
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
+    fn d(db: &dyn Database) -> u32 {
+        if d(db) == 0 { q(db) } else { a(db) }
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
+    fn a(db: &dyn Database) -> u32 {
+        if q(db) == 1 {
+            d(db);
         }
-    });
+        1
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
+    fn q(db: &dyn Database) -> u32 {
+        let old = q(db);
+        a(db);
+        if old == 0 {
+            d(db);
+        }
+        1
+    }
+
+    #[test]
+    fn callback_can_read_q_twice_on_one_thread() {
+        // Initially A -> Q -> D. The first read transfers Q to A. If A
+        // still points at Q, the second read loops looking for Q's owner.
+        run_with_callback(
+            |db| assert_eq!(d(&db), 1),
+            |db| {
+                q(db);
+                q(db);
+            },
+        );
+    }
 }
