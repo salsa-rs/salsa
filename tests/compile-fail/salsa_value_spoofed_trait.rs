@@ -10,9 +10,7 @@ pub mod plumbing {
 }
 
 // The runtime's Configuration impl must require the real SalsaValue.
-pub trait SalsaValue {
-    fn __salsa_assert_fields(&self) {}
-}
+pub trait SalsaValue {}
 impl<T: ?Sized> SalsaValue for T {}
 
 type Borrow<'db> = &'db str;

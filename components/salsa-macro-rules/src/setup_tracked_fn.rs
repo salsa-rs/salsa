@@ -205,7 +205,6 @@ macro_rules! setup_tracked_fn {
                     // can be retained after erasing the database lifetime.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
                         fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                            use ::salsa::SalsaValue as _;
                             $($assert_interned_inputs_are_salsa_values)*
                         }
 
@@ -313,7 +312,6 @@ macro_rules! setup_tracked_fn {
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
             unsafe impl $zalsa::function::Configuration for $Configuration {
                 fn __salsa_assert_output<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                    use ::salsa::SalsaValue as _;
                     $($assert_output_is_salsa_value_or_static)*
                 }
 

@@ -136,7 +136,6 @@ macro_rules! setup_tracked_struct {
             // retained after erasing the database lifetime.
             unsafe impl $zalsa_struct::Configuration for $Configuration {
                 fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                    use ::salsa::SalsaValue as _;
                     $($assert_fields_are_salsa_values)*
                 }
 

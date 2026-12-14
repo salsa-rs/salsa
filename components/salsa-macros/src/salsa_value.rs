@@ -56,38 +56,43 @@ pub(crate) fn salsa_value_derive(input: syn::DeriveInput) -> syn::Result<TokenSt
     let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
     let derived_type = quote!(#ident #type_generics);
 
-    // Keep the assertions in the unsafe impl. A caller can re-export the real
-    // trait while replacing any other path through `::salsa`.
-    let assertions = if declared_lifetime.is_some() || generics.type_params().next().is_some() {
-        reject_macros_in_bounds(&generics)?;
-        // A projection like `<Self as Trait>::Item` can hide a borrow carried
-        // by a type parameter even when no lifetime is declared.
-        let assertion_lifetime = declared_lifetime
-            .unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
-        let field_assertions = checked_fields
-            .iter()
-            .filter(|field| field.proof.is_none())
-            .map(|field| assert_salsa_value_field(&assertion_lifetime, field.ty))
-            .collect::<syn::Result<TokenStream>>()?;
-
-        quote! {
-            fn __salsa_assert_fields(&self) {
-                use ::salsa::SalsaValue as _;
-                #field_assertions
-            }
-        }
-    } else {
-        quote! {}
-    };
-
-    let tokens = quote! {
+    let implementation = quote! {
         #[automatically_derived]
         // SAFETY: The generated bounds and assertions verify every field without
         // an explicit manual retention proof.
-        unsafe impl #impl_generics ::salsa::SalsaValue for #derived_type #where_clause {
-            #assertions
+        unsafe impl #impl_generics ::salsa::SalsaValue for #derived_type #where_clause {}
+    };
+
+    // A projection like `<Self as Trait>::Item` can hide a borrow carried by a type
+    // parameter. Have rustc check the fields even when no lifetime is declared.
+    if declared_lifetime.is_none() && generics.type_params().next().is_none() {
+        return Ok(crate::debug::dump_tokens(&input.ident, implementation));
+    }
+
+    reject_macros_in_bounds(&generics)?;
+
+    let assertion_lifetime =
+        declared_lifetime.unwrap_or_else(|| crate::db_lifetime::default_db_lifetime(ident.span()));
+
+    let field_assertions = checked_fields
+        .iter()
+        .filter(|field| field.proof.is_none())
+        .map(|field| assert_salsa_value_field(&assertion_lifetime, field.ty))
+        .collect::<syn::Result<TokenStream>>()?;
+
+    // An associated function keeps `Self` in scope and cannot shadow a constant
+    // referenced by a field type or a bound.
+    let tokens = quote! {
+        #implementation
+
+        #[automatically_derived]
+        impl #impl_generics ::salsa::plumbing::AssertSalsaValueFields for #derived_type #where_clause {
+            fn assert_fields() {
+                #field_assertions
+            }
         }
     };
+
     Ok(crate::debug::dump_tokens(&input.ident, tokens))
 }
 
@@ -336,15 +341,38 @@ pub(crate) fn assert_salsa_value_field(
     // Point diagnostics at the user's type without inheriting its edition.
     // In Rust 2015, `::salsa` can resolve to a local module.
     let span = Span::call_site().located_at(ty.span());
+    let hygiene = crate::hygiene::Hygiene::from2(ty);
+    let ident = |name: &str| {
+        let mut ident = hygiene.ident(name);
+        ident.set_span(span);
+        ident
+    };
     if crate::xform::uses_lifetime(ty, db_lt) {
+        let check = ident("assert_salsa_value");
         return Ok(quote_spanned! {span =>
-            let _ = <#ty as ::salsa::SalsaValue>::__salsa_assert_fields;
+            {
+                fn #check<T: ?::core::marker::Sized + ::salsa::SalsaValue>() {}
+                #check::<#ty>();
+            }
         });
     }
 
-    // Borrow explicitly so a by-value extension method cannot take priority.
+    // Keep dispatch local so re-exporting Salsa cannot replace the check.
+    // Inherent methods take precedence over the trait's 'static fallback.
+    let dispatch = ident("SalsaValueDispatch");
+    let fallback = ident("SalsaValueFallback");
     Ok(quote_spanned! {span =>
-        (&<dyn ::salsa::SalsaValue>::__salsa_dispatch::<#ty>()).__salsa_assert_fields();
+        {
+            struct #dispatch<T: ?::core::marker::Sized>(*const T);
+            impl<T: ?::core::marker::Sized + ::salsa::SalsaValue> #dispatch<T> {
+                fn assert_salsa_value() {}
+            }
+            trait #fallback {
+                fn assert_salsa_value() {}
+            }
+            impl<T: ?::core::marker::Sized + 'static> #fallback for #dispatch<T> {}
+            let _ = #dispatch::<#ty>::assert_salsa_value;
+        }
     })
 }
 

@@ -20,3 +20,12 @@ help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
             (A, B, C, D, E)
             (A, B, C, D, E, F)
           and $N others
+note: required by a bound in `assert_salsa_value_`
+ --> tests/compile-fail/derive_salsa_value_field_not_salsa_value.rs:7:12
+  |
+5 | #[derive(salsa::SalsaValue)]
+  |          ----------------- in this derive macro expansion
+6 | struct Value<'db> {
+7 |     field: NotSalsaValue<'db>,
+  |            ^^^^^^^^^^^^^ required by this bound in `assert_salsa_value_`
+  = note: this error originates in the derive macro `salsa::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)

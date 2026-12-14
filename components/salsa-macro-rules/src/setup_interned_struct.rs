@@ -152,7 +152,6 @@ macro_rules! setup_interned_struct {
             // retained after erasing the database lifetime.
             unsafe impl $zalsa::interned::Configuration for $StructWithStatic {
                 fn __salsa_assert_fields<$db_lt>(_: &$db_lt dyn ::salsa::SalsaValue) {
-                    use ::salsa::SalsaValue as _;
                     $($assert_fields_are_salsa_values)*
                 }
 

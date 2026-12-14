@@ -1,10 +1,10 @@
 error[E0310]: the parameter type `T` may not live long enough
-  --> tests/compile-fail/derive_salsa_value_shadowing.rs:23:12
+  --> tests/compile-fail/derive_salsa_value_shadowing.rs:19:12
    |
-21 | #[derive(salsa::SalsaValue)]
+17 | #[derive(salsa::SalsaValue)]
    |          ----------------- in this derive macro expansion
-22 | struct Wrapper<T: __salsa_plumbing::SalsaValue> {
-23 |     value: <SalsaValueDispatch<Self> as Project>::Item,
+18 | struct Wrapper<T: __salsa_plumbing::SalsaValue> {
+19 |     value: <r#SalsaValueDispatch_<Self> as Project>::Item,
    |            ^
    |            |
    |            the parameter type `T` must be valid for the static lifetime...
@@ -13,5 +13,5 @@ error[E0310]: the parameter type `T` may not live long enough
    = note: this error originates in the derive macro `salsa::SalsaValue` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: consider adding an explicit lifetime bound
    |
-22 | struct Wrapper<T: __salsa_plumbing::SalsaValue + 'static> {
+18 | struct Wrapper<T: __salsa_plumbing::SalsaValue + 'static> {
    |                                                +++++++++

@@ -33,15 +33,11 @@ use crate::sync::Arc;
     message = "`{Self}` doesn't implement `SalsaValue`",
     note = "add `#[derive(salsa::SalsaValue)]` to `{Self}`"
 )]
-pub unsafe trait SalsaValue {
-    /// The derive checks its fields under exactly the bounds of this impl.
-    #[doc(hidden)]
-    fn __salsa_assert_fields(&self) {}
-}
+pub unsafe trait SalsaValue {}
 
-// Resolve dispatch through the trait itself. Inherent functions on the
-// trait object are tied to the same trait even if a caller re-exports it.
-impl dyn SalsaValue {
+/// Gives the derive a place to check its fields with `Self` and the impl bounds in scope.
+#[doc(hidden)]
+pub trait AssertSalsaValueFields {
     /// Generated paths must resolve to Salsa even when the field comes from
     /// Rust 2015, where an absolute path can name a local module.
     ///
@@ -50,7 +46,7 @@ impl dyn SalsaValue {
     /// extern crate salsa as real;
     ///
     /// mod salsa {
-    ///     pub trait SalsaValue { fn __salsa_assert_fields(&self) {} }
+    ///     pub trait SalsaValue {}
     ///     impl<T: ?Sized> SalsaValue for T {}
     /// }
     ///
@@ -61,22 +57,8 @@ impl dyn SalsaValue {
     /// # fn main() {}
     /// ```
     #[doc(hidden)]
-    pub fn __salsa_dispatch<T: ?Sized>() -> Dispatch<T> {
-        Dispatch(PhantomData)
-    }
+    fn assert_fields();
 }
-
-#[doc(hidden)]
-pub struct Dispatch<T: ?Sized>(PhantomData<T>);
-
-// Method lookup prefers the inherent method when T implements SalsaValue.
-impl<T: ?Sized + SalsaValue> Dispatch<T> {
-    pub fn __salsa_assert_fields(&self) {}
-}
-
-// SAFETY: Dispatch contains no data. Its trait method provides the fallback
-// only for 'static types, and downstream crates cannot replace this impl.
-unsafe impl<T: ?Sized + 'static> SalsaValue for Dispatch<T> {}
 
 macro_rules! salsa_values {
     ($($ty:ty),* $(,)?) => {

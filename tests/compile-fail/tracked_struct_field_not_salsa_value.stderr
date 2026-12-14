@@ -20,3 +20,12 @@ help: the trait `SalsaValue` is not implemented for `NotSalsaValue<'db>`
             (A, B, C, D, E)
             (A, B, C, D, E, F)
           and $N others
+note: required by a bound in `assert_salsa_value_`
+ --> tests/compile-fail/tracked_struct_field_not_salsa_value.rs:8:12
+  |
+6 | #[salsa::tracked]
+  | ----------------- in this attribute macro expansion
+7 | struct MyTracked<'db> {
+8 |     field: NotSalsaValue<'db>,
+  |            ^^^^^^^^^^^^^ required by this bound in `assert_salsa_value_`
+  = note: this error originates in the attribute macro `salsa::tracked` (in Nightly builds, run with -Z macro-backtrace for more info)
