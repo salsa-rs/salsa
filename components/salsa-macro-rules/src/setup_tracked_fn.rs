@@ -95,24 +95,7 @@ macro_rules! setup_tracked_fn {
             $db: &$db_lt dyn $Db,
             $($input_id: $input_ty,)*
         ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-            use ::salsa::plumbing as $zalsa;
-
-            $zalsa::attach_query($db, |zalsa, zalsa_local| {
-                let result = $zalsa::macro_if! {
-                    if $needs_interner {
-                        {
-                            let key = $fn_name::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*));
-                            $fn_name::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
-                        }
-                    } else {
-                        {
-                            $fn_name::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, $zalsa::AsId::as_id(&($($input_id),*)))
-                        }
-                    }
-                };
-
-                $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
-            })
+            $fn_name::__salsa_fetch($db, $($input_id,)*)
         }
 
         // The module needs be last in the macro expansion in order to make the tracked
@@ -416,18 +399,29 @@ macro_rules! setup_tracked_fn {
                     }
                 )?
 
-                $zalsa::macro_if! { $needs_interner =>
-                    #[inline]
-                    fn intern_ingredient_(
-                        zalsa: &$zalsa::Zalsa,
-                    ) -> &$zalsa::interned::IngredientImpl<$Configuration> {
-                        $Configuration::intern_ingredient_(zalsa)
-                    }
-                }
-
                 #[inline]
-                fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
-                    $Configuration::fn_ingredient_(db, zalsa)
+                #[allow(clippy::needless_lifetimes)]
+                #[doc(hidden)]
+                fn __salsa_fetch<$db_lt>(
+                    $db: &$db_lt dyn $Db,
+                    $($input_id: $input_ty,)*
+                ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
+                    $zalsa::attach_query($db, |zalsa, zalsa_local| {
+                        let result = $zalsa::macro_if! {
+                            if $needs_interner {
+                                {
+                                    let key = $Configuration::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*));
+                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
+                                }
+                            } else {
+                                {
+                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, $zalsa::AsId::as_id(&($($input_id),*)))
+                                }
+                            }
+                        };
+
+                        $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
+                    })
                 }
             }
         };
