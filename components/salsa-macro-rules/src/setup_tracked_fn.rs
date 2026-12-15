@@ -349,27 +349,35 @@ macro_rules! setup_tracked_fn {
                     $inner($db, $($input_id),*)
                 }
 
-                fn cycle_initial<$db_lt>(
-                    db: &$db_lt Self::DbView,
-                    id: ::salsa::Id,
-                    last_provisional_value: Option<&Self::Output<$db_lt>>,
-                    ($($input_id),*): ($($interned_input_ty),*)
-                ) -> Self::Output<$db_lt> {
-                    $crate::setup_cycle_initial_body! {
-                        $cycle_recovery_strategy,
-                        ($($cycle_recovery_initial)*),
-                        (db, id, last_provisional_value $(, $input_id)*)
-                    }
+                $zalsa::macro_if! {
+                    iftt ($($cycle_recovery_initial)*) {
+                        fn cycle_initial<$db_lt>(
+                            db: &$db_lt Self::DbView,
+                            id: ::salsa::Id,
+                            last_provisional_value: Option<&Self::Output<$db_lt>>,
+                            ($($input_id),*): ($($interned_input_ty),*)
+                        ) -> Self::Output<$db_lt> {
+                            $crate::setup_cycle_initial_body! {
+                                $cycle_recovery_strategy,
+                                ($($cycle_recovery_initial)*),
+                                (db, id, last_provisional_value $(, $input_id)*)
+                            }
+                        }
+                    } else {}
                 }
 
-                fn recover_from_cycle<$db_lt>(
-                    db: &$db_lt dyn $Db,
-                    cycle: &::salsa::Cycle,
-                    last_provisional_value: &Self::Output<$db_lt>,
-                    value: Self::Output<$db_lt>,
-                    ($($input_id),*): ($($interned_input_ty),*)
-                ) -> Self::Output<$db_lt> {
-                    $($cycle_recovery_fn)*(db, cycle, last_provisional_value, value, $($input_id),*)
+                $zalsa::macro_if! {
+                    iftt ($($cycle_recovery_fn)*) {
+                        fn recover_from_cycle<$db_lt>(
+                            db: &$db_lt dyn $Db,
+                            cycle: &::salsa::Cycle,
+                            last_provisional_value: &Self::Output<$db_lt>,
+                            value: Self::Output<$db_lt>,
+                            ($($input_id),*): ($($interned_input_ty),*)
+                        ) -> Self::Output<$db_lt> {
+                            $($cycle_recovery_fn)*(db, cycle, last_provisional_value, value, $($input_id),*)
+                        }
+                    } else {}
                 }
 
                 fn id_to_input<$db_lt>(zalsa: &$db_lt $zalsa::Zalsa, key: ::salsa::Id) -> Self::Input<$db_lt> {

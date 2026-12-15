@@ -104,11 +104,14 @@ pub unsafe trait Configuration: Any {
     /// cycle and becomes a new cycle head. It contains the query's previous provisional
     /// result. Otherwise, it is `None`.
     fn cycle_initial<'db>(
-        db: &'db Self::DbView,
-        id: Id,
-        last_provisional_value: Option<&Self::Output<'db>>,
+        _db: &'db Self::DbView,
+        _id: Id,
+        _last_provisional_value: Option<&Self::Output<'db>>,
         input: Self::Input<'db>,
-    ) -> Self::Output<'db>;
+    ) -> Self::Output<'db> {
+        drop(input);
+        panic!("no cycle initial value")
+    }
 
     /// Decide what value to use for this cycle iteration. Takes ownership of the new value
     /// and returns an owned value to use.
@@ -142,12 +145,15 @@ pub unsafe trait Configuration: Any {
     /// that was computed, or a different value (e.g., a fallback value). This cycle will continue
     /// iterating until the returned value equals the previous iteration's value.
     fn recover_from_cycle<'db>(
-        db: &'db Self::DbView,
-        cycle: &Cycle,
-        last_provisional_value: &Self::Output<'db>,
+        _db: &'db Self::DbView,
+        _cycle: &Cycle,
+        _last_provisional_value: &Self::Output<'db>,
         value: Self::Output<'db>,
         input: Self::Input<'db>,
-    ) -> Self::Output<'db>;
+    ) -> Self::Output<'db> {
+        drop(input);
+        value
+    }
 
     /// Serialize the output type using `serde`.
     ///
