@@ -545,7 +545,7 @@ macro_rules! setup_cycle_initial_body {
         $($callback)*($db, $id $(, $input)*)
     }};
 
-    // Fixpoint initializers and the unexpected-cycle handler do.
+    // Fixpoint initializers receive the previous provisional value.
     (
         $strategy:ident,
         ($($callback:tt)*),
