@@ -304,8 +304,10 @@ macro_rules! setup_interned_struct {
                     )*
                 {
                     let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient(zalsa).intern(zalsa, zalsa_local,
-                        StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default()))
+                    let interner = $Configuration::ingredient(zalsa);
+                    let key = StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default());
+                    // SAFETY: The interner and both storage references come from `db`.
+                    unsafe { interner.intern(zalsa, zalsa_local, key) }
                 }
 
                 $(

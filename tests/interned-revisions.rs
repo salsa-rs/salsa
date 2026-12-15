@@ -770,3 +770,18 @@ fn test_durability_increase() {
     let value = intern(&db, high_durability, 0);
     assert_eq!(value.field1(&db).0, 0);
 }
+
+#[test]
+#[should_panic(expected = "interner belongs to a different database")]
+fn entries_reject_another_database() {
+    use salsa::plumbing::ZalsaDatabase;
+
+    #[salsa::interned]
+    struct Symbol<'db> {
+        value: u32,
+    }
+
+    let a = salsa::DatabaseImpl::new();
+    let b = salsa::DatabaseImpl::new();
+    let _ = Symbol::ingredient(a.zalsa()).entries(b.zalsa()).next();
+}
