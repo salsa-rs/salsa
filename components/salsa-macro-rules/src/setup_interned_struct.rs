@@ -170,7 +170,7 @@ macro_rules! setup_interned_struct {
                         .expect("`revisions` must be greater than zero");
                 )?
 
-                type Revisions = $zalsa::interned::RevisionWindow<
+                type Revisions = $zalsa::interned::RevisionArray<
                     { $zalsa::interned::history_len(<Self as $zalsa::interned::Configuration>::REVISIONS) },
                     { $zalsa::interned::needs_box(<Self as $zalsa::interned::Configuration>::REVISIONS) },
                 >;

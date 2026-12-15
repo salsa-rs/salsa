@@ -53,8 +53,8 @@ pub unsafe trait Configuration: Sized + 'static {
     // The minimum number of revisions that must pass before a stale value is garbage collected.
     const REVISIONS: NonZeroUsize = NonZeroUsize::new(DEFAULT_REVISIONS).unwrap();
 
-    /// Storage for the active revision history, chosen when the interner is defined.
-    type Revisions: RevisionStorage;
+    /// Determines how the interner stores its active revisions.
+    type Revisions: RevisionQueueConfiguration;
 
     /// The fields of the struct being interned.
     type Fields<'db>: InternedData;
@@ -785,7 +785,7 @@ where
         ///
         /// The caller must hold `shard`'s lock, and every pointer in its LRU must refer to a live
         /// `LruEntry` belonging to the shard.
-        unsafe fn inner<R: RevisionStorage>(
+        unsafe fn inner<R: RevisionQueueConfiguration>(
             revision_queue: &RevisionQueue<R>,
             current_revision: Revision,
             shard: &mut IngredientShard,
@@ -1315,18 +1315,18 @@ fn panic_unvalidated(name: &'static str) -> ! {
     );
 }
 
-/// The macro selects the storage where the revision count is a concrete constant.
+/// The interner macro supplies a fixed array length and chooses whether to box it.
 /// This lets the compiler resolve both ends of the queue without a runtime length check.
-pub struct RevisionWindow<const LEN: usize, const BOXED: bool>;
+pub struct RevisionArray<const LEN: usize, const BOXED: bool>;
 
-/// Storage for the active revisions of an interned ingredient.
-pub trait RevisionStorage {
+/// Defines how a revision queue stores and accesses its active revisions.
+pub trait RevisionQueueConfiguration {
     type Storage: Send + Sync;
     fn new_revisions() -> Self::Storage;
     fn as_slice(storage: &Self::Storage) -> &[AtomicRevision];
 }
 
-impl<const N: usize> RevisionStorage for RevisionWindow<N, false> {
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, false> {
     type Storage = [AtomicRevision; N];
 
     fn new_revisions() -> Self::Storage {
@@ -1338,7 +1338,7 @@ impl<const N: usize> RevisionStorage for RevisionWindow<N, false> {
     }
 }
 
-impl<const N: usize> RevisionStorage for RevisionWindow<N, true> {
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, true> {
     type Storage = Box<[AtomicRevision; N]>;
 
     fn new_revisions() -> Self::Storage {
@@ -1369,14 +1369,14 @@ pub const fn needs_box(revisions: NonZeroUsize) -> bool {
     history_len(revisions) > 8
 }
 
-pub type DefaultRevisions = RevisionWindow<DEFAULT_REVISIONS, false>;
+pub type DefaultRevisions = RevisionArray<DEFAULT_REVISIONS, false>;
 
 /// Keep track of revisions in which interned values were read, to determine staleness.
 ///
 /// An interned value is considered stale if it has not been read in the past `REVS`
 /// revisions. However, we only consider revisions in which interned values were actually
 /// read, as revisions may be created in bursts.
-struct RevisionQueue<R: RevisionStorage> {
+struct RevisionQueue<R: RevisionQueueConfiguration> {
     lock: Mutex<()>,
     revisions: R::Storage,
 }
@@ -1384,7 +1384,7 @@ struct RevisionQueue<R: RevisionStorage> {
 // `#[salsa::interned(revisions = usize::MAX)]` disables garbage collection.
 const IMMORTAL: NonZeroUsize = NonZeroUsize::MAX;
 
-impl<R: RevisionStorage> RevisionQueue<R> {
+impl<R: RevisionQueueConfiguration> RevisionQueue<R> {
     fn new(capacity: NonZeroUsize) -> Self {
         let queue = Self {
             lock: Mutex::new(()),
@@ -1996,9 +1996,9 @@ mod _static_assertions {
 mod tests {
     use super::*;
 
-    fn queue<const N: usize, const BOXED: bool>() -> RevisionQueue<RevisionWindow<N, BOXED>>
+    fn queue<const N: usize, const BOXED: bool>() -> RevisionQueue<RevisionArray<N, BOXED>>
     where
-        RevisionWindow<N, BOXED>: RevisionStorage,
+        RevisionArray<N, BOXED>: RevisionQueueConfiguration,
     {
         let capacity = NonZeroUsize::new(N).unwrap();
         assert_eq!(needs_box(capacity), BOXED);
@@ -2022,7 +2022,7 @@ mod tests {
     fn only_active_revisions_advance_the_cutoff() {
         fn check<const N: usize, const BOXED: bool>()
         where
-            RevisionWindow<N, BOXED>: RevisionStorage,
+            RevisionArray<N, BOXED>: RevisionQueueConfiguration,
         {
             let queue = queue::<N, BOXED>();
             assert!(!queue.is_primed());
