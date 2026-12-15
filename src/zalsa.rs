@@ -417,16 +417,17 @@ impl Zalsa {
             .insert(index, (jar.id_struct_type_id)());
     }
 
+    #[inline]
     pub(crate) fn lookup_ingredient_mut(
         &mut self,
         index: IngredientIndex,
-    ) -> (&mut dyn Ingredient, &mut Runtime) {
+    ) -> (&mut dyn Ingredient, &mut Runtime, &Views) {
         let index = index.as_u32() as usize;
         let ingredient = self
             .ingredients_vec
             .get_mut(index)
             .unwrap_or_else(|| panic!("index `{index}` is uninitialized"));
-        (ingredient.as_mut(), &mut self.runtime)
+        (ingredient.as_mut(), &mut self.runtime, &self.views_of)
     }
 
     /// **NOT SEMVER STABLE**

@@ -376,7 +376,7 @@ mod persistence {
                 let index = IngredientIndex::new(index);
 
                 // Keep cached ingredient indices valid even if deserialization fails or panics.
-                let (ingredient, runtime) = zalsa.lookup_ingredient_mut(index);
+                let (ingredient, runtime, _) = zalsa.lookup_ingredient_mut(index);
                 access.next_value_seed(DeserializeIngredient(ingredient, runtime.table_mut()))?;
             }
 
