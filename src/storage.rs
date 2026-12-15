@@ -4,7 +4,7 @@ use std::mem::ManuallyDrop;
 use std::panic::RefUnwindSafe;
 
 use crate::sync::{Arc, Condvar, Mutex};
-use crate::zalsa::{ErasedJar, HasJar, Zalsa, ZalsaDatabase};
+use crate::zalsa::{ErasedJar, HasJar, Zalsa, ZalsaDatabase, ZalsaDatabaseMut};
 use crate::zalsa_local::{self, ZalsaLocal};
 use crate::{Database, Event, EventKind};
 
@@ -295,15 +295,17 @@ impl<Db: Database> StorageBuilder<Db> {
     }
 }
 
+impl<T: HasStorage> ZalsaDatabaseMut for T {
+    fn zalsa_mut(&mut self) -> &mut Zalsa {
+        self.storage_mut().cancel_others()
+    }
+}
+
 #[allow(clippy::undocumented_unsafe_blocks)] // TODO(#697) document safety
 unsafe impl<T: HasStorage> ZalsaDatabase for T {
     #[inline(always)]
     fn zalsa(&self) -> &Zalsa {
         &self.storage().handle.zalsa_impl
-    }
-
-    fn zalsa_mut(&mut self) -> &mut Zalsa {
-        self.storage_mut().cancel_others()
     }
 
     #[inline(always)]
