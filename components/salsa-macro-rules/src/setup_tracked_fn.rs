@@ -222,28 +222,18 @@ macro_rules! setup_tracked_fn {
 
                         type Struct<$db_lt> = $InternedData<$db_lt>;
 
-                        fn serialize<S: $zalsa::serde::Serializer>(
-                            fields: &Self::Fields<'_>,
-                            serializer: S,
-                        ) -> ::std::result::Result<S::Ok, S::Error> {
-                            $zalsa::macro_if! {
-                                if $persist {
-                                    $zalsa::serde::Serialize::serialize(fields, serializer)
-                                } else {
-                                    panic!("attempted to serialize value not marked with `persist` attribute")
-                                }
+                        $zalsa::macro_if! { $persist =>
+                            fn serialize<S: $zalsa::serde::Serializer>(
+                                fields: &Self::Fields<'_>,
+                                serializer: S,
+                            ) -> ::std::result::Result<S::Ok, S::Error> {
+                                $zalsa::serde::Serialize::serialize(fields, serializer)
                             }
-                        }
 
-                        fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                            deserializer: D,
-                        ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
-                            $zalsa::macro_if! {
-                                if $persist {
-                                    $zalsa::serde::Deserialize::deserialize(deserializer)
-                                } else {
-                                    panic!("attempted to deserialize value not marked with `persist` attribute")
-                                }
+                            fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                                deserializer: D,
+                            ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
+                                $zalsa::serde::Deserialize::deserialize(deserializer)
                             }
                         }
                     }
@@ -382,28 +372,18 @@ macro_rules! setup_tracked_fn {
                     }
                 }
 
-                fn serialize<S: $zalsa::serde::Serializer>(
-                    value: &Self::Output<'_>,
-                    serializer: S,
-                ) -> ::std::result::Result<S::Ok, S::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $zalsa::serde::Serialize::serialize(value, serializer)
-                        } else {
-                            panic!("attempted to serialize value not marked with `persist` attribute")
-                        }
+                $zalsa::macro_if! { $persist =>
+                    fn serialize<S: $zalsa::serde::Serializer>(
+                        value: &Self::Output<'_>,
+                        serializer: S,
+                    ) -> ::std::result::Result<S::Ok, S::Error> {
+                        $zalsa::serde::Serialize::serialize(value, serializer)
                     }
-                }
 
-                fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                    deserializer: D,
-                ) -> ::std::result::Result<Self::Output<'static>, D::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $zalsa::serde::Deserialize::deserialize(deserializer)
-                        } else {
-                            panic!("attempted to deserialize value not marked with `persist` attribute")
-                        }
+                    fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> ::std::result::Result<Self::Output<'static>, D::Error> {
+                        $zalsa::serde::Deserialize::deserialize(deserializer)
                     }
                 }
             }

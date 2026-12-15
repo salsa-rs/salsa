@@ -152,16 +152,22 @@ pub unsafe trait Configuration: Any {
     /// Serialize the output type using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn serialize<S>(value: &Self::Output<'_>, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(_value: &Self::Output<'_>, _serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: plumbing::serde::Serializer;
+        S: plumbing::serde::Serializer,
+    {
+        panic!("attempted to serialize value not marked with `persist` attribute")
+    }
 
     /// Deserialize the output type using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn deserialize<'de, D>(deserializer: D) -> Result<Self::Output<'static>, D::Error>
+    fn deserialize<'de, D>(_deserializer: D) -> Result<Self::Output<'static>, D::Error>
     where
-        D: plumbing::serde::Deserializer<'de>;
+        D: plumbing::serde::Deserializer<'de>,
+    {
+        panic!("attempted to deserialize value not marked with `persist` attribute")
+    }
 }
 
 /// The function-specific interface for an [`Ingredient`].
