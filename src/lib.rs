@@ -341,7 +341,6 @@ pub mod plumbing {
         gate_accumulated, macro_if, maybe_default, maybe_default_tt, return_mode_expression,
         return_mode_ty, setup_input_struct, setup_interned_struct, setup_tracked_assoc_fn_body,
         setup_tracked_fn, setup_tracked_method_body, setup_tracked_struct,
-        unexpected_cycle_initial, unexpected_cycle_recovery,
     };
 
     pub use crate::SalsaValue;
