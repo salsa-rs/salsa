@@ -19,7 +19,7 @@ use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabaseMut};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -377,11 +377,18 @@ where
     }
 
     /// Set eviction capacity. Only available when eviction policy supports it.
-    pub fn set_capacity(&mut self, capacity: usize)
+    pub fn set_capacity<J: plumbing::Jar>(db: &mut C::DbView, capacity: usize)
     where
         C::Eviction: HasCapacity,
     {
-        self.eviction.set_capacity(capacity);
+        let zalsa = db.zalsa_mut();
+        let view = *zalsa.views().downcaster_for::<C::DbView>();
+        let index = zalsa.lookup_jar_by_type::<J>();
+        let (ingredient, _) = zalsa.lookup_ingredient_mut(index);
+        let ingredient = ingredient.assert_type_mut::<Self>();
+        // A restored memo can be validated before the first direct call to this query.
+        ingredient.get_or_init(|| view);
+        ingredient.eviction.set_capacity(capacity);
     }
 
     fn insert_memo<'db>(

@@ -14,6 +14,13 @@ use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Database, Durability, Id, Revision};
 
+/// Keep mutable storage inside Salsa. Exposing `&mut Zalsa` would let
+/// callers exchange storage between databases with different downcasters.
+pub(crate) trait ZalsaDatabaseMut {
+    /// Cancels other database handles and waits for them to be dropped.
+    fn zalsa_mut(&mut self) -> &mut Zalsa;
+}
+
 /// Internal plumbing trait.
 ///
 /// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
@@ -26,7 +33,8 @@ use crate::{Database, Durability, Id, Revision};
 /// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
 /// Do not implement this yourself, instead, apply the [`#[salsa::db]`](`crate::db`) macro
 /// to your database.
-pub unsafe trait ZalsaDatabase: Any {
+#[expect(private_bounds, reason = "only Salsa can access mutable storage")]
+pub unsafe trait ZalsaDatabase: Any + ZalsaDatabaseMut {
     /// Plumbing method: access both zalsa and zalsa-local at once.
     /// More efficient if you need both as it does only a single vtable dispatch.
     #[doc(hidden)]
@@ -37,13 +45,6 @@ pub unsafe trait ZalsaDatabase: Any {
     /// Plumbing method: Access the internal salsa methods.
     #[doc(hidden)]
     fn zalsa(&self) -> &Zalsa;
-
-    /// Plumbing method: Access the internal salsa methods for mutating the database.
-    ///
-    /// **WARNING:** Triggers cancellation to other database handles.
-    /// This can lead to deadlock!
-    #[doc(hidden)]
-    fn zalsa_mut(&mut self) -> &mut Zalsa;
 
     /// Access the thread-local state associated with this database
     #[doc(hidden)]
@@ -425,9 +426,7 @@ impl Zalsa {
             .insert(index, (jar.id_struct_type_id)());
     }
 
-    /// **NOT SEMVER STABLE**
-    #[doc(hidden)]
-    pub fn lookup_ingredient_mut(
+    pub(crate) fn lookup_ingredient_mut(
         &mut self,
         index: IngredientIndex,
     ) -> (&mut dyn Ingredient, &mut Runtime) {
