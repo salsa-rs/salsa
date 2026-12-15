@@ -525,8 +525,8 @@ where
             return id;
         }
 
-        // Fill up the table for the first few revisions without attempting garbage collection.
-        if !self.revision_queue.is_primed() {
+        // Check IMMORTAL explicitly so the compiler can eliminate the slot reuse path.
+        if C::REVISIONS == IMMORTAL || !self.revision_queue.is_primed() {
             return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
         }
 
