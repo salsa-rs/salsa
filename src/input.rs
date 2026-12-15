@@ -143,16 +143,17 @@ impl<C: Configuration> IngredientImpl<C> {
     }
 
     pub fn new_input(
-        &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
-        fields: C::Fields,
-        revisions: C::Revisions,
-        durabilities: C::Durabilities,
+        db: &(impl ?Sized + crate::Database),
+        initialize: impl FnOnce(Revision) -> (C::Fields, C::Revisions, C::Durabilities),
     ) -> C::Struct {
-        let id = self.singleton.with_scope(|| {
+        let (zalsa, zalsa_local) = db.zalsas();
+        let index = zalsa.lookup_jar_by_type::<JarImpl<C>>();
+        let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
+        let (fields, revisions, durabilities) = initialize(zalsa.current_revision());
+        // Record the singleton ID in the database that owns the allocated slot.
+        let id = ingredient.singleton.with_scope(|| {
             zalsa_local
-                .allocate(zalsa, self.ingredient_index, |_| Value::<C> {
+                .allocate(zalsa, index, |_| Value::<C> {
                     fields,
                     revisions,
                     durabilities,

@@ -363,11 +363,9 @@ macro_rules! setup_input_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + ::salsa::Database
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    let current_revision = zalsa.current_revision();
-                    let ingredient = $Configuration::ingredient_(zalsa);
-                    let (fields, revision, durabilities) = builder::builder_into_inner(self, current_revision);
-                    ingredient.new_input(zalsa, zalsa_local, fields, revision, durabilities)
+                    $zalsa_struct::IngredientImpl::<$Configuration>::new_input(db, |revision| {
+                        builder::builder_into_inner(self, revision)
+                    })
                 }
             }
 
