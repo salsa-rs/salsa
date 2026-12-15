@@ -29,6 +29,14 @@ pub fn after(_db: &dyn salsa::Database) -> u32 {
     2
 }
 
+#[salsa::tracked(returns(copy))]
+pub fn with_inner_attrs(_db: &dyn salsa::Database) -> u32 {
+    //! Inner documentation should appear on the public query.
+    #![allow(unused_variables)]
+    let unused = 0;
+    6
+}
+
 #[salsa::tracked]
 impl Input {
     /// Attributes before the tracked macro stay on the public method.
@@ -67,6 +75,7 @@ fn main() {
     let input = Input::new(&db);
     assert_eq!(before(&db), 1);
     assert_eq!(after(&db), 2);
+    assert_eq!(with_inner_attrs(&db), 6);
     assert_eq!(input.before(&db), 3);
     assert_eq!(input.after(&db), 4);
     assert_eq!(Input::associated(&db), 5);

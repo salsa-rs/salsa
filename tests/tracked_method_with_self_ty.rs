@@ -24,6 +24,20 @@ impl MyInput {
     fn tracked_fn(self, db: &dyn salsa::Database, other: Self) -> u32 {
         self.field(db) + other.field(db)
     }
+
+    #[salsa::tracked(returns(copy))]
+    fn nested_impl(self, db: &dyn salsa::Database) -> u32 {
+        //! This inner attribute forces a full parse of the method body.
+        struct Value(u32);
+
+        impl Value {
+            fn new(value: u32) -> Self {
+                Self(value)
+            }
+        }
+
+        Value::new(self.field(db)).0
+    }
 }
 
 #[salsa::tracked]
@@ -33,7 +47,8 @@ impl TrackedTrait for MyInput {
     #[salsa::tracked(returns(copy))]
     fn tracked_trait_fn(self, db: &dyn salsa::Database, ty: Self::Type) -> Self::Type {
         Self::untracked_trait_fn();
-        Self::tracked_fn(self, db, self) + ty
+        let doubled: Self::Type = Self::tracked_fn(self, db, self);
+        doubled + ty
     }
 
     fn untracked_trait_fn() {}
@@ -44,4 +59,5 @@ fn execute() {
     let mut db = salsa::DatabaseImpl::new();
     let object = MyInput::new(&mut db, 10);
     assert_eq!(object.tracked_trait_fn(&db, 1), 21);
+    assert_eq!(object.nested_impl(&db), 10);
 }
