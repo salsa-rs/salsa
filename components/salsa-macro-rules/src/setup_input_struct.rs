@@ -86,6 +86,9 @@ macro_rules! setup_input_struct {
 
             type $Configuration = $Struct;
 
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
+
             impl $zalsa::HasJar for $Struct {
                 type Jar = $zalsa_struct::JarImpl<$Configuration>;
                 const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
@@ -153,13 +156,10 @@ macro_rules! setup_input_struct {
                 }
 
                 fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
                     // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
                     // `IngredientImpl<$Configuration>`.
                     unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
+                        $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
 
@@ -363,7 +363,7 @@ macro_rules! setup_input_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + ::salsa::Database
                 {
-                    $zalsa_struct::IngredientImpl::<$Configuration>::new_input(db, |revision| {
+                    $zalsa_struct::IngredientImpl::<$Configuration>::new_input(db, &$CACHE, |revision| {
                         builder::builder_into_inner(self, revision)
                     })
                 }

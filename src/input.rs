@@ -12,6 +12,7 @@ use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId, FromIdWithDb};
 use crate::ingredient::Ingredient;
+use crate::ingredient_cache::IngredientCache;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::{self, Jar, ZalsaLocal};
@@ -144,16 +145,17 @@ impl<C: Configuration> IngredientImpl<C> {
 
     pub fn new_input(
         db: &(impl ?Sized + crate::Database),
+        cache: &IngredientCache<Self>,
         initialize: impl FnOnce(Revision) -> (C::Fields, C::Revisions, C::Durabilities),
     ) -> C::Struct {
         let (zalsa, zalsa_local) = db.zalsas();
-        let index = zalsa.lookup_jar_by_type::<JarImpl<C>>();
-        let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
+        // SAFETY: JarImpl<C> creates this input ingredient at offset zero.
+        let ingredient = unsafe { cache.get_or_create::<JarImpl<C>, 0>(zalsa) };
         let (fields, revisions, durabilities) = initialize(zalsa.current_revision());
         // Record the singleton ID in the database that owns the allocated slot.
         let id = ingredient.singleton.with_scope(|| {
             zalsa_local
-                .allocate(zalsa, index, |_| Value::<C> {
+                .allocate(zalsa, ingredient.ingredient_index, |_| Value::<C> {
                     fields,
                     revisions,
                     durabilities,
