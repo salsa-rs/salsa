@@ -10,10 +10,8 @@ mod imp {
     use std::any::{TypeId, type_name};
     use std::marker::PhantomData;
 
-    /// Caches an ingredient index.
-    ///
-    /// Note that all ingredients are statically registered with `inventory`, so their
-    /// indices should be stable across any databases.
+    /// Caches an ingredient index for databases with the same inventory layout.
+    /// Databases with manual registrations or a different layout use a local lookup.
     pub struct IngredientCache<I>
     where
         I: Ingredient,
@@ -47,7 +45,7 @@ mod imp {
 
         /// Get a reference to the ingredient in the database.
         ///
-        /// If the ingredient index is not already in the cache, it will be loaded and cached.
+        /// On a miss, look up the index locally and cache it if the layout is shared.
         ///
         /// # Safety
         ///
@@ -57,7 +55,9 @@ mod imp {
             zalsa: &'db Zalsa,
         ) -> &'db I {
             let mut ingredient_index = self.ingredient_index.load(Ordering::Acquire);
-            if ingredient_index == Self::UNINITIALIZED {
+            // This also rejects UNINITIALIZED and every index for databases
+            // that do not share the cached layout.
+            if ingredient_index >= zalsa.shared_ingredient_count {
                 ingredient_index = get_or_create_index_slow(
                     &self.ingredient_index,
                     zalsa,
@@ -71,13 +71,9 @@ mod imp {
             // SAFETY: `ingredient_index` is initialized from a valid `IngredientIndex`.
             let ingredient_index = unsafe { IngredientIndex::new_unchecked(ingredient_index) };
 
-            // SAFETY: There are a two cases here:
-            // - The jar was looked up because the data was uncached. In this case, the caller
-            //   guarantees the index is in-bounds and has the correct type.
-            // - The index was cached. While the current database might not be the same database
-            //   the ingredient was initially loaded from, the `inventory` feature is enabled, so
-            //   ingredient indices are stable across databases. Thus the index is still in-bounds
-            //   and has the correct type.
+            // SAFETY: The index either came from this database or was shared between
+            // databases with the same inventory-only layout. The caller guarantees
+            // that the ingredient at the given offset has type I.
             unsafe {
                 zalsa
                     .lookup_ingredient_unchecked(ingredient_index)
@@ -99,9 +95,10 @@ mod imp {
             .lookup_jar_by_type_id(jar_type_id, jar_type_name)
             .at_offset(ingredient_offset);
 
-        // It doesn't matter if we overwrite any stores, as the jar lookup should
-        // always return the same index when the `inventory` feature is enabled.
-        cached_index.store(ingredient_index.as_u32(), Ordering::Release);
+        // Never publish an index from a database with its own jar layout.
+        if ingredient_index.as_u32() < zalsa.shared_ingredient_count {
+            cached_index.store(ingredient_index.as_u32(), Ordering::Release);
+        }
 
         ingredient_index
     }

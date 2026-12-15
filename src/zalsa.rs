@@ -138,6 +138,8 @@ impl MemoIngredientIndex {
     }
 }
 
+type JarMap = HashMap<TypeId, IngredientIndex, BuildHasherDefault<TypeIdHasher>>;
+
 /// The "plumbing interface" to the Salsa database. Stores all the ingredients and other data.
 ///
 /// **NOT SEMVER STABLE.**
@@ -153,7 +155,7 @@ pub struct Zalsa {
     memo_ingredient_indices: Vec<Vec<IngredientIndex>>,
 
     /// Map from the type-id of an `impl Jar` to the index of its first ingredient.
-    jar_map: HashMap<TypeId, IngredientIndex, BuildHasherDefault<TypeIdHasher>>,
+    jar_map: JarMap,
 
     /// A map from the `IngredientIndex` to the `TypeId` of its ID struct.
     ///
@@ -162,6 +164,12 @@ pub struct Zalsa {
 
     /// Vector of ingredients.
     ingredients_vec: Vec<Box<dyn Ingredient>>,
+
+    /// Number of ingredients whose indices can be shared across databases.
+    /// A manually registered jar can shift even the first index, so databases
+    /// with manual registrations leave this at zero.
+    #[cfg(feature = "inventory")]
+    pub(crate) shared_ingredient_count: u32,
 
     /// Indices of ingredients that require reset when a new revision starts.
     ingredients_requiring_reset: Vec<IngredientIndex>,
@@ -194,9 +202,14 @@ impl Zalsa {
             runtime: Runtime::default(),
             memo_ingredient_indices: Default::default(),
             event_callback,
+            #[cfg(feature = "inventory")]
+            shared_ingredient_count: 0,
             #[cfg(not(feature = "inventory"))]
             nonce: NONCE.nonce(),
         };
+
+        #[cfg(feature = "inventory")]
+        let inventory_only = jars.is_empty();
 
         // Collect and initialize all registered ingredients.
         #[cfg(feature = "inventory")]
@@ -216,6 +229,16 @@ impl Zalsa {
 
         for jar in jars {
             zalsa.insert_jar(jar);
+        }
+
+        #[cfg(feature = "inventory")]
+        if inventory_only {
+            // Even a statically registered jar can produce a different number of
+            // ingredients per database. Only share indices for the same layout.
+            static SHARED_LAYOUT: std::sync::OnceLock<JarMap> = std::sync::OnceLock::new();
+            if *SHARED_LAYOUT.get_or_init(|| zalsa.jar_map.clone()) == zalsa.jar_map {
+                zalsa.shared_ingredient_count = zalsa.ingredients_vec.len() as u32;
+            }
         }
 
         // The function indices for each key are already in memo-slot order.
