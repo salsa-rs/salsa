@@ -344,7 +344,7 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    pub fn new(
+    fn new(
         index: IngredientIndex,
         memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
         eviction_capacity: usize,
