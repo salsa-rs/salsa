@@ -1,0 +1,13 @@
+error[E0599]: no method named `new_struct` found for reference `&salsa::plumbing::tracked_struct::IngredientImpl<Node<'static>>` in the current scope
+  --> tests/compile-fail/tracked_ingredient_ownership.rs:13:10
+   |
+13 |     node.new_struct(b.zalsa(), b.zalsa_local(), (42u32,));
+   |          ^^^^^^^^^^ this is an associated function, not a method
+   |
+   = note: found the following associated functions; to be used as methods, functions must have a `self` parameter
+   = note: the candidate is defined in an impl for the type `salsa::plumbing::tracked_struct::IngredientImpl<C>`
+help: use associated function syntax instead
+   |
+13 -     node.new_struct(b.zalsa(), b.zalsa_local(), (42u32,));
+13 +     salsa::plumbing::tracked_struct::IngredientImpl::<Node<'static>>::new_struct(b.zalsa(), b.zalsa_local(), (42u32,));
+   |

@@ -142,6 +142,11 @@ macro_rules! setup_tracked_struct {
             // SAFETY: The generated assertions above prove every field can be
             // retained after erasing the database lifetime.
             unsafe impl $zalsa_struct::Configuration for $Configuration {
+                #[inline]
+                fn ingredient_for(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    Self::ingredient_(zalsa)
+                }
+
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
@@ -342,9 +347,8 @@ macro_rules! setup_tracked_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient_(zalsa).new_struct(
-                        zalsa,zalsa_local,
+                    $zalsa_struct::IngredientImpl::<$Configuration>::new_struct(
+                        db,
                         ($($field_id,)*)
                     )
                 }

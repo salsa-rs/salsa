@@ -40,7 +40,10 @@ pub mod tracked_field;
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
+/// `ingredient_for` must resolve the free list belonging to the supplied storage.
 pub unsafe trait Configuration: Sized + 'static {
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>;
+
     const LOCATION: crate::ingredient::Location;
 
     /// The debug name of the tracked struct.
@@ -523,13 +526,14 @@ where
     }
 
     pub fn new_struct<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &'db (impl ?Sized + crate::Database),
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
+        let (zalsa, zalsa_local) = db.zalsas();
+        // An ID from the free list is only free in this ingredient's table.
+        let ingredient = C::ingredient_for(zalsa);
         let identity_hash = IdentityHash {
-            ingredient_index: self.ingredient_index,
+            ingredient_index: ingredient.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
@@ -538,11 +542,11 @@ where
         if let Some(id) = entry.existing_id {
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
-                id = self.database_key_index(id)
+                id = ingredient.database_key_index(id)
             );
 
             // SAFETY: The `id` was present in the identity map, so the value must be initialized.
-            let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
+            let update_result = unsafe { ingredient.update(zalsa, id, &current_deps, fields) };
 
             fields = match update_result {
                 Ok(updated_id) if updated_id != id => {
@@ -557,10 +561,10 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+        let id = ingredient.allocate(zalsa, zalsa_local, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
-            key = self.database_key_index(id)
+            key = ingredient.database_key_index(id)
         );
         entry.insert(zalsa_local, id);
         FromId::from_id(id)
