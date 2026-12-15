@@ -347,7 +347,9 @@ struct Immortal<'db> {
     field1: BadHash,
 }
 
-#[salsa::interned(revisions = 4)]
+const SPILLED_REVISIONS: usize = 9;
+
+#[salsa::interned(revisions = SPILLED_REVISIONS)]
 #[derive(Debug)]
 struct SpilledInterned<'db> {
     field1: BadHash,
@@ -367,7 +369,7 @@ fn test_revisions_above_inline_capacity() {
     assert_eq!(result.field1(&db).0, 0);
     assert_eq!(salsa::plumbing::AsId::as_id(&result).generation(), 0);
 
-    for i in 1..4 {
+    for i in 1..SPILLED_REVISIONS {
         input.set_field1(&mut db).to(i);
 
         let result = function(&db, input);
@@ -375,9 +377,9 @@ fn test_revisions_above_inline_capacity() {
         assert_eq!(salsa::plumbing::AsId::as_id(&result).generation(), 0);
     }
 
-    input.set_field1(&mut db).to(4);
+    input.set_field1(&mut db).to(SPILLED_REVISIONS);
     let result = function(&db, input);
-    assert_eq!(result.field1(&db).0, 4);
+    assert_eq!(result.field1(&db).0, SPILLED_REVISIONS);
     assert_eq!(salsa::plumbing::AsId::as_id(&result).generation(), 1);
 }
 

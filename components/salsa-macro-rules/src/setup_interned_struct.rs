@@ -166,8 +166,14 @@ macro_rules! setup_interned_struct {
                 const PERSIST: bool = $persist;
 
                 $(
-                    const REVISIONS: ::core::num::NonZeroUsize = ::core::num::NonZeroUsize::new($revisions).unwrap();
+                    const REVISIONS: ::core::num::NonZeroUsize = ::core::num::NonZeroUsize::new($revisions)
+                        .expect("`revisions` must be greater than zero");
                 )?
+
+                type Revisions = $zalsa::interned::RevisionWindow<
+                    { $zalsa::interned::history_len(<Self as $zalsa::interned::Configuration>::REVISIONS) },
+                    { $zalsa::interned::needs_box(<Self as $zalsa::interned::Configuration>::REVISIONS) },
+                >;
 
                 type Fields<'a> = $StructDataIdent<'a>;
                 type Struct<'db> = $Struct< $($db_lt_arg)? >;
