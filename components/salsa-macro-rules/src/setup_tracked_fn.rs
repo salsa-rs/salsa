@@ -244,12 +244,6 @@ macro_rules! setup_tracked_fn {
                 }
 
                 $zalsa::macro_if! { $needs_interner =>
-                    fn intern_ingredient(
-                        zalsa: &$zalsa::Zalsa,
-                    ) -> &$zalsa::interned::IngredientImpl<$Configuration> {
-                        Self::intern_ingredient_(zalsa)
-                    }
-
                     #[inline]
                     fn intern_ingredient_<'z>(
                         zalsa: &'z $zalsa::Zalsa
@@ -422,7 +416,7 @@ macro_rules! setup_tracked_fn {
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
                                 let (zalsa, zalsa_local) = $db.zalsas();
-                                $Configuration::intern_ingredient(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*))
+                                $Configuration::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*))
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
