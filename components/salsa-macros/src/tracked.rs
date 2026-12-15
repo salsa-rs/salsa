@@ -46,7 +46,7 @@ fn parse_tracked_item(input: TokenStream) -> Option<Item> {
     let mut item = syn::parse2::<Item>(tokens.into_iter().collect()).ok()?;
     match &mut item {
         Item::Fn(function) if function.sig.receiver().is_none() => {
-            parse_fn_body(function, body)?;
+            *function.block = parse_fn_body(&mut function.attrs, body).ok()?;
         }
         Item::Impl(imp) if imp.trait_.is_none() => {
             parse_impl_body(imp, body)?;
@@ -57,31 +57,43 @@ fn parse_tracked_item(input: TokenStream) -> Option<Item> {
     Some(item)
 }
 
-fn parse_fn_body(item: &mut syn::ItemFn, body: Group) -> Option<()> {
-    // Keep inner attributes on the function so attribute filtering sees them.
-    // Avoid buffering the full body in syn when there are none.
+fn parse_fn_body(attrs: &mut Vec<syn::Attribute>, body: Group) -> syn::Result<syn::Block> {
+    // Parse only the leading #![...] attributes for the wrapper and body filters.
     let mut stmts = body.stream();
-    if starts_with_inner_attr(&stmts) {
-        let parse = |input: ParseStream<'_>| {
-            item.attrs.extend(input.call(syn::Attribute::parse_inner)?);
-            input.parse::<TokenStream>()
-        };
-        stmts = parse.parse2(stmts).ok()?;
+    let mut tokens = stmts.clone().into_iter();
+    let mut prefix = TokenStream::new();
+    while let Some(TokenTree::Punct(hash)) = tokens.next()
+        && hash.as_char() == '#'
+        && let Some(TokenTree::Punct(bang)) = tokens.next()
+        && bang.as_char() == '!'
+    {
+        prefix.extend([TokenTree::Punct(hash), TokenTree::Punct(bang)]);
+        prefix.extend(tokens.next());
     }
-    *item.block = verbatim_block(&body, stmts);
-    Some(())
-}
-
-fn starts_with_inner_attr(stmts: &TokenStream) -> bool {
-    let mut prefix = stmts.clone().into_iter();
-    matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '#')
-        && matches!(prefix.next(), Some(TokenTree::Punct(p)) if p.as_char() == '!')
-}
-
-fn verbatim_block(body: &Group, stmts: TokenStream) -> syn::Block {
-    syn::Block {
+    if !prefix.is_empty() {
+        let inner = syn::Attribute::parse_inner.parse2(prefix)?;
+        stmts = body_without_inner_attrs(&body, inner.len());
+        attrs.extend(inner);
+    }
+    Ok(syn::Block {
         brace_token: syn::token::Brace(body.delim_span()),
         stmts: vec![syn::Stmt::Expr(syn::Expr::Verbatim(stmts), None)],
+    })
+}
+
+// Rebuilding the stream from the remaining tokens can turn `2 * (1 + 2)`
+// into `2 * 1 + 2` for a macro's `$e:expr` (rust-lang/rust#67062). Give
+// macro_rules! the original body so rustc preserves the fragment's grouping.
+fn body_without_inner_attrs(body: &Group, count: usize) -> TokenStream {
+    let name = crate::hygiene::Hygiene::from2(body).ident("tracked_body");
+    // Match one `#! $attrN:tt` per attribute. This leaves a leading `#[...]`
+    // on the first statement alone and consumes long doc comments in one step.
+    let ignored = (0..count).map(|i| quote::format_ident!("attr{i}"));
+    quote! {
+        macro_rules! #name {
+            (#(#! $#ignored:tt)* $($body:tt)*) => {{ $($body)* }};
+        }
+        #name! #body
     }
 }
 
@@ -100,7 +112,7 @@ fn parse_impl_body(item: &mut syn::ItemImpl, body: Group) -> Option<()> {
 fn parse_impl_item(input: ParseStream<'_>) -> syn::Result<syn::ImplItem> {
     // Probe on a fork so syn can still parse the whole item from its first attribute.
     let ahead = input.fork();
-    let attrs = ahead.call(syn::Attribute::parse_outer)?;
+    let mut attrs = ahead.call(syn::Attribute::parse_outer)?;
     let vis = ahead.parse()?;
     let mut modifiers = syn::FnModifiers::default();
     modifiers.defaultness = ahead.parse()?;
@@ -113,18 +125,14 @@ fn parse_impl_item(input: ParseStream<'_>) -> syn::Result<syn::ImplItem> {
     let body = ahead.parse::<Group>()?;
 
     if attrs.iter().any(crate::tracked_impl::is_tracked_attr) {
-        let stmts = body.stream();
-        // Let syn attach inner attributes to the method for attribute filtering.
-        if starts_with_inner_attr(&stmts) {
-            return input.parse();
-        }
+        let block = parse_fn_body(&mut attrs, body)?;
         input.advance_to(&ahead);
         return Ok(syn::ImplItem::Fn(syn::ImplItemFn {
             attrs,
             vis,
             modifiers,
             sig,
-            block: verbatim_block(&body, stmts),
+            block,
         }));
     }
 
@@ -180,7 +188,8 @@ mod tests {
             item.block.stmts.as_slice(),
             [syn::Stmt::Expr(syn::Expr::Verbatim(_), None)]
         ));
-        assert_eq!(quote!(#item).to_string(), tokens.to_string());
+        let parsed = syn::parse2::<syn::ItemFn>(tokens).unwrap();
+        assert_eq!(item.attrs, parsed.attrs);
     }
 
     #[test]
@@ -229,8 +238,17 @@ mod tests {
                 }
             }
         };
-        let item = parse_tracked_item(tokens.clone()).unwrap();
-        assert_eq!(item, syn::parse2::<Item>(tokens).unwrap());
+        let Item::Impl(item) = parse_tracked_item(tokens).unwrap() else {
+            panic!()
+        };
+        let [syn::ImplItem::Fn(query)] = item.items.as_slice() else {
+            panic!("expected a tracked method")
+        };
+        assert_eq!(query.attrs.len(), 2);
+        assert!(matches!(
+            query.block.stmts.as_slice(),
+            [syn::Stmt::Expr(syn::Expr::Verbatim(_), None)]
+        ));
     }
 
     #[test]
@@ -277,8 +295,7 @@ mod tests {
         for invalid in [
             quote! { const VALUE: usize = ; },
             quote! { fn bad(,) {} },
-            // Only bodies that go through syn can trigger a parse error here.
-            quote! { #[salsa::tracked] fn bad() { #![allow(unused)] let = 1; } },
+            quote! { #[salsa::tracked] fn bad() { #![123] } },
             quote! { unfinished },
         ] {
             assert!(

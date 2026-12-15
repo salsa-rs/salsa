@@ -106,3 +106,31 @@ fn ordinary_method_reserves_helper_name() {
     assert_eq!(input.ordinary_read(&db), 42);
     assert_eq!(input.read(&db), 42);
 }
+
+macro_rules! double_queries {
+    ($expr:expr) => {
+        #[salsa::tracked(returns(copy))]
+        fn double(_db: &dyn salsa::Database) -> u32 {
+            //! Double the argument.
+            2 * $expr
+        }
+
+        #[salsa::tracked]
+        impl MyInput {
+            #[salsa::tracked(returns(copy))]
+            fn double(self, _db: &dyn salsa::Database) -> u32 {
+                //! Double the argument.
+                2 * $expr
+            }
+        }
+    };
+}
+
+double_queries!(1 + 2);
+
+#[test]
+fn inner_docs_preserve_expression_grouping() {
+    let db = salsa::DatabaseImpl::new();
+    let input = MyInput::new(&db, 0);
+    assert_eq!((double(&db), input.double(&db)), (6, 6));
+}

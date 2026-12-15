@@ -27,7 +27,7 @@ impl MyInput {
 
     #[salsa::tracked(returns(copy))]
     fn nested_impl(self, db: &dyn salsa::Database) -> u32 {
-        //! This inner attribute forces a full parse of the method body.
+        //! Inner documentation must leave the nested impl's `Self` alone.
         struct Value(u32);
 
         impl Value {
