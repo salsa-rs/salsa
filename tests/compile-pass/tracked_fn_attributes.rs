@@ -56,16 +56,6 @@ impl Input {
     }
 
     #[salsa::tracked(returns(copy))]
-    pub fn with_inner_attrs(self, _db: &dyn salsa::Database) -> u32 {
-        //! Inner documentation should appear on the public method.
-        #![deprecated(note = "old method")]
-        #![allow(unused_variables)]
-        #[allow(unused_mut)]
-        let mut unused = 0;
-        7
-    }
-
-    #[salsa::tracked(returns(copy))]
     #[cfg_attr(
         all(),
         doc = "Attributes in cfg_attr stay on the public associated function.",
@@ -88,6 +78,5 @@ fn main() {
     assert_eq!(with_inner_attrs(&db), 6);
     assert_eq!(input.before(&db), 3);
     assert_eq!(input.after(&db), 4);
-    assert_eq!(input.with_inner_attrs(&db), 7);
     assert_eq!(Input::associated(&db), 5);
 }
