@@ -414,7 +414,9 @@ pub mod plumbing {
     pub mod function {
         #[cfg(feature = "salsa_unstable")]
         pub use crate::function::Sieve;
-        pub use crate::function::{Configuration, IngredientImpl, Memo};
+        pub use crate::function::{
+            Configuration, IngredientImpl, InternedArguments, InternedArgumentsConfiguration, Memo,
+        };
         pub use crate::function::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
         pub use crate::table::memo::MemoEntryType;
     }
