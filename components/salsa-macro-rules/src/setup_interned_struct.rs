@@ -178,30 +178,20 @@ macro_rules! setup_interned_struct {
                     }
                 )?
 
-                fn serialize<S: $zalsa::serde::Serializer>(
-                    fields: &Self::Fields<'_>,
-                    serializer: S,
-                ) -> ::std::result::Result<S::Ok, S::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $($serialize_fn(fields, serializer))?
-                        } else {
-                            panic!("attempted to serialize value not marked with `persist` attribute")
-                        }
+                $(
+                    fn serialize<S: $zalsa::serde::Serializer>(
+                        fields: &Self::Fields<'_>,
+                        serializer: S,
+                    ) -> ::std::result::Result<S::Ok, S::Error> {
+                        $serialize_fn(fields, serializer)
                     }
-                }
 
-                fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                    deserializer: D,
-                ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $($deserialize_fn(deserializer))?
-                        } else {
-                            panic!("attempted to deserialize value not marked with `persist` attribute")
-                        }
+                    fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
+                        $deserialize_fn(deserializer)
                     }
-                }
+                )?
             }
 
             impl $Configuration {
