@@ -382,12 +382,11 @@ where
         C::Eviction: HasCapacity,
     {
         let zalsa = db.zalsa_mut();
-        let view = *zalsa.views().downcaster_for::<C::DbView>();
         let index = zalsa.lookup_jar_by_type::<J>();
-        let (ingredient, _) = zalsa.lookup_ingredient_mut(index);
+        let (ingredient, _, views) = zalsa.lookup_ingredient_mut(index);
         let ingredient = ingredient.assert_type_mut::<Self>();
         // A restored memo can be validated before the first direct call to this query.
-        ingredient.get_or_init(|| view);
+        ingredient.get_or_init(|| *views.downcaster_for::<C::DbView>());
         ingredient.eviction.set_capacity(capacity);
     }
 

@@ -46,7 +46,7 @@ where
         let zalsa = db.zalsa_mut();
         zalsa.new_revision();
         let index = zalsa.lookup_jar_by_type::<JarImpl<C>>();
-        let (ingredient, runtime) = zalsa.lookup_ingredient_mut(index);
+        let (ingredient, runtime, _) = zalsa.lookup_ingredient_mut(index);
         let ingredient = ingredient.assert_type_mut::<IngredientImpl<C>>();
         SetterImpl {
             runtime,
