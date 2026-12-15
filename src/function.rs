@@ -31,7 +31,7 @@ mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;
-mod interned_input;
+mod interned_arguments;
 mod maybe_changed_after;
 mod memo;
 mod specify;
@@ -40,7 +40,7 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
-pub use interned_input::{InternedInput, InternedInputConfiguration};
+pub use interned_arguments::{InternedArguments, InternedArgumentsConfiguration};
 
 pub type Memo<C> = memo::Memo<C>;
 
@@ -60,9 +60,9 @@ pub unsafe trait Configuration: Any {
     /// The database that this function is associated with.
     type DbView: ?Sized + crate::Database;
 
-    /// The "salsa struct type" that this function is associated with.
-    /// This can be just `salsa::Id` for functions that intern their arguments
-    /// and are not clearly associated with any one salsa struct.
+    /// The handle used to look up this function's memo table.
+    /// This is the single Salsa struct argument or [`InternedArguments`]
+    /// when the function interns its arguments.
     type SalsaStruct<'db>: SalsaStructInDb;
 
     /// The input to the function
