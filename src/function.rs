@@ -14,6 +14,7 @@ use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
+use crate::memo_ingredient_indices::{IngredientIndices, NewMemoIngredientIndices};
 use crate::plumbing::{self, MemoIngredientMap};
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
@@ -293,6 +294,50 @@ pub struct IngredientImpl<C: Configuration> {
     /// we don't know that we can trust the database to give us the same runtime
     /// everytime and so forth.
     deleted_entries: DeletedEntries<C>,
+}
+
+impl<C: Configuration> IngredientImpl<C>
+where
+    <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap: NewMemoIngredientIndices,
+{
+    /// Register a tracked function keyed directly by a Salsa struct.
+    pub fn create_ingredients(
+        zalsa: &mut Zalsa,
+        first_index: IngredientIndex,
+        capacity: usize,
+    ) -> Vec<Box<dyn Ingredient>> {
+        // Struct ingredients are registered before tracked functions.
+        let indices = C::SalsaStruct::<'static>::lookup_ingredient_index(zalsa);
+        vec![Self::for_jar(zalsa, first_index, capacity, indices)]
+    }
+
+    /// Register a tracked function and the interner for its argument tuple.
+    pub fn create_ingredients_with_interner(
+        zalsa: &mut Zalsa,
+        first_index: IngredientIndex,
+        capacity: usize,
+    ) -> Vec<Box<dyn Ingredient>>
+    where
+        C: crate::interned::Configuration,
+    {
+        let index = first_index.successor(0);
+        let interner = crate::interned::IngredientImpl::<C>::new(index);
+        // Generated ingredient caches expect the function first and the interner second.
+        vec![
+            Self::for_jar(zalsa, first_index, capacity, index.into()),
+            Box::new(interner),
+        ]
+    }
+
+    fn for_jar(
+        zalsa: &mut Zalsa,
+        first_index: IngredientIndex,
+        capacity: usize,
+        indices: IngredientIndices,
+    ) -> Box<dyn Ingredient> {
+        let memos = NewMemoIngredientIndices::create(zalsa, indices, first_index);
+        Box::new(Self::new(first_index, memos, capacity))
+    }
 }
 
 impl<C> IngredientImpl<C>
