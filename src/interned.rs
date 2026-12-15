@@ -405,7 +405,13 @@ where
     /// Intern data to a unique reference.
     ///
     /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern<'db, Key>(
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the interner for `zalsa`, and `zalsa_local` must be
+    /// borrowed from the same database handle. The key map retains pointers
+    /// into that database's table.
+    pub unsafe fn intern<'db, Key>(
         &'db self,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
@@ -416,13 +422,20 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        FromId::from_id(self.intern_id(zalsa, zalsa_local, key))
+        // SAFETY: The caller guarantees that all three references belong together.
+        FromId::from_id(unsafe { self.intern_id(zalsa, zalsa_local, key) })
     }
 
     /// Intern data to a unique reference.
     ///
     /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern_id<'db, Key>(
+    ///
+    /// # Safety
+    ///
+    /// `self` must be the interner for `zalsa`, and `zalsa_local` must be
+    /// borrowed from the same database handle. The key map retains pointers
+    /// into that database's table.
+    pub unsafe fn intern_id<'db, Key>(
         &'db self,
         zalsa: &'db Zalsa,
         zalsa_local: &'db ZalsaLocal,
@@ -975,6 +988,16 @@ where
 
     /// Returns all data corresponding to the interned struct.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        // The shard locks must protect this table's slots. Check the local
+        // index directly, since another database can have a different layout.
+        let local = zalsa
+            .lookup_ingredient(self.ingredient_index)
+            .assert_type::<Self>();
+        assert!(
+            std::ptr::eq(self, local),
+            "interner belongs to a different database"
+        );
+
         // SAFETY: `should_lock` is `true`
         unsafe { self.entries_inner(true, zalsa) }
     }

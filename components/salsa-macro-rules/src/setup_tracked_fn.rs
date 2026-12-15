@@ -362,7 +362,10 @@ macro_rules! setup_tracked_fn {
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
                                 let (zalsa, zalsa_local) = $db.zalsas();
-                                $Configuration::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*))
+                                let interner = $Configuration::intern_ingredient_(zalsa);
+                                let inputs = ($($input_id),*);
+                                // SAFETY: The interner and both storage references come from the same database.
+                                unsafe { interner.intern_id(zalsa, zalsa_local, inputs) }
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
@@ -410,7 +413,10 @@ macro_rules! setup_tracked_fn {
                         let result = $zalsa::macro_if! {
                             if $needs_interner {
                                 {
-                                    let key = $Configuration::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*));
+                                    let interner = $Configuration::intern_ingredient_(zalsa);
+                                    let inputs = ($($input_id),*);
+                                    // SAFETY: `attach_query` supplied both references and we looked up the interner in that storage.
+                                    let key = unsafe { interner.intern_id(zalsa, zalsa_local, inputs) };
                                     $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
                                 }
                             } else {
