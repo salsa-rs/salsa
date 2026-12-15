@@ -350,43 +350,15 @@ macro_rules! setup_tracked_fn {
                     zalsa: &mut $zalsa::Zalsa,
                     first_index: $zalsa::IngredientIndex,
                 ) -> Vec<Box<dyn $zalsa::Ingredient>> {
-                    let struct_index: $zalsa::IngredientIndices = $zalsa::macro_if! {
-                        if $needs_interner {
-                            first_index.successor(0).into()
-                        } else {
-                            // Note that struct ingredients are created before tracked functions,
-                            // so this cannot panic.
-                            <$SalsaStruct as $zalsa::SalsaStructInDb>::lookup_ingredient_index(zalsa)
-                        }
-                    };
-
-                    $zalsa::macro_if! { $needs_interner =>
-                        let intern_ingredient = <$zalsa::interned::IngredientImpl<$Configuration>>::new(
-                            first_index.successor(0)
-                        );
-                    }
-
-                    let memo_ingredient_indices = $zalsa::NewMemoIngredientIndices::create(
-                        zalsa,
-                        struct_index,
-                        first_index,
-                    );
-
-                    let fn_ingredient = <$zalsa::function::IngredientImpl<$Configuration>>::new(
-                        first_index,
-                        memo_ingredient_indices,
-                        $capacity,
-                    );
                     $zalsa::macro_if! {
                         if $needs_interner {
-                            vec![
-                                Box::new(fn_ingredient),
-                                Box::new(intern_ingredient),
-                            ]
+                            $zalsa::function::IngredientImpl::<$Configuration>::create_ingredients_with_interner(
+                                zalsa, first_index, $capacity,
+                            )
                         } else {
-                            vec![
-                                Box::new(fn_ingredient),
-                            ]
+                            $zalsa::function::IngredientImpl::<$Configuration>::create_ingredients(
+                                zalsa, first_index, $capacity,
+                            )
                         }
                     }
                 }
