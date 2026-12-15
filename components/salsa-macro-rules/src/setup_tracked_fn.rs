@@ -150,61 +150,14 @@ macro_rules! setup_tracked_fn {
                     }
                     let _ = _assert_interned_inputs_are_salsa_values;
 
-                    #[derive(Copy, Clone)]
-                    struct $InternedData<$db_lt>(
-                        ::salsa::Id,
-                        ::std::marker::PhantomData<fn() -> &$db_lt ()>,
-                    );
+                    type $InternedData<$db_lt> = $zalsa::function::InternedInput<$db_lt, $Configuration>;
 
                     static $INTERN_CACHE: $zalsa::IngredientCache<$zalsa::interned::IngredientImpl<$Configuration>> =
                         $zalsa::IngredientCache::new();
 
-                    impl $zalsa::SalsaStructInDb for $InternedData<'_> {
-                        type MemoIngredientMap = $zalsa::MemoIngredientSingletonIndex;
-                        const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$InternedData>()];
-
-                        fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                            $zalsa::IngredientIndices::empty()
-                        }
-
-                        fn entries(
-                            zalsa: &$zalsa::Zalsa
-                        ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                            let ingredient_index = zalsa.lookup_jar_by_type::<$fn_name>().successor(0);
-                            <$Configuration>::intern_ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
-                        }
-
-                        #[inline]
-                        fn cast(id: $zalsa::Id, type_id: ::core::any::TypeId) -> Option<Self> {
-                            if type_id == ::core::any::TypeId::of::<$InternedData>() {
-                                Some($InternedData(id, ::core::marker::PhantomData))
-                            } else {
-                                None
-                            }
-                        }
-
-                        #[inline]
-                        unsafe fn memo_table(
-                            zalsa: &$zalsa::Zalsa,
-                            id: $zalsa::Id,
-                            current_revision: $zalsa::Revision,
-                        ) -> $zalsa::MemoTableWithTypes<'_> {
-                            // SAFETY: Guaranteed by caller.
-                            unsafe { zalsa.table().memos::<$zalsa::interned::Value<$Configuration>>(id, current_revision) }
-                        }
-                    }
-
-                    impl $zalsa::AsId for $InternedData<'_> {
-                        #[inline]
-                        fn as_id(&self) -> ::salsa::Id {
-                            self.0
-                        }
-                    }
-
-                    impl $zalsa::FromId for $InternedData<'_> {
-                        #[inline]
-                        fn from_id(id: ::salsa::Id) -> Self {
-                            Self(id, ::core::marker::PhantomData)
+                    impl $zalsa::function::InternedInputConfiguration for $Configuration {
+                        fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            Self::intern_ingredient_(zalsa)
                         }
                     }
 

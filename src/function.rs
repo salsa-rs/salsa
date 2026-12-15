@@ -31,6 +31,7 @@ mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;
+mod interned_input;
 mod maybe_changed_after;
 mod memo;
 mod specify;
@@ -39,6 +40,7 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
+pub use interned_input::{InternedInput, InternedInputConfiguration};
 
 pub type Memo<C> = memo::Memo<C>;
 

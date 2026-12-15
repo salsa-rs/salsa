@@ -27,3 +27,31 @@ fn execute() {
     let interned = MyInterned::new(&db, 33);
     assert_eq!(tracked_fn(&db, input, interned), 55);
 }
+
+#[salsa::tracked(returns(copy))]
+fn product<'db>(db: &'db dyn salsa::Database, input: MyInput, interned: MyInterned<'db>) -> u32 {
+    input.field(db) * interned.field(db)
+}
+
+#[test]
+fn same_arguments_have_distinct_query_keys() {
+    use salsa::Setter;
+    use salsa::plumbing::Jar;
+
+    assert_ne!(
+        tracked_fn::id_struct_type_id(),
+        product::id_struct_type_id()
+    );
+
+    let mut db = salsa::DatabaseImpl::new();
+    let input = MyInput::new(&db, 2);
+    let interned = MyInterned::new(&db, 3);
+    assert_eq!(tracked_fn(&db, input, interned), 5);
+    assert_eq!(product(&db, input, interned), 6);
+    assert_eq!(tracked_fn(&db, input, interned), 5);
+
+    input.set_field(&mut db).to(4);
+    let interned = MyInterned::new(&db, 3);
+    assert_eq!(product(&db, input, interned), 12);
+    assert_eq!(tracked_fn(&db, input, interned), 7);
+}
