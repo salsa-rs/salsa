@@ -11,7 +11,6 @@ use std::ptr::NonNull;
 use crossbeam_utils::CachePadded;
 use intrusive_collections::{LinkedList, LinkedListLink, UnsafeRef, intrusive_adapter};
 use rustc_hash::FxBuildHasher;
-use smallvec::SmallVec;
 
 use crate::durability::{AtomicDurability, Durability};
 use crate::function::VerifyResult;
@@ -53,6 +52,9 @@ pub unsafe trait Configuration: Sized + 'static {
 
     // The minimum number of revisions that must pass before a stale value is garbage collected.
     const REVISIONS: NonZeroUsize = NonZeroUsize::new(DEFAULT_REVISIONS).unwrap();
+
+    /// Determines how the interner stores its active revisions.
+    type Revisions: RevisionQueueConfiguration;
 
     /// The fields of the struct being interned.
     type Fields<'db>: InternedData;
@@ -113,7 +115,7 @@ pub struct IngredientImpl<C: Configuration> {
     shards: Box<[CachePadded<Mutex<IngredientShard>>]>,
 
     /// A queue of recent revisions in which values were interned.
-    revision_queue: RevisionQueue,
+    revision_queue: RevisionQueue<C::Revisions>,
 
     memo_table_types: MemoTableTypes,
 
@@ -783,8 +785,8 @@ where
         ///
         /// The caller must hold `shard`'s lock, and every pointer in its LRU must refer to a live
         /// `LruEntry` belonging to the shard.
-        unsafe fn inner(
-            revision_queue: &RevisionQueue,
+        unsafe fn inner<R: RevisionQueueConfiguration>(
+            revision_queue: &RevisionQueue<R>,
             current_revision: Revision,
             shard: &mut IngredientShard,
         ) -> Option<ReusableSlot> {
@@ -1313,46 +1315,101 @@ fn panic_unvalidated(name: &'static str) -> ! {
     );
 }
 
+/// The interner macro supplies a fixed array length and chooses whether to box it.
+/// This lets the compiler resolve both ends of the queue without a runtime length check.
+pub struct RevisionArray<const LEN: usize, const BOXED: bool>;
+
+/// Defines how a revision queue stores and accesses its active revisions.
+pub trait RevisionQueueConfiguration {
+    type Storage: Send + Sync;
+    fn new_revisions() -> Self::Storage;
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision];
+}
+
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, false> {
+    type Storage = [AtomicRevision; N];
+
+    fn new_revisions() -> Self::Storage {
+        std::array::from_fn(|_| AtomicRevision::start())
+    }
+
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision] {
+        storage
+    }
+}
+
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, true> {
+    type Storage = Box<[AtomicRevision; N]>;
+
+    fn new_revisions() -> Self::Storage {
+        // Collect on the heap to avoid constructing a potentially large array on the stack.
+        // Converting the boxed slice to a boxed array reuses the allocation.
+        (0..N)
+            .map(|_| AtomicRevision::start())
+            .collect::<Box<[_]>>()
+            .try_into()
+            .expect("collected exactly N revisions")
+    }
+
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision] {
+        storage.as_slice()
+    }
+}
+
+pub const fn history_len(revisions: NonZeroUsize) -> usize {
+    if revisions.get() == IMMORTAL.get() {
+        0
+    } else {
+        revisions.get()
+    }
+}
+
+// Limit the inline history to 64 bytes on 64-bit targets.
+pub const fn needs_box(revisions: NonZeroUsize) -> bool {
+    history_len(revisions) > 8
+}
+
+pub type DefaultRevisions = RevisionArray<DEFAULT_REVISIONS, false>;
+
 /// Keep track of revisions in which interned values were read, to determine staleness.
 ///
 /// An interned value is considered stale if it has not been read in the past `REVS`
 /// revisions. However, we only consider revisions in which interned values were actually
 /// read, as revisions may be created in bursts.
-struct RevisionQueue {
+struct RevisionQueue<R: RevisionQueueConfiguration> {
     lock: Mutex<()>,
-    /// Recent revisions, stored inline for the default configuration.
-    revisions: SmallVec<[AtomicRevision; DEFAULT_REVISIONS]>,
+    revisions: R::Storage,
 }
 
 // `#[salsa::interned(revisions = usize::MAX)]` disables garbage collection.
 const IMMORTAL: NonZeroUsize = NonZeroUsize::MAX;
 
-impl RevisionQueue {
+impl<R: RevisionQueueConfiguration> RevisionQueue<R> {
     fn new(capacity: NonZeroUsize) -> Self {
-        let revisions = if capacity == IMMORTAL {
-            SmallVec::new()
-        } else {
-            (0..capacity.get())
-                .map(|_| AtomicRevision::start())
-                .collect()
-        };
-
-        Self {
+        let queue = Self {
             lock: Mutex::new(()),
-            revisions,
-        }
+            revisions: R::new_revisions(),
+        };
+        assert_eq!(queue.revisions().len(), history_len(capacity));
+        queue
+    }
+
+    #[inline]
+    fn revisions(&self) -> &[AtomicRevision] {
+        R::as_slice(&self.revisions)
     }
 
     /// Record the given revision as active.
     #[inline]
     fn record(&self, revision: Revision) {
+        let revisions = self.revisions();
         debug_assert!(
-            !self.revisions.is_empty(),
+            !revisions.is_empty(),
             "cannot record revisions when interned garbage collection is disabled"
         );
 
         // Fast-path: We already recorded this revision.
-        if self.revisions[0].load() >= revision {
+        if revisions[0].load() >= revision {
             return;
         }
 
@@ -1362,26 +1419,27 @@ impl RevisionQueue {
     #[cold]
     fn record_cold(&self, revision: Revision) {
         let _lock = self.lock.lock();
+        let revisions = self.revisions();
 
         // Another thread may have recorded this revision while we waited for the lock.
-        if self.revisions[0].load() >= revision {
+        if revisions[0].load() >= revision {
             return;
         }
 
         // Otherwise, update the queue, maintaining sorted order.
         //
         // Note that this should only happen once per revision.
-        for i in (1..self.revisions.len()).rev() {
-            self.revisions[i].store(self.revisions[i - 1].load());
+        for i in (1..revisions.len()).rev() {
+            revisions[i].store(revisions[i - 1].load());
         }
 
-        self.revisions[0].store(revision);
+        revisions[0].store(revision);
     }
 
     /// Returns `true` if the given revision is old enough to be considered stale.
     #[inline]
     fn is_stale(&self, revision: Revision) -> bool {
-        let Some(oldest) = self.revisions.last() else {
+        let Some(oldest) = self.revisions().last() else {
             return false;
         };
         let oldest = oldest.load();
@@ -1398,7 +1456,7 @@ impl RevisionQueue {
     /// i.e. enough data has been recorded to start garbage collection.
     #[inline]
     fn is_primed(&self) -> bool {
-        self.revisions
+        self.revisions()
             .last()
             .is_some_and(|oldest| oldest.load() > Revision::start())
     }
@@ -1898,8 +1956,7 @@ mod persistence {
 mod _static_assertions {
     use std::mem;
 
-    use super::LruEntry;
-    use super::{Configuration, Value};
+    use super::{Configuration, DefaultRevisions, LruEntry, Value};
     use crate::{Id, plumbing};
 
     const _: [(); mem::size_of::<LruEntry>()] = [(); mem::size_of::<[usize; 4]>()];
@@ -1910,6 +1967,7 @@ mod _static_assertions {
 
     // SAFETY: The fields are `[u8; 1]` for every database lifetime.
     unsafe impl Configuration for DummyConfiguration {
+        type Revisions = DefaultRevisions;
         const LOCATION: crate::ingredient::Location =
             crate::ingredient::Location { file: "", line: 0 };
         const DEBUG_NAME: &'static str = "";
@@ -1938,39 +1996,18 @@ mod _static_assertions {
 mod tests {
     use super::*;
 
-    struct TestConfiguration;
-
-    // SAFETY: The fields are `()` for every database lifetime.
-    unsafe impl Configuration for TestConfiguration {
-        const LOCATION: crate::ingredient::Location = crate::ingredient::Location {
-            file: file!(),
-            line: line!(),
-        };
-        const DEBUG_NAME: &'static str = "TestConfiguration";
-        const PERSIST: bool = false;
-        const REVISIONS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-
-        type Fields<'db> = ();
-        type Struct<'db> = Id;
-
-        fn serialize<S>(_value: &Self::Fields<'_>, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: plumbing::serde::Serializer,
-        {
-            unimplemented!()
-        }
-
-        fn deserialize<'de, D>(_deserializer: D) -> Result<Self::Fields<'static>, D::Error>
-        where
-            D: plumbing::serde::Deserializer<'de>,
-        {
-            unimplemented!()
-        }
+    fn queue<const N: usize, const BOXED: bool>() -> RevisionQueue<RevisionArray<N, BOXED>>
+    where
+        RevisionArray<N, BOXED>: RevisionQueueConfiguration,
+    {
+        let capacity = NonZeroUsize::new(N).unwrap();
+        assert_eq!(needs_box(capacity), BOXED);
+        RevisionQueue::new(capacity)
     }
 
     #[test]
     fn revision_queue_records_each_revision_once() {
-        let queue = RevisionQueue::new(TestConfiguration::REVISIONS);
+        let queue = queue::<2, false>();
         let revision = Revision::start().next();
 
         // Simulate two threads that both passed the fast-path check before taking the lock.
@@ -1979,5 +2016,35 @@ mod tests {
 
         assert_eq!(queue.revisions[0].load(), revision);
         assert_eq!(queue.revisions[1].load(), Revision::start());
+    }
+
+    #[test]
+    fn only_active_revisions_advance_the_cutoff() {
+        fn check<const N: usize, const BOXED: bool>()
+        where
+            RevisionArray<N, BOXED>: RevisionQueueConfiguration,
+        {
+            let queue = queue::<N, BOXED>();
+            assert!(!queue.is_primed());
+            for i in 1..=N * 2 {
+                let revision = Revision::from(i * 5);
+                queue.record(revision);
+                queue.record(revision);
+
+                assert_eq!(queue.is_primed(), i >= N);
+                if i < N {
+                    assert!(!queue.is_stale(Revision::start()));
+                } else {
+                    let cutoff = (i + 1 - N) * 5;
+                    assert!(queue.is_stale(Revision::from(cutoff - 1)));
+                    assert!(!queue.is_stale(Revision::from(cutoff)));
+                }
+            }
+        }
+
+        check::<1, false>();
+        check::<3, false>();
+        check::<8, false>();
+        check::<9, true>();
     }
 }

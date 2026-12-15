@@ -166,6 +166,7 @@ macro_rules! setup_tracked_fn {
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
+                        type Revisions = $zalsa::interned::DefaultRevisions;
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
                             line: line!(),
