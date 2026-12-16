@@ -36,11 +36,15 @@ pub struct Table {
 /// Implementors of this trait need to make sure that their type is unique with respect to
 /// their owning ingredient as the allocation strategy relies on this.
 pub unsafe trait Slot: Any + Send + Sync {
-    /// Access the [`MemoTable`][] for this slot.
+    /// Return a pointer to the [`MemoTable`] for `slot`.
     ///
-    /// # Safety condition
+    /// The caller may borrow the memo table as `&MemoTable` for the lifetime
+    /// of the database borrow in `current_revision`.
     ///
-    /// The current revision MUST be the current revision of the database containing this slot.
+    /// # Safety
+    ///
+    /// `slot` must point to an initialized slot of this type in a live database.
+    /// `current_revision` must be that database's current revision.
     unsafe fn memos(slot: *const Self, current_revision: Revision) -> *const MemoTable;
 
     /// Access the memo table without validating or locking the slot.
@@ -54,6 +58,15 @@ pub unsafe trait Slot: Any + Send + Sync {
     /// Mutably access the [`MemoTable`] for this slot.
     fn memos_mut(&mut self) -> &mut MemoTable;
 }
+
+/// A slot that can be borrowed directly from a shared [`Table`].
+///
+/// # Safety
+///
+/// It must be sound to borrow any initialized slot of this type as `&Self`
+/// for the lifetime of the table borrow. Any mutation during that time must
+/// use interior mutability.
+pub(crate) unsafe trait SharedSlot: Slot {}
 
 /// [Slot::memos]
 type SlotMemosFnErased = unsafe fn(*const (), current_revision: Revision) -> *const MemoTable;
@@ -195,28 +208,25 @@ impl Table {
     ///
     /// # Panics
     ///
-    /// If `id` is out of bounds or the does not have the type `T`.
-    pub(crate) fn get<T: Slot>(&self, id: Id) -> &T {
+    /// If `id` is out of bounds or the slot does not have type `T`.
+    pub(crate) fn get<T: SharedSlot>(&self, id: Id) -> &T {
         self.get_with_ingredient_index(id).1
     }
 
     /// Returns the owning ingredient index together with the result of [`Self::get`].
     #[inline]
-    pub(crate) fn get_with_ingredient_index<T: Slot>(&self, id: Id) -> (IngredientIndex, &T) {
-        let (page, slot) = split_id(id);
-        let page_ref = self.page::<T>(page);
-        (page_ref.0.ingredient, &page_ref.data()[slot.0])
+    pub(crate) fn get_with_ingredient_index<T: SharedSlot>(&self, id: Id) -> (IngredientIndex, &T) {
+        let (ingredient, slot) = self.get_raw_with_ingredient_index::<T>(id);
+        // SAFETY: The lookup checks that the slot is initialized and has type `T`.
+        // `SharedSlot` allows us to borrow it for the lifetime of the table borrow.
+        (ingredient, unsafe { &*slot })
     }
 
     /// Get a raw pointer to the data for `id`, which must have been allocated from this table.
     ///
     /// # Panics
     ///
-    /// If `id` is out of bounds or the does not have the type `T`.
-    ///
-    /// # Safety
-    ///
-    /// See [`Page::get_raw`][].
+    /// If `id` is out of bounds or the slot does not have type `T`.
     pub(crate) fn get_raw<T: Slot>(&self, id: Id) -> *mut T {
         self.get_raw_with_ingredient_index(id).1
     }
@@ -229,10 +239,7 @@ impl Table {
     ) -> (IngredientIndex, *mut T) {
         let (page, slot) = split_id(id);
         let page_ref = self.page::<T>(page);
-        (
-            page_ref.0.ingredient,
-            page_ref.page_data()[slot.0].get().cast::<T>(),
-        )
+        (page_ref.0.ingredient, page_ref.get_raw(slot))
     }
 
     /// Returns the number of pages that have been allocated.
@@ -362,10 +369,11 @@ impl Table {
         current_revision: Revision,
     ) -> MemoTableWithTypes<'_> {
         let (page, slot) = split_id(id);
-        let page = self.pages[page.0].assert_type::<T>();
-        let slot = &page.data()[slot.0];
+        let page = self.page::<T>(page);
+        let slot = page.get_raw(slot);
 
-        // SAFETY: The caller is required to pass the `current_revision`.
+        // SAFETY: The page type and bounds checks give us an initialized slot of
+        // type `T`. The caller supplies the current revision for this table.
         let memos = unsafe { &*T::memos(slot, current_revision) };
 
         // SAFETY: The `Page` keeps the correct memo types.
@@ -511,18 +519,16 @@ impl Iterator for ErasedSlots<'_> {
 }
 
 impl<'db, T: Slot> PageView<'db, T> {
+    /// Return a pointer to the requested slot without borrowing any values on the page.
     #[inline]
-    fn page_data(&self) -> &'db [PageDataEntry<T>] {
+    fn get_raw(&self, slot: SlotIndex) -> *mut T {
         let len = self.0.allocated.load(Ordering::Acquire) as usize;
-        // SAFETY: `len` is the initialized length of the page
-        unsafe { slice::from_raw_parts(self.0.data.cast::<PageDataEntry<T>>().as_ptr(), len) }
-    }
-
-    #[inline]
-    fn data(&self) -> &'db [T] {
-        let len = self.0.allocated.load(Ordering::Acquire) as usize;
-        // SAFETY: `len` is the initialized length of the page
-        unsafe { slice::from_raw_parts(self.0.data.cast::<T>().as_ptr(), len) }
+        let data = self.0.data.cast::<PageDataEntry<T>>();
+        // SAFETY: The page contains `len` initialized entries of the checked type.
+        // Slicing the `UnsafeCell`s leaves their contents unborrowed. Creating
+        // a `&[T]` would conflict with mutable borrows of neighboring slots.
+        let entries = unsafe { slice::from_raw_parts(data.as_ptr(), len) };
+        entries[slot.0].get().cast()
     }
 
     /// Allocate a value in this page.

@@ -450,25 +450,15 @@ pub struct Value<C>
 where
     C: Configuration,
 {
-    /// The revision when this tracked struct was last updated.
-    /// This field also acts as a kind of "lock" over the `value` field. Once it is equal
-    /// to `Some(current_revision)`, the fields are locked and
-    /// cannot change further. This makes it safe to give out `&`-references
-    /// so long as they do not live longer than the current revision
-    /// (which is assured by tying their lifetime to the lifetime of an `&`-ref
-    /// to the database).
+    /// The revision in which this slot was last updated or read-locked.
     ///
-    /// The struct is updated from an older revision `R0` to the current revision `R1`
-    /// when the struct is first accessed in `R1`, whether that be because the original
-    /// query re-created the struct (i.e., by user calling `Struct::new`) or because
-    /// the struct was read from. (Structs may not be recreated in the new revision if
-    /// the inputs to the query have not changed.)
+    /// This also acts as a read/write lock for the fields and memo table.
     ///
-    /// When re-creating the struct, the field is temporarily set to `None`.
-    /// This is signal that there is an active `&mut` modifying the other fields:
-    /// even reading from those fields in that situation would create UB.
-    /// This `None` value should never be observable by users unless they have
-    /// leaked a reference across threads somehow.
+    /// * `Some(current_revision)` allows shared borrows until the revision ends.
+    /// * `Some(older_revision)` means the slot can still be updated or deleted.
+    ///   Readers must atomically advance `updated_at` to the current revision
+    ///   before borrowing.
+    /// * `None` means a writer has claimed the slot or the slot has been deleted.
     updated_at: OptionalAtomicRevision,
 
     /// The durability minimum durability of all inputs consumed
@@ -764,12 +754,13 @@ where
         Ok(id)
     }
 
-    /// Fetch the data for a given id created by this ingredient from the table,
-    /// -giving it the appropriate type.
+    /// Locate the slot without borrowing any fields that a writer may be changing.
     fn data_raw(table: &Table, id: Id) -> *mut Value<C> {
         table.get_raw(id)
     }
 
+    /// Acquire the slot's read lock and borrow its tracked and untracked fields.
+    ///
     /// # Safety
     ///
     /// `data` must point to a live `Value<C>` in a database borrowed for `'db`,

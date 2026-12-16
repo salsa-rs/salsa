@@ -474,6 +474,9 @@ pub trait HasBuilder {
     type Builder;
 }
 
+// SAFETY: Input fields are only modified with exclusive access to the runtime.
+unsafe impl<C: Configuration> crate::table::SharedSlot for Value<C> {}
+
 // SAFETY: `Value<C>` is our private type branded over the unique configuration `C`.
 unsafe impl<C> Slot for Value<C>
 where
