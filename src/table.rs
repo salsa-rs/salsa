@@ -36,12 +36,10 @@ pub struct Table {
 /// Implementors of this trait need to make sure that their type is unique with respect to
 /// their owning ingredient as the allocation strategy relies on this.
 pub unsafe trait Slot: Any + Send + Sync {
-    /// Return the slot's memo table after protecting it against reuse for this revision.
+    /// Return a pointer to the [`MemoTable`] for `slot`.
     ///
-    /// A tracked slot may still be under a write lock. Pass a raw pointer so
-    /// the implementation can acquire the read lock before borrowing the memos.
-    /// For an interned slot, the implementation checks that the slot cannot
-    /// be reused this revision.
+    /// The caller may borrow the memo table as `&MemoTable` for the lifetime
+    /// of the database borrow in `current_revision`.
     ///
     /// # Safety
     ///
@@ -61,21 +59,13 @@ pub unsafe trait Slot: Any + Send + Sync {
     fn memos_mut(&mut self) -> &mut MemoTable;
 }
 
-/// A slot that [`Table::get`] can borrow without first acquiring a lock.
-///
-/// * Inputs can only be updated with exclusive access to the runtime.
-/// * For interned values, reading `value.shard` tells us which shard to lock.
-///   To borrow the fields or memos, hold that lock for the entire borrow or
-///   use `assert_validated` to check that the slot cannot be reused this revision.
-/// * Tracked values do not implement this trait. A writer may hold `&mut` to
-///   their fields, so even creating `&Value` to inspect `updated_at` is too
-///   early. Use [`Table::get_raw`] and lock through the pointer instead.
+/// A slot that can be borrowed directly from a shared [`Table`].
 ///
 /// # Safety
 ///
-/// It must be sound to create and hold `&Self` for any initialized slot for
-/// the lifetime of the table borrow. Any mutation possible during that time
-/// must use interior mutability.
+/// It must be sound to borrow any initialized slot of this type as `&Self`
+/// for the lifetime of the table borrow. Any mutation during that time must
+/// use interior mutability.
 pub(crate) unsafe trait SharedSlot: Slot {}
 
 /// [Slot::memos]
@@ -214,12 +204,11 @@ impl Table {
         self.pages[page_idx.0].ingredient
     }
 
-    /// Borrow the slot for `id` without locking it. See [`SharedSlot`] for
-    /// when access to the contents still requires a lock.
+    /// Get a reference to the data for `id`, which must have been allocated from this table with type `T`.
     ///
     /// # Panics
     ///
-    /// If `id` is out of bounds or the slot has a different type.
+    /// If `id` is out of bounds or the slot does not have type `T`.
     pub(crate) fn get<T: SharedSlot>(&self, id: Id) -> &T {
         self.get_with_ingredient_index(id).1
     }
@@ -228,20 +217,16 @@ impl Table {
     #[inline]
     pub(crate) fn get_with_ingredient_index<T: SharedSlot>(&self, id: Id) -> (IngredientIndex, &T) {
         let (ingredient, slot) = self.get_raw_with_ingredient_index::<T>(id);
-        // SAFETY: The lookup checks the type and initialized length. SharedSlot
-        // guarantees that we can borrow this slot without taking a lock.
+        // SAFETY: The lookup checks that the slot is initialized and has type `T`.
+        // `SharedSlot` allows us to borrow it for the lifetime of the table borrow.
         (ingredient, unsafe { &*slot })
     }
 
-    /// Locate the slot for `id` without borrowing it or taking a lock.
-    ///
-    /// For a tracked struct, pass the pointer to `lock_fields` before reading
-    /// either tracked or untracked fields. For its memo table, use
-    /// [`Self::memos`], which takes the same read lock via [`Slot::memos`].
+    /// Get a raw pointer to the data for `id`, which must have been allocated from this table.
     ///
     /// # Panics
     ///
-    /// If `id` is out of bounds or the slot has a different type.
+    /// If `id` is out of bounds or the slot does not have type `T`.
     pub(crate) fn get_raw<T: Slot>(&self, id: Id) -> *mut T {
         self.get_raw_with_ingredient_index(id).1
     }
@@ -388,7 +373,7 @@ impl Table {
         let slot = page.get_raw(slot);
 
         // SAFETY: The page type and bounds checks give us an initialized slot of
-        // type T. The caller supplies the current revision for this table.
+        // type `T`. The caller supplies the current revision for this table.
         let memos = unsafe { &*T::memos(slot, current_revision) };
 
         // SAFETY: The `Page` keeps the correct memo types.
@@ -448,8 +433,6 @@ impl Table {
         })
     }
 
-    // FIXME: This yields references before the caller can lock tracked slots.
-    // Filtering on `updated_at` afterwards cannot protect those references.
     pub(crate) fn slots_of<T: Slot>(&self) -> impl Iterator<Item = (Id, &T)> + '_ {
         ErasedSlots {
             pages: self.pages.iter(),
@@ -536,14 +519,14 @@ impl Iterator for ErasedSlots<'_> {
 }
 
 impl<'db, T: Slot> PageView<'db, T> {
-    /// Return a pointer to one initialized slot. A neighboring tracked slot may
-    /// be under a write lock, so even a temporary `&[T]` would be unsound.
+    /// Return a pointer to the requested slot without borrowing any values on the page.
     #[inline]
     fn get_raw(&self, slot: SlotIndex) -> *mut T {
         let len = self.0.allocated.load(Ordering::Acquire) as usize;
         let data = self.0.data.cast::<PageDataEntry<T>>();
         // SAFETY: The page contains `len` initialized entries of the checked type.
-        // Keep each entry behind its UnsafeCell while indexing the page.
+        // Slicing the `UnsafeCell`s leaves their contents unborrowed. Creating
+        // a `&[T]` would conflict with mutable borrows of neighboring slots.
         let entries = unsafe { slice::from_raw_parts(data.as_ptr(), len) };
         entries[slot.0].get().cast()
     }

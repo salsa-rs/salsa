@@ -452,18 +452,13 @@ where
 {
     /// The revision in which this slot was last updated or read-locked.
     ///
-    /// With shared database access, call `acquire_read_lock` before borrowing
-    /// the fields or memo table. Pass `&(*slot).updated_at` directly from the
-    /// raw slot pointer. Forming `&*slot` first would also borrow the fields
-    /// while a writer might be changing them.
+    /// This also acts as a read/write lock for the fields and memo table.
     ///
-    /// * `Some(current_revision)` means the read lock is already held. The
-    ///   slot stays read-locked until the revision ends, so readers can share it.
-    /// * `Some(older_revision)` means the producer may still update or delete
-    ///   this slot. A reader must atomically advance it to the current revision
-    ///   before borrowing. Checking `is_some()` alone would race with a writer.
-    /// * `None` means a writer has claimed the slot or the slot was deleted.
-    ///   A reader that observes this state panics.
+    /// * `Some(current_revision)` allows shared borrows until the revision ends.
+    /// * `Some(older_revision)` means the slot can still be updated or deleted.
+    ///   Readers must atomically advance `updated_at` to the current revision
+    ///   before borrowing.
+    /// * `None` means a writer has claimed the slot or the slot has been deleted.
     updated_at: OptionalAtomicRevision,
 
     /// The durability minimum durability of all inputs consumed
@@ -764,9 +759,7 @@ where
         table.get_raw(id)
     }
 
-    /// Acquire the slot's read lock, then borrow its fields for this revision.
-    /// Untracked fields need the same lock even though reading them records
-    /// no dependency.
+    /// Acquire the slot's read lock and borrow its tracked and untracked fields.
     ///
     /// # Safety
     ///
