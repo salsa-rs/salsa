@@ -169,7 +169,7 @@ macro_rules! setup_tracked_struct {
                 }
 
                 fn new_revisions(current_revision: $Revision) -> Self::Revisions {
-                    std::array::from_fn(|_| $zalsa::AtomicRevision::new(current_revision))
+                    ::std::array::from_fn(|_| $zalsa::AtomicRevision::new(current_revision))
                 }
 
                 fn update_fields<$db_lt>(

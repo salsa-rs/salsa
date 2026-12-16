@@ -612,10 +612,13 @@ where
             return id;
         }
 
+        // `new_revisions` can allocate another tracked struct. Run it before
+        // the page selects a slot so the nested allocation cannot take it.
+        let revisions = C::new_revisions(current_deps.changed_at);
         let value = |_| Value {
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
             durability: current_deps.durability,
-            revisions: C::new_revisions(current_deps.changed_at),
+            revisions,
             fields,
             memos: MemoTable::default(),
         };
