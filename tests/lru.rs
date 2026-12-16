@@ -147,6 +147,31 @@ fn lru_keeps_dependency_info() {
 }
 
 #[test]
+fn eviction_preserves_interned_keys() {
+    #[salsa::interned]
+    struct Name<'db> {
+        text: String,
+    }
+
+    #[salsa::tracked(returns(copy), lru = 1)]
+    fn length<'db>(db: &'db dyn LogDatabase, name: Name<'db>) -> usize {
+        let text = name.text(db);
+        db.push_log(text.clone());
+        text.len()
+    }
+
+    let mut db = common::LoggerDatabase::default();
+    assert_eq!(length(&db, Name::new(&db, "x")), 1);
+    assert_eq!(length(&db, Name::new(&db, "yy")), 2);
+    db.clear_logs();
+
+    // The interner uses its pointer to the slot for "x" again after eviction.
+    db.trigger_lru_eviction();
+    assert_eq!(length(&db, Name::new(&db, "x")), 1);
+    db.assert_logs_len(1);
+}
+
+#[test]
 fn eviction_defaults_to_lru() {
     #[salsa::tracked(returns(copy), eviction(capacity = 1))]
     fn read(db: &dyn LogDatabase, input: MyInput) -> u32 {

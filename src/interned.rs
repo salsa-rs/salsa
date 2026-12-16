@@ -1291,11 +1291,6 @@ where
         // SAFETY: The caller provides an initialized slot and prevents reuse.
         unsafe { (*this).memos.get() }
     }
-
-    #[inline(always)]
-    fn memos_mut(&mut self) -> &mut crate::table::memo::MemoTable {
-        self.memos.get_mut()
-    }
 }
 
 impl<C> Value<C>
