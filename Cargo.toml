@@ -142,6 +142,12 @@ required-features = ["accumulator"]
 name = "calc"
 required-features = ["accumulator"]
 
+[lints.rust]
+# `inventory` 0.3.26 added `target_os = "qnx"` to `submit!`. Rust checks this
+# cfg in the calling crate even when compiling for other platforms.
+# FIXME: Remove this once our MSRV reaches Rust 1.98, which recognizes `qnx`.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("qnx"))'] }
+
 [workspace]
 members = ["components/salsa-macro-rules", "components/salsa-macros"]
 
