@@ -612,10 +612,13 @@ where
             return id;
         }
 
+        // `new_revisions` can allocate another tracked struct. Run it before
+        // the page selects a slot so the nested allocation cannot take it.
+        let revisions = C::new_revisions(current_deps.changed_at);
         let value = |_| Value {
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
             durability: current_deps.durability,
-            revisions: C::new_revisions(current_deps.changed_at),
+            revisions,
             fields,
             memos: MemoTable::default(),
         };
@@ -754,9 +757,8 @@ where
 
         let durability = unsafe { &mut (*data_raw).durability };
         if current_deps.durability < *durability {
-            let new_revisions = C::new_revisions(current_deps.changed_at);
             for i in 0..C::TRACKED_FIELD_INDICES.len() {
-                revisions[i].store(new_revisions[i].load());
+                revisions[i].store(current_deps.changed_at);
             }
         }
         *durability = current_deps.durability;

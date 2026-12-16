@@ -535,8 +535,9 @@ impl<'db, T: Slot> PageView<'db, T> {
     ///
     /// # Safety
     ///
-    /// The caller must be the unique writer to this page, i.e. `allocate` cannot be called
-    /// concurrently by multiple threads. Concurrent readers however, are fine.
+    /// The caller must be the only writer to this page until `allocate` returns.
+    /// In particular, `value` must not recursively allocate on the same page.
+    /// Concurrent readers are allowed.
     #[inline]
     pub(crate) unsafe fn allocate<V>(&self, page: PageIndex, value: V) -> Result<(Id, &'db T), V>
     where
