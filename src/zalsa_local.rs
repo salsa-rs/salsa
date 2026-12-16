@@ -1651,8 +1651,9 @@ impl QueryEdge {
     }
 
     const fn id(self) -> Id {
-        // SAFETY: `index` came from a valid `Id` in `QueryEdge::input`.
-        unsafe { Id::from_index(self.index) }.with_generation(self.generation)
+        // SAFETY: Every edge takes its index from a valid `Id`, and packing
+        // preserves all 32 bits of the index.
+        unsafe { Id::from_index_unchecked(self.index) }.with_generation(self.generation)
     }
 }
 
@@ -2299,6 +2300,14 @@ mod tests {
     }
 
     #[test]
+    fn query_edge_round_trips_largest_index() {
+        let key = key(231, Id::INDEX_LIMIT - 1, 41);
+        let packed = PackedQueryEdge::new(QueryEdge::input(key)).unwrap();
+        assert_eq!(packed.edge().key(), key);
+        assert_eq!(QueryEdge::output(key).key(), key);
+    }
+
+    #[test]
     fn query_origin_packs_edges_that_fit() {
         let input = QueryEdge::input(key(231, 10_842_122, 41));
         let other_input = QueryEdge::input(key(232, 10_842_123, 42));
@@ -2517,8 +2526,7 @@ mod tests {
     }
 
     fn key(ingredient: u32, index: u32, generation: u32) -> DatabaseKeyIndex {
-        // SAFETY: Test inputs are valid `Id` indices.
-        let id = unsafe { Id::from_index(index) }.with_generation(generation);
+        let id = Id::from_index(index).with_generation(generation);
 
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }

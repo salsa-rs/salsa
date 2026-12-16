@@ -735,11 +735,10 @@ const fn state_page_number_and_offset(slot: u32) -> (StatePageNumber, StatePageO
 /// Reconstructs the physical table-slot id used by memo eviction.
 ///
 /// Memo lookup uses only [`Id::index`]; the generation is irrelevant here.
+#[inline]
 const fn slot_id(page_number: StatePageNumber, offset: StatePageOffset) -> Id {
     let id = (page_number.get() << STATE_PAGE_LEN_BITS) | offset.get();
-    // SAFETY: Callers recombine a page number and offset originally produced by
-    // `state_page_number_and_offset` for an existing id.
-    unsafe { Id::from_index(id as u32) }
+    Id::from_index(id as u32)
 }
 
 #[cfg(test)]
