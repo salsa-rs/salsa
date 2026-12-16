@@ -723,7 +723,7 @@ impl fmt::Display for Backtrace {
 
 #[cfg(test)]
 mod tests {
-    use super::QueryEdgeSet;
+    use super::{QueryEdgeSet, should_discard_table};
     use crate::zalsa_local::QueryEdge;
     use crate::{DatabaseKeyIndex, Id, IngredientIndex};
 
@@ -761,17 +761,19 @@ mod tests {
 
     #[test]
     fn a_small_query_after_a_large_one_discards_only_the_index() {
-        let mut set = QueryEdgeSet::default();
-        let ingredient = IngredientIndex::new(0);
-        set.extend(
-            (1..=16_384)
-                .map(|i| QueryEdge::input(DatabaseKeyIndex::new(ingredient, Id::from_bits(i)))),
-        );
-        let capacity = set.edges.capacity();
-        let first = set.drain().next().unwrap();
-        assert_ne!(set.index.capacity(), 0);
+        const LARGE_QUERY_LEN: usize = 16_384;
 
-        set.insert(first);
+        // Start with the buffers a large query leaves after draining. Inserting
+        // all 16K edges just to grow the index takes several minutes under Miri.
+        let mut set = QueryEdgeSet {
+            edges: Vec::with_capacity(LARGE_QUERY_LEN),
+            index: hashbrown::HashTable::with_capacity(LARGE_QUERY_LEN),
+        };
+        assert!(!should_discard_table(LARGE_QUERY_LEN, set.index.capacity()));
+        let capacity = set.edges.capacity();
+
+        let key = DatabaseKeyIndex::new(IngredientIndex::new(0), Id::from_index(0));
+        set.insert(QueryEdge::input(key));
         set.clear();
         assert_eq!(set.index.capacity(), 0);
         assert_eq!(set.edges.capacity(), capacity);
