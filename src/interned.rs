@@ -1283,6 +1283,10 @@ where
     }
 }
 
+// SAFETY: All parts of an interned slot that can change under shared access
+// use interior mutability. Borrowing the slot does not borrow its fields or memos.
+unsafe impl<C: Configuration> crate::table::SharedSlot for Value<C> {}
+
 // SAFETY: `Value<C>` is our private type branded over the unique configuration `C`.
 unsafe impl<C> Slot for Value<C>
 where
