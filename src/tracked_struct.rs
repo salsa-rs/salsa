@@ -564,15 +564,9 @@ where
         fields: C::Fields<'db>,
     ) -> Id {
         let current_revision = zalsa.current_revision();
-        let value = |_| Value {
-            updated_at: OptionalAtomicRevision::new(Some(current_revision)),
-            durability: current_deps.durability,
-            revisions: C::new_revisions(current_deps.changed_at),
 
-            // SAFETY: Guaranteed by `Configuration` and retained only in this tracked value.
-            fields: unsafe { std::mem::transmute::<C::Fields<'db>, C::Fields<'static>>(fields) },
-            memos: MemoTable::default(),
-        };
+        // SAFETY: Guaranteed by `Configuration` and retained only in this tracked value.
+        let fields = unsafe { std::mem::transmute::<C::Fields<'db>, C::Fields<'static>>(fields) };
 
         while let Some(id) = self.free_list.pop() {
             // Increment the ID generation before reusing it, as if we have allocated a new
@@ -589,19 +583,42 @@ where
                 continue;
             };
 
-            // SAFETY: `data_raw` is a live-unaliased pointer
-            let data_raw = unsafe { &mut *Self::data_raw(zalsa.table(), id) };
-            debug_assert!(
-                data_raw.updated_at.load().is_none(),
-                "free list entry for `{id:?}` does not have `None` for `updated_at`"
-            );
+            let data = Self::data_raw(zalsa.table(), id);
 
-            // Overwrite the free-list entry. Use `*foo = ` because the entry
-            // has been previously initialized and we want to free the old contents.
-            *data_raw = value(id);
+            // SAFETY: Deletion cleared the memos and left the slot write-locked.
+            // We have exclusive access to the fields and durability, but readers
+            // can still load `updated_at` and the field revisions atomically.
+            unsafe {
+                let Value {
+                    ref updated_at,
+                    ref mut durability,
+                    ref revisions,
+                    fields: ref mut slot_fields,
+                    memos: _,
+                } = *data;
+                debug_assert!(
+                    updated_at.load().is_none(),
+                    "free list entry for `{id:?}` does not have `None` for `updated_at`"
+                );
+
+                *slot_fields = fields;
+                *durability = current_deps.durability;
+                for i in 0..C::TRACKED_FIELD_INDICES.len() {
+                    revisions[i].store(current_deps.changed_at);
+                }
+
+                updated_at.swap(Some(current_revision));
+            }
             return id;
         }
 
+        let value = |_| Value {
+            updated_at: OptionalAtomicRevision::new(Some(current_revision)),
+            durability: current_deps.durability,
+            revisions: C::new_revisions(current_deps.changed_at),
+            fields,
+            memos: MemoTable::default(),
+        };
         let (id, _) = zalsa_local.allocate::<Value<C>>(zalsa, self.ingredient_index, value);
 
         id
