@@ -47,16 +47,15 @@ pub unsafe trait Slot: Any + Send + Sync {
     /// `current_revision` must be that database's current revision.
     unsafe fn memos(slot: *const Self, current_revision: Revision) -> *const MemoTable;
 
-    /// Access the memo table without validating or locking the slot.
+    /// Return a pointer to the [`MemoTable`] without borrowing the whole slot.
+    ///
+    /// If `slot` permits writes to the memo table, the returned pointer must too.
     ///
     /// # Safety
     ///
     /// `slot` must be initialized and remain alive without reuse or destruction of its memo
     /// storage for the entire lifetime of any references obtained through the returned pointer.
     unsafe fn memos_unchecked(slot: *const Self) -> *const MemoTable;
-
-    /// Mutably access the [`MemoTable`] for this slot.
-    fn memos_mut(&mut self) -> &mut MemoTable;
 }
 
 /// A slot that can be borrowed directly from a shared [`Table`].
@@ -76,17 +75,12 @@ type SlotMemosFn<T> = unsafe fn(*const T, current_revision: Revision) -> *const 
 type SlotMemosUncheckedFnErased = unsafe fn(*const ()) -> *const MemoTable;
 /// [Slot::memos_unchecked]
 type SlotMemosUncheckedFn<T> = unsafe fn(*const T) -> *const MemoTable;
-/// [Slot::memos_mut]
-type SlotMemosMutFnErased = unsafe fn(*mut ()) -> *mut MemoTable;
-/// [Slot::memos_mut]
-type SlotMemosMutFn<T> = fn(&mut T) -> &mut MemoTable;
 
 struct SlotVTable {
     layout: Layout,
     /// [`Slot`] methods
     memos: SlotMemosFnErased,
     memos_unchecked: SlotMemosUncheckedFnErased,
-    memos_mut: SlotMemosMutFnErased,
     /// The type name of what is stored as entries in data.
     type_name: fn() -> &'static str,
     /// A drop impl to call when the own page drops
@@ -104,9 +98,11 @@ impl SlotVTable {
                     let data = unsafe { Box::from_raw(data.cast::<PageData<T>>()) };
                     for i in 0..initialized {
                         let item = data[i].get().cast::<T>();
-                        // SAFETY: The caller is required to provide a valid initialized length.
+                        // SAFETY: The caller provides the initialized length and exclusive
+                        // access to the page and its memo tables during destruction.
                         unsafe {
-                            memo_types.attach_memos_mut((*item).memos_mut()).drop();
+                            let memos = &mut *T::memos_unchecked(item).cast_mut();
+                            memo_types.attach_memos_mut(memos).drop();
                             ptr::drop_in_place(item);
                         }
                     }
@@ -120,10 +116,6 @@ impl SlotVTable {
                     mem::transmute::<SlotMemosUncheckedFn<T>, SlotMemosUncheckedFnErased>(
                         T::memos_unchecked,
                     )
-                },
-                // SAFETY: The signatures are ABI-compatible.
-                memos_mut: unsafe {
-                    mem::transmute::<SlotMemosMutFn<T>, SlotMemosMutFnErased>(T::memos_mut)
                 },
             }
         }
@@ -425,8 +417,10 @@ impl Table {
             .get_mut(page_index)
             .unwrap_or_else(|| panic!("index `{page_index}` is uninitialized"));
         let ingredient = page.ingredient;
-        // SAFETY: We supply a proper slot pointer and the caller is required to pass the `current_revision`.
-        let memos = unsafe { &mut *(page.slot_vtable.memos_mut)(page.get(slot)) };
+        // Borrow only the memos so pointers retained by the interner stay valid.
+        // SAFETY: `Page::get` checks initialization, and we have exclusive
+        // access to the table for the duration of the mutable borrow.
+        let memos = unsafe { &mut *(page.slot_vtable.memos_unchecked)(page.get(slot)).cast_mut() };
         // SAFETY: The `Page` keeps the correct memo types.
         (ingredient, unsafe {
             page.memo_types.attach_memos_mut(memos)
@@ -655,10 +649,6 @@ unsafe impl Slot for DummySlot {
     }
 
     unsafe fn memos_unchecked(_: *const Self) -> *const MemoTable {
-        unreachable!()
-    }
-
-    fn memos_mut(&mut self) -> &mut MemoTable {
         unreachable!()
     }
 }

@@ -496,11 +496,6 @@ where
         // SAFETY: The caller provides an initialized slot and prevents reuse and deletion.
         unsafe { &raw const (*this).memos }
     }
-
-    #[inline(always)]
-    fn memos_mut(&mut self) -> &mut crate::table::memo::MemoTable {
-        &mut self.memos
-    }
 }
 
 #[cfg(feature = "persistence")]
