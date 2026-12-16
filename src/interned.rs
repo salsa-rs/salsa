@@ -184,8 +184,8 @@ where
 
     /// The minimum durability of all inputs consumed by the creator query.
     ///
-    /// Durability determines whether the value is added to the LRU list, but the LRU scan does
-    /// not read it. Keeping this byte outside `LruEntry` lets it occupy padding in the outer value;
+    /// Only low-durability values whose generation can still advance enter the LRU.
+    /// Keeping this byte outside `LruEntry` lets it occupy padding in the outer value;
     /// adding it to the already aligned entry would increase the entry's size.
     /// Writers hold the shard lock. Readers may observe non-reusable durability without the
     /// lock, so it must only be published after initializing the fields and memos and removing
@@ -251,7 +251,7 @@ impl LruEntry {
     }
 }
 
-/// Returns `true` if a value slot with the given durability can be reused when interning.
+/// Returns `true` if the interner configuration and durability allow slot reuse.
 ///
 /// This intentionally remains generic so the compiler specializes the immortal and reusable
 /// configurations instead of branching on `REVISIONS` at runtime.
@@ -268,6 +268,11 @@ fn is_reusable<C: Configuration>(durability: Durability) -> bool {
     // the `last_interned_at` field before validating a given value to ensure that it is not
     // reused after read in the current revision.
     durability == Durability::LOW
+}
+
+/// A slot at its final generation stays in the key map but cannot be reused.
+fn should_link_in_lru<C: Configuration>(id: Id, durability: Durability) -> bool {
+    is_reusable::<C>(durability) && id.next_generation().is_some()
 }
 
 /// Record a dependency on this value if its slot can be reused.
@@ -487,11 +492,10 @@ where
                     })
                 });
 
-                if is_reusable::<C>(durability) {
+                if C::REVISIONS != IMMORTAL && value.lru.link.is_linked() {
                     // Move the value to the front of the LRU list.
                     //
-                    // SAFETY: We hold the lock for the shard containing the value, and `value` is
-                    // a reusable value that was previously interned, so is in the list.
+                    // SAFETY: We hold the owning shard's lock and checked that the entry is linked.
                     unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
 
                     // SAFETY: The value pointer is valid for the lifetime of the database
@@ -522,9 +526,8 @@ where
                 durability = stamp.durability;
 
                 // Remove the value from the LRU before publishing a non-reusable durability.
-                if !is_reusable::<C>(durability) {
-                    // SAFETY: We hold the lock for the shard containing the value, and `value`
-                    // was previously reusable, so is in the list.
+                if !is_reusable::<C>(durability) && value.lru.link.is_linked() {
+                    // SAFETY: We hold the owning shard's lock and checked that the entry is linked.
                     unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
                 }
                 value.durability.store(durability);
@@ -619,7 +622,7 @@ where
 
         shard.key_map.insert_unique(hash, value_key, hasher);
 
-        if is_reusable::<C>(durability) {
+        if should_link_in_lru::<C>(slot.new_id, durability) {
             // Move the value to the front of the LRU list.
             //
             // SAFETY: The value pointer is valid for the lifetime of the database
@@ -721,7 +724,7 @@ where
         id
     }
 
-    /// Inserts a newly interned value into the LRU list and key map.
+    /// Inserts a value into the key map and, if reusable, the LRU.
     ///
     /// # Safety
     ///
@@ -756,7 +759,9 @@ where
         }
 
         let durability = value.durability.load();
-        let reusable = is_reusable::<C>(durability);
+        // SAFETY: We hold the shard lock, which protects the ID.
+        let id = unsafe { *value.lru.id.get() };
+        let reusable = should_link_in_lru::<C>(id, durability);
         let value_key = ValueKey::new(value);
 
         // SAFETY: We hold the lock for the shard containing every value passed to `hasher`.
@@ -790,7 +795,7 @@ where
     unsafe fn find_reusable_slot(
         &self,
         current_revision: Revision,
-        shard: &mut IngredientShard,
+        shard: &IngredientShard,
     ) -> Option<(ReusableSlot, &Value<C>)> {
         /// Finds the least-recently-used stale slot whose generation can be incremented.
         ///
@@ -801,49 +806,27 @@ where
         unsafe fn inner<R: RevisionQueueConfiguration>(
             revision_queue: &RevisionQueue<R>,
             current_revision: Revision,
-            shard: &mut IngredientShard,
+            shard: &IngredientShard,
         ) -> Option<ReusableSlot> {
-            let mut cursor = shard.lru.back_mut();
+            let entry = shard.lru.back().clone_pointer()?;
+            let last_interned_at = entry.last_interned_at.load();
 
-            while let Some(entry) = cursor.as_cursor().clone_pointer() {
-                let entry = UnsafeRef::into_raw(entry);
-
-                // SAFETY: The caller guarantees that `entry` points to a live value in this shard.
-                let entry_ref = unsafe { &*entry };
-                let last_interned_at = entry_ref.last_interned_at.load();
-
-                // The value must not have been read in the current revision to be collected
-                // soundly, but we also do not want to collect values that have been read recently.
-                //
-                // Note that the list is sorted by LRU, so if the tail of the list is not stale, we
-                // will not find any stale slots.
-                if !revision_queue.is_stale(last_interned_at) {
-                    return None;
-                }
-
-                // We should never reuse a value that was accessed in the current revision.
-                assert!(last_interned_at < current_revision);
-
-                // SAFETY: We hold the shard lock, which protects the ID.
-                let old_id = unsafe { *entry_ref.id.get() };
-
-                // Increment the generation of the ID, as if we allocated a new slot.
-                //
-                // If the ID is at its maximum generation, we are forced to leak the slot.
-                if let Some(new_id) = old_id.next_generation() {
-                    return Some(ReusableSlot {
-                        entry,
-                        old_id,
-                        new_id,
-                    });
-                }
-
-                // This slot can never be reused. Remove it and retry with the previous element.
-                cursor.remove().unwrap();
-                cursor = shard.lru.back_mut();
+            // Only reuse the tail once it falls outside the retention window.
+            if !revision_queue.is_stale(last_interned_at) {
+                return None;
             }
 
-            None
+            // We should never reuse a value that was accessed in the current revision.
+            assert!(last_interned_at < current_revision);
+
+            // SAFETY: We hold the shard lock, which protects the ID.
+            let old_id = unsafe { *entry.id.get() };
+            let new_id = old_id.next_generation().expect("exhausted slot in LRU");
+            Some(ReusableSlot {
+                entry: UnsafeRef::into_raw(entry),
+                old_id,
+                new_id,
+            })
         }
 
         // SAFETY: Guaranteed by the caller.
@@ -2030,6 +2013,76 @@ mod tests {
         let capacity = NonZeroUsize::new(N).unwrap();
         assert_eq!(needs_box(capacity), BOXED);
         RevisionQueue::new(capacity)
+    }
+
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn final_generation_stays_in_key_map_but_out_of_lru() {
+        use crate::zalsa::{ErasedJar, HasJar};
+
+        struct Name;
+
+        // SAFETY: The fields are an owned u32 for every database lifetime.
+        unsafe impl Configuration for Name {
+            const LOCATION: crate::ingredient::Location = crate::ingredient::Location {
+                file: file!(),
+                line: line!(),
+            };
+            const DEBUG_NAME: &'static str = "Name";
+            const PERSIST: bool = false;
+            const REVISIONS: NonZeroUsize = NonZeroUsize::MIN;
+            type Revisions = RevisionArray<1, false>;
+            type Fields<'db> = u32;
+            type Struct<'db> = Id;
+        }
+
+        impl HasJar for Name {
+            type Jar = JarImpl<Self>;
+            const KIND: JarKind = JarKind::Struct;
+        }
+
+        fn names(db: &Zalsa) -> &IngredientImpl<Name> {
+            db.lookup_ingredient(db.lookup_jar_by_type::<JarImpl<Name>>())
+                .assert_type()
+        }
+
+        let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![ErasedJar::erase::<Name>()]);
+        let local = ZalsaLocal::new();
+        let query = DatabaseKeyIndex::new(names(&db).ingredient_index(), Id::from_bits(1));
+        let intern = |db: &Zalsa, key: u32, durability: Durability| {
+            let _frame = local.push_query(query);
+            if durability == Durability::LOW {
+                local.report_untracked_read(db.current_revision());
+            }
+            // SAFETY: The ingredient and local state belong to this database.
+            unsafe { names(db).intern_id(db, &local, key) }
+        };
+
+        // Choose two keys in the same shard so they can reuse a slot.
+        let shard = |key: u32| names(&db).shard(FxBuildHasher.hash_one(key));
+        let shard_index = shard(0);
+        let other = (1..).find(|&key| shard(key) == shard_index).unwrap();
+
+        // Start one reuse short of exhaustion.
+        let first = intern(&db, 0, Durability::LOW);
+        {
+            let _guard = names(&db).shards[shard_index].lock();
+            let value = db.table().get::<Value<Name>>(first);
+            // SAFETY: We hold the shard lock, and no other query has used the slot.
+            unsafe { *value.lru.id.get() = first.with_generation(u32::MAX - 1) };
+        }
+
+        db.new_revision();
+        let last = intern(&db, other, Durability::LOW);
+        assert_eq!(last, first.with_generation(u32::MAX));
+        assert!(names(&db).shards[shard_index].lock().lru.is_empty());
+
+        db.new_revision();
+        assert_ne!(intern(&db, 0, Durability::LOW).index(), first.index());
+        assert_eq!(intern(&db, other, Durability::LOW), last);
+
+        // A higher-durability hit in the same revision must not unlink the slot either.
+        assert_eq!(intern(&db, other, Durability::MAX), last);
     }
 
     #[test]
