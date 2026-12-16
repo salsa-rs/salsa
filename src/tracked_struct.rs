@@ -757,9 +757,8 @@ where
 
         let durability = unsafe { &mut (*data_raw).durability };
         if current_deps.durability < *durability {
-            let new_revisions = C::new_revisions(current_deps.changed_at);
             for i in 0..C::TRACKED_FIELD_INDICES.len() {
-                revisions[i].store(new_revisions[i].load());
+                revisions[i].store(current_deps.changed_at);
             }
         }
         *durability = current_deps.durability;
