@@ -1,0 +1,5 @@
+# trybuild compiles fixtures in a separate package that doesn't inherit the
+# check-cfg setting in Cargo.toml. Its rustc invocations pass `--cfg trybuild`.
+# FIXME: Remove this once our MSRV reaches Rust 1.98, which recognizes `qnx`.
+[target.'cfg(trybuild)']
+rustflags = ['--check-cfg=cfg(target_os,values("qnx"))']
