@@ -10,10 +10,8 @@ use crate::zalsa::Zalsa;
 /// the low-order bits pack a [`PageIndex`](`crate::table::PageIndex`) and
 /// [`SlotIndex`](`crate::table::SlotIndex`) within the page.
 ///
-/// The low-order bits of `Id` are a `u32` ranging from `0..Id::MAX_U32`.
-/// The maximum range is smaller than a standard `u32` to leave
-/// room for niches; currently there is only one niche, so that
-/// `Option<Id>` is the same size as an `Id`.
+/// The index is in `0..Id::INDEX_LIMIT` and is stored as `index + 1`.
+/// This leaves zero as a niche so that `Option<Id>` is the same size as an `Id`.
 ///
 /// As an end-user of `Salsa` you will generally not use `Id` directly,
 /// it is wrapped in new types.
@@ -24,27 +22,39 @@ pub struct Id {
 }
 
 impl Id {
-    pub const MAX_U32: u32 = u32::MAX - 0xFF;
-    pub const MAX_USIZE: usize = Self::MAX_U32 as usize;
+    /// Salsa reserves indices at or above this limit for sentinel values.
+    /// For example, rust-analyzer uses them for root syntax contexts.
+    pub const INDEX_LIMIT: u32 = u32::MAX - 0xFF;
 
-    /// Create a `salsa::Id` from a u32 value, without a generation. This
-    /// value should be less than [`Self::MAX_U32`].
+    pub const MAX_U32: u32 = Self::INDEX_LIMIT;
+    pub const MAX_USIZE: usize = Self::INDEX_LIMIT as usize;
+
+    /// Create a `salsa::Id` from a u32 value, without a generation.
     ///
     /// In general, you should not need to create salsa ids yourself,
     /// but it can be useful if you are using the type as a general
     /// purpose "identifier" internally.
     ///
-    /// # Safety
+    /// # Panics
     ///
-    /// The supplied value must be less than [`Self::MAX_U32`].
-    #[doc(hidden)]
+    /// Panics if `index` is at or above [`Self::INDEX_LIMIT`].
     #[track_caller]
     #[inline]
-    pub const unsafe fn from_index(index: u32) -> Self {
-        debug_assert!(index < Self::MAX_U32);
+    pub const fn from_index(index: u32) -> Self {
+        assert!(index < Self::INDEX_LIMIT, "Salsa ID index out of range");
+        // SAFETY: We just checked the index.
+        unsafe { Self::from_index_unchecked(index) }
+    }
+
+    /// # Safety
+    ///
+    /// `index` must be less than [`Self::INDEX_LIMIT`].
+    #[inline]
+    pub(crate) const unsafe fn from_index_unchecked(index: u32) -> Self {
+        debug_assert!(index < Self::INDEX_LIMIT);
 
         Id {
-            // SAFETY: Caller obligation.
+            // SAFETY: The index is below `INDEX_LIMIT`, so adding one cannot wrap to zero.
             index: unsafe { NonZeroU32::new_unchecked(index + 1) },
             generation: 0,
         }
@@ -52,12 +62,12 @@ impl Id {
 
     /// Create a `salsa::Id` from a `u64` value.
     ///
-    /// This should only be used to recreate an `Id` together with `Id::as_u64`.
+    /// This should only be used to recreate an `Id` together with `Id::as_bits`.
     ///
     /// # Safety
     ///
     /// The data bits of the supplied value must represent a valid `Id` returned
-    /// by `Id::as_u64`.
+    /// by `Id::as_bits`.
     #[doc(hidden)]
     #[track_caller]
     #[inline]
@@ -71,20 +81,23 @@ impl Id {
 
     /// Create a `salsa::Id` from a `u64` value.
     ///
-    /// This should only be used to recreate an `Id` together with `Id::as_u64`,
-    /// and may panic if the `Id` is invalid.
+    /// This should only be used to recreate an `Id` together with `Id::as_bits`,
+    /// and panics if the `Id` is invalid.
+    #[track_caller]
     #[inline]
-    #[doc(hidden)]
     pub const fn from_bits(bits: u64) -> Self {
         Self::try_from_bits(bits).expect("attempted to create invalid `Id`")
     }
 
-    /// Returns `None` if the encoded index is zero.
+    /// Returns `None` if the encoded index is zero or greater than [`Self::INDEX_LIMIT`].
     #[inline]
-    pub(crate) const fn try_from_bits(bits: u64) -> Option<Self> {
+    pub const fn try_from_bits(bits: u64) -> Option<Self> {
         let Some(index) = NonZeroU32::new(bits as u32) else {
             return None;
         };
+        if index.get() > Self::INDEX_LIMIT {
+            return None;
+        }
         let generation = (bits >> 32) as u32;
 
         Some(Id { index, generation })
@@ -92,8 +105,8 @@ impl Id {
 
     /// Return a `u64` representation of this `Id`.
     #[inline]
-    pub fn as_bits(self) -> u64 {
-        u64::from(self.index.get()) | (u64::from(self.generation) << 32)
+    pub const fn as_bits(self) -> u64 {
+        self.index.get() as u64 | ((self.generation as u64) << 32)
     }
 
     /// Returns a new `Id` with same index, but the generation incremented by one.
@@ -204,5 +217,39 @@ impl<T: FromId> FromIdWithDb for T {
     #[inline]
     fn from_id(id: Id, _zalsa: &Zalsa) -> Self {
         FromId::from_id(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Id;
+
+    #[test]
+    fn id_encoding_boundaries() {
+        assert_eq!(Id::MAX_U32, 0xffff_ff00);
+        for generation in [0, u32::MAX] {
+            let high = u64::from(generation) << 32;
+            assert_eq!(Id::try_from_bits(high), None);
+            for index in [0, Id::INDEX_LIMIT - 1] {
+                let id = Id::from_index(index).with_generation(generation);
+                assert_eq!(id.as_bits(), high | (u64::from(index) + 1));
+                assert_eq!(Id::try_from_bits(id.as_bits()), Some(id));
+            }
+            for sentinel in Id::INDEX_LIMIT + 1..=u32::MAX {
+                assert_eq!(Id::try_from_bits(high | u64::from(sentinel)), None);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "Salsa ID index out of range")]
+    fn rejects_first_reserved_index() {
+        Id::from_index(Id::INDEX_LIMIT);
+    }
+
+    #[test]
+    #[should_panic(expected = "attempted to create invalid `Id`")]
+    fn rejects_reserved_encoding() {
+        Id::from_bits(u64::from(u32::MAX));
     }
 }

@@ -662,11 +662,13 @@ unsafe impl Slot for DummySlot {
     }
 }
 
+#[inline]
 fn make_id(page: PageIndex, slot: SlotIndex) -> Id {
+    // Check before narrowing and shifting so an exhausted page index cannot wrap.
+    assert!(page.0 < MAX_PAGES, "Salsa page limit exceeded");
     let page = page.0 as u32;
     let slot = slot.0 as u32;
-    // SAFETY: `slot` is guaranteed to be small enough that the resulting Id won't be bigger than `Id::MAX_U32`
-    unsafe { Id::from_index((page << PAGE_LEN_BITS) | slot) }
+    Id::from_index((page << PAGE_LEN_BITS) | slot)
 }
 
 #[inline]
