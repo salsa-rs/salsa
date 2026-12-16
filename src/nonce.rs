@@ -17,23 +17,50 @@ pub struct Nonce<T>(NonZeroU32, PhantomData<T>);
 impl<T> NonceGenerator<T> {
     pub(crate) const fn new() -> Self {
         Self {
-            // start at 1 so we can detect rollover more easily
+            // Zero is reserved for permanent exhaustion.
             value: AtomicU32::new(1),
             phantom: PhantomData,
         }
     }
 
     pub(crate) fn nonce(&self) -> Nonce<T> {
-        let value = self.value.fetch_add(1, Ordering::Relaxed);
-
-        assert!(value != 0, "nonce rolled over");
-
-        Nonce(NonZeroU32::new(value).unwrap(), self.phantom)
+        let mut value = self.value.load(Ordering::Relaxed);
+        loop {
+            // Issuing u32::MAX leaves the counter at zero. Never advance it
+            // again, even if a caller catches the panic or another thread races.
+            let nonce = NonZeroU32::new(value).expect("storage nonces exhausted");
+            match self.value.compare_exchange_weak(
+                value,
+                value.wrapping_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Nonce(nonce, self.phantom),
+                Err(actual) => value = actual,
+            }
+        }
     }
 }
 
 impl<T> Nonce<T> {
     pub(crate) fn into_u32(self) -> NonZeroU32 {
         self.0
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nonce_exhaustion_is_permanent() {
+        let generator = NonceGenerator::<()>::new();
+        generator.value.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(generator.nonce().into_u32().get(), u32::MAX);
+
+        // A panic must not allow the next caller to reuse nonce 1.
+        for _ in 0..2 {
+            assert!(std::panic::catch_unwind(|| generator.nonce()).is_err());
+        }
     }
 }
