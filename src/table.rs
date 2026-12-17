@@ -421,16 +421,22 @@ impl Table {
         })
     }
 
-    pub(crate) fn slots_of<T: Slot>(&self) -> impl Iterator<Item = (Id, &T)> + '_ {
+    /// Visit initialized slots of type `T` without borrowing fields that may be changing.
+    pub(crate) fn raw_slots_of<T: Slot>(&self) -> impl Iterator<Item = (Id, *const T)> + '_ {
         ErasedSlots {
             pages: self.pages.iter(),
             current_page: None,
             slot_type_id: TypeId::of::<T>(),
         }
-        .map(|(id, slot)| {
+        .map(|(id, slot)| (id, slot.cast::<T>().cast_const()))
+    }
+
+    pub(crate) fn slots_of<T: SharedSlot>(&self) -> impl Iterator<Item = (Id, &T)> + '_ {
+        self.raw_slots_of::<T>().map(|(id, slot)| {
             // SAFETY: `ErasedSlots` only visits pages whose `TypeId` matches `T` and only returns
-            // pointers to initialized slots.
-            (id, unsafe { &*slot.cast::<T>() })
+            // pointers to initialized slots. `SharedSlot` permits sharing them for the lifetime
+            // of the table borrow.
+            (id, unsafe { &*slot })
         })
     }
 
