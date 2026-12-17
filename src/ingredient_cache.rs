@@ -19,7 +19,8 @@ mod imp {
         I: Ingredient,
     {
         ingredient_index: AtomicU32,
-        phantom: PhantomData<fn() -> I>,
+        // Cache hits use `assert_type_unchecked`, so `I` must be invariant.
+        phantom: PhantomData<fn(I) -> I>,
     }
 
     impl<I> Default for IngredientCache<I>
@@ -135,7 +136,8 @@ mod imp {
         // This allows us to replace a lock in favor of an atomic load. This works thanks to `Nonce`
         // having a niche, which means the entire type can fit into an `AtomicU64`.
         cached_data: AtomicU64,
-        phantom: PhantomData<fn() -> I>,
+        // Cache hits use `assert_type_unchecked`, so `I` must be invariant.
+        phantom: PhantomData<fn(I) -> I>,
     }
 
     impl<I> Default for IngredientCache<I>
