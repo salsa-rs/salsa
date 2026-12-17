@@ -3,7 +3,7 @@ use std::any::TypeId;
 use crate::memo_ingredient_indices::{IngredientIndices, MemoIngredientMap};
 use crate::table::memo::MemoTableWithTypes;
 use crate::zalsa::Zalsa;
-use crate::{DatabaseKeyIndex, Id, Revision};
+use crate::{DatabaseKeyIndex, Id};
 
 pub trait SalsaStructInDb: Sized {
     type MemoIngredientMap: MemoIngredientMap;
@@ -76,17 +76,8 @@ pub trait SalsaStructInDb: Sized {
     /// available at compile time, while the `IngredientIndex` requires a runtime lookup.
     fn cast(id: Id, type_id: TypeId) -> Option<Self>;
 
-    /// Return the memo table associated with `id`.
-    ///
-    /// # Safety
-    ///
-    /// The parameter `current_revision` must be the current revision of the owner of database
-    /// owning this table.
-    unsafe fn memo_table(
-        zalsa: &Zalsa,
-        id: Id,
-        current_revision: Revision,
-    ) -> MemoTableWithTypes<'_>;
+    /// Return the memo table for `id` in this database's current revision.
+    fn memo_table(zalsa: &Zalsa, id: Id) -> MemoTableWithTypes<'_>;
 }
 
 /// Asserts that no two variants of a supertype enum transitively contain the same concrete
