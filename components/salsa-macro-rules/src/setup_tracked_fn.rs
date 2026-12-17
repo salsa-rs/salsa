@@ -140,15 +140,9 @@ macro_rules! setup_tracked_fn {
                     static $INTERN_CACHE: $zalsa::IngredientCache<$zalsa::interned::IngredientImpl<$Configuration>> =
                         $zalsa::IngredientCache::new();
 
-                    impl $zalsa::function::InternedArgumentsConfiguration for $Configuration {
-                        fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
-                            Self::intern_ingredient_(zalsa)
-                        }
-                    }
-
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
-                    // `intern_ingredient_` uses the cache with the supplied storage.
+                    // `interner` looks up this function's argument interner in the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
@@ -162,8 +156,10 @@ macro_rules! setup_tracked_fn {
                         type Struct<$db_lt> = $SalsaStruct<$db_lt>;
 
                         #[inline]
-                        fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
-                            Self::intern_ingredient_(zalsa)
+                        fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            // SAFETY: `create_ingredients_with_interner` registers the function
+                            // first and its `interned::IngredientImpl<$Configuration>` at offset 1.
+                            unsafe { $INTERN_CACHE.get_or_create::<$fn_name, 1>(zalsa) }
                         }
 
                         $zalsa::macro_if! { $persist =>
@@ -222,19 +218,6 @@ macro_rules! setup_tracked_fn {
                     let ingredient = ingredient.assert_type_mut::<$zalsa::function::IngredientImpl<Self>>();
                     ingredient.get_or_init(|| view);
                     ingredient
-                }
-
-                $zalsa::macro_if! { $needs_interner =>
-                    #[inline]
-                    fn intern_ingredient_<'z>(
-                        zalsa: &'z $zalsa::Zalsa
-                    ) -> &'z $zalsa::interned::IngredientImpl<$Configuration> {
-                        // SAFETY: When an interner is needed, the ingredient at offset 1 in
-                        // `$fn_name` has type `interned::IngredientImpl<$Configuration>`.
-                        unsafe {
-                            $INTERN_CACHE.get_or_create::<$fn_name, 1>(zalsa)
-                        }
-                    }
                 }
             }
 
@@ -311,7 +294,8 @@ macro_rules! setup_tracked_fn {
                 fn id_to_input<$db_lt>(zalsa: &$db_lt $zalsa::Zalsa, key: ::salsa::Id) -> Self::Input<$db_lt> {
                     $zalsa::macro_if! {
                         if $needs_interner {
-                            $Configuration::intern_ingredient_(zalsa).data(zalsa, key).clone()
+                            let interner = <Self as $zalsa::interned::Configuration>::interner(zalsa);
+                            interner.data(zalsa, key).clone()
                         } else {
                             $zalsa::FromIdWithDb::from_id(key, zalsa)
                         }

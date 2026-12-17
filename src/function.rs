@@ -40,7 +40,7 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
-pub use interned_arguments::{InternedArguments, InternedArgumentsConfiguration};
+pub use interned_arguments::InternedArguments;
 
 pub type Memo<C> = memo::Memo<C>;
 

@@ -35,15 +35,15 @@ const DEFAULT_REVISIONS: usize = 1;
 
 /// Trait that defines the key properties of an interned struct.
 ///
-/// Implemented by the `#[salsa::interned]` macro when applied to
-/// a struct.
+/// Implemented for `#[salsa::interned]` structs and for `#[salsa::tracked]`
+/// functions that intern their arguments.
 ///
 /// # Safety
 ///
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
-/// `interner_for` must look up the interner in the supplied storage. Its key
+/// `interner` must look up the interner in the supplied storage. Its key
 /// map retains pointers into that storage's table.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
@@ -65,7 +65,7 @@ pub unsafe trait Configuration: Sized + 'static {
     type Struct<'db>: Copy + FromId + AsId;
 
     /// Look up this type's interner in the supplied database.
-    fn interner_for(zalsa: &Zalsa) -> &IngredientImpl<Self>;
+    fn interner(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields<'_>) -> Option<usize> {
@@ -429,7 +429,7 @@ where
         Key: Lookup<C::Fields<'db>>,
     {
         let (zalsa, zalsa_local) = zalsas.into_parts();
-        let interner = C::interner_for(zalsa);
+        let interner = C::interner(zalsa);
 
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
@@ -1945,7 +1945,7 @@ mod _static_assertions {
         type Fields<'db> = [u8; 1];
         type Struct<'db> = Id;
 
-        fn interner_for(_: &Zalsa) -> &IngredientImpl<Self> {
+        fn interner(_: &Zalsa) -> &IngredientImpl<Self> {
             unreachable!("layout checks never intern values")
         }
 
@@ -2001,7 +2001,7 @@ mod tests {
             type Fields<'db> = u32;
             type Struct<'db> = Id;
 
-            fn interner_for(db: &Zalsa) -> &IngredientImpl<Self> {
+            fn interner(db: &Zalsa) -> &IngredientImpl<Self> {
                 names(db)
             }
         }
