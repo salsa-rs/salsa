@@ -62,6 +62,14 @@ impl Clone for Knobs {
 
 impl Default for Knobs {
     fn default() -> Self {
+        Self::with_will_execute(|_| {})
+    }
+}
+
+impl Knobs {
+    pub fn with_will_execute(
+        callback: impl Fn(salsa::DatabaseKeyIndex) + Send + Sync + 'static,
+    ) -> Self {
         let signal = <Arc<Signal>>::default();
         let signal_on_will_block = Arc::new(AtomicUsize::new(0));
         let signal_on_did_cancel = Arc::new(AtomicUsize::new(0));
@@ -78,6 +86,7 @@ impl Default for Knobs {
                     salsa::EventKind::DidSetCancellationFlag => {
                         signal.signal(signal_on_did_cancel.load(Ordering::Acquire));
                     }
+                    salsa::EventKind::WillExecute { database_key } => callback(database_key),
                     _ => {}
                 }
             }))),
