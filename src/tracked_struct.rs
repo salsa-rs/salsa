@@ -624,7 +624,14 @@ where
         id
     }
 
-    /// Try to write the slot after checking its type and initialization in `data_raw`.
+    /// Update the slot for `id` under a write lock. If the slot was already updated
+    /// or read-locked in this revision, return `Ok(id)` without changing its fields.
+    ///
+    /// # Panics
+    ///
+    /// * If `id` is out of bounds or the slot does not have type `Value<C>`.
+    /// * If the slot is deleted or write-locked.
+    /// * If another thread changes the lock while we acquire it.
     fn update<'db>(
         &'db self,
         zalsa: &'db Zalsa,
@@ -644,11 +651,12 @@ where
         // query and that query can only be running in one thread at a time.
         //
         // We *can* observe `Some(current_revision)` however, which means that this
-        // tracked struct is already updated for this revision in two ways.
+        // tracked struct has already been updated or read-locked in this revision.
         // In that case we should not modify or touch it because there may be
         // `&`-references to its contents floating around.
         //
-        // Observing `Some(current_revision)` can happen in two scenarios:
+        // Observing `Some(current_revision)` can happen in several scenarios:
+        // - a caller borrowed the stored value through `StructEntry::value`
         // - leaks, see tests\preverify-struct-with-leaked-data.rs and tests\preverify-struct-with-leaked-data-2.rs
         // - or the following scenario (FIXME verify this? There is no test that covers this behavior):
         //
@@ -694,9 +702,8 @@ where
                 return Err(fields);
             }
 
-            // Acquire the write-lock. This can only fail if there is a parallel thread
-            // reading from this same `id`, which can only happen if the user has leaked it.
-            // Tsk tsk.
+            // Acquiring the write lock can fail if another thread read-locks this
+            // slot between the load and the swap, e.g. through `StructEntry::value`.
             // SAFETY: `updated_at` is never exclusively borrowed, so borrowing it is sound
             let swapped = unsafe { (*data_raw).updated_at.swap(None) };
             if last_updated_at != swapped {
@@ -881,8 +888,10 @@ where
     /// The caller is responsible for selecting the appropriate element.
     pub fn untracked_field<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
-        // Reusing an ID increments its generation and invalidates dependent queries,
-        // so reading an untracked field does not need to record a dependency.
+
+        // Note that we do not need to add a dependency on the tracked struct
+        // as IDs that are reused increment their generation, invalidating any
+        // dependent queries directly.
         Self::read_lock(zalsa, id).1.fields()
     }
 
@@ -900,6 +909,7 @@ where
             .table()
             .raw_slots_of::<Value<C>>()
             .filter(|&(_, slot)| {
+                // Deleted values remain allocated for reuse with `updated_at == None`.
                 // SAFETY: The slot is initialized. Even during updates and reuse, writers
                 // leave the atomic in place. Only borrow that field until we lock the slot.
                 unsafe { &(*slot).updated_at }.load().is_some()
@@ -1031,8 +1041,9 @@ where
         db: &dyn crate::Database,
     ) -> Option<Vec<crate::database::SlotInfo>> {
         let memory_usage = Self::live_slots(db.zalsa())
-            // SAFETY: The caller grants exclusive access to this ingredient's database
-            // throughout reporting. The slots use its memo types and cannot be reused.
+            // SAFETY: Each value's memos were inserted using this ingredient's
+            // type list. The caller guarantees exclusive database access, so the
+            // initialized slots cannot be updated or reused during reporting.
             .map(|(_, slot)| unsafe { (*slot).memory_usage(&self.memo_table_types) })
             .collect();
 
@@ -1044,6 +1055,8 @@ where
     }
 
     fn should_serialize(&self, zalsa: &Zalsa) -> bool {
+        // Serialization has exclusive database access, so any value that is not
+        // write-locked is live, even if it has not been verified in this revision.
         C::PERSIST && self.entries(zalsa).next().is_some()
     }
 

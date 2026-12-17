@@ -433,8 +433,9 @@ impl Table {
 
     pub(crate) fn slots_of<T: SharedSlot>(&self) -> impl Iterator<Item = (Id, &T)> + '_ {
         self.raw_slots_of::<T>().map(|(id, slot)| {
-            // SAFETY: Only initialized slots of type T are visited. SharedSlot
-            // permits sharing them for the lifetime of the table borrow.
+            // SAFETY: `ErasedSlots` only visits pages whose `TypeId` matches `T` and only returns
+            // pointers to initialized slots. `SharedSlot` permits sharing them for the lifetime
+            // of the table borrow.
             (id, unsafe { &*slot })
         })
     }
