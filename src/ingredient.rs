@@ -6,7 +6,7 @@ use crate::function::{FunctionIngredientRef, VerifyResult};
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::table::Table;
 use crate::table::memo::MemoTableTypes;
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_mut_ptr, transmute_data_ptr};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_ptr};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Id, Revision};
 
@@ -239,25 +239,17 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
 }
 
 impl dyn Ingredient {
-    /// Equivalent to the `downcast` method on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
+    /// Downcast an ingredient, panicking if the registered type differs.
     pub fn assert_type<T: Any>(&self) -> &T {
-        assert_eq!(
-            self.type_id(),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: We know that the underlying data pointer
-        // refers to a value of type T because of the `TypeId` check above.
-        unsafe { transmute_data_ptr(self) }
+        (self as &dyn Any).downcast_ref().unwrap_or_else(|| {
+            panic!(
+                "ingredient `{self:?}` is not of type `{}`",
+                std::any::type_name::<T>()
+            )
+        })
     }
 
-    /// Equivalent to the `downcast` methods on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
+    /// Downcast an ingredient without checking its type.
     ///
     /// # Safety
     ///
@@ -274,20 +266,11 @@ impl dyn Ingredient {
         unsafe { transmute_data_ptr(self) }
     }
 
-    /// Equivalent to the `downcast` method on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
+    /// Downcast an ingredient, panicking if the registered type differs.
     pub fn assert_type_mut<T: Any>(&mut self) -> &mut T {
-        assert_eq!(
-            Any::type_id(self),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: We know that the underlying data pointer
-        // refers to a value of type T because of the `TypeId` check above.
-        unsafe { transmute_data_mut_ptr(self) }
+        (self as &mut dyn Any)
+            .downcast_mut()
+            .unwrap_or_else(|| panic!("ingredient is not of type `{}`", std::any::type_name::<T>()))
     }
 }
 

@@ -575,15 +575,3 @@ pub unsafe fn transmute_data_ptr<T: ?Sized, U>(t: &T) -> &U {
     // SAFETY: the caller must guarantee that `T` is a wide pointer for `U`
     unsafe { &*u }
 }
-
-/// Given a wide pointer `T`, extracts the data pointer (typed as `U`).
-///
-/// # Safety
-///
-/// `U` must be correct type for the data pointer.
-pub(crate) unsafe fn transmute_data_mut_ptr<T: ?Sized, U>(t: &mut T) -> &mut U {
-    let t: *mut T = t;
-    let u: *mut U = t as *mut U;
-    // SAFETY: the caller must guarantee that `T` is a wide pointer for `U`
-    unsafe { &mut *u }
-}
