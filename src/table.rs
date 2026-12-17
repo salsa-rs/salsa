@@ -2,7 +2,7 @@ use std::alloc::Layout;
 use std::any::{Any, TypeId};
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
-use std::mem::{self, MaybeUninit};
+use std::mem::MaybeUninit;
 use std::ptr::{self, NonNull};
 use std::slice;
 
@@ -67,20 +67,12 @@ pub unsafe trait Slot: Any + Send + Sync {
 /// use interior mutability.
 pub(crate) unsafe trait SharedSlot: Slot {}
 
-/// [Slot::memos]
-type SlotMemosFnErased = unsafe fn(*const (), current_revision: Revision) -> *const MemoTable;
-/// [Slot::memos]
-type SlotMemosFn<T> = unsafe fn(*const T, current_revision: Revision) -> *const MemoTable;
-/// [Slot::memos_unchecked]
-type SlotMemosUncheckedFnErased = unsafe fn(*const ()) -> *const MemoTable;
-/// [Slot::memos_unchecked]
-type SlotMemosUncheckedFn<T> = unsafe fn(*const T) -> *const MemoTable;
-
 struct SlotVTable {
     layout: Layout,
-    /// [`Slot`] methods
-    memos: SlotMemosFnErased,
-    memos_unchecked: SlotMemosUncheckedFnErased,
+    /// Caller supplies an initialized slot of the page's type and its current revision.
+    memos: unsafe fn(*const (), Revision) -> *const MemoTable,
+    /// Caller also prevents reuse for the lifetime of the returned memo references.
+    memos_unchecked: unsafe fn(*const ()) -> *const MemoTable,
     /// The type name of what is stored as entries in data.
     type_name: fn() -> &'static str,
     /// A drop impl to call when the own page drops
@@ -109,14 +101,11 @@ impl SlotVTable {
                 },
                 layout: Layout::new::<T>(),
                 type_name: std::any::type_name::<T>,
-                // SAFETY: The signatures are ABI-compatible.
-                memos: unsafe { mem::transmute::<SlotMemosFn<T>, SlotMemosFnErased>(T::memos) },
-                // SAFETY: The signatures are ABI-compatible.
-                memos_unchecked: unsafe {
-                    mem::transmute::<SlotMemosUncheckedFn<T>, SlotMemosUncheckedFnErased>(
-                        T::memos_unchecked,
-                    )
-                },
+                // SAFETY: The page installs these callbacks for slots of type T.
+                // The caller supplies an initialized slot and its current revision.
+                memos: |slot, revision| unsafe { T::memos(slot.cast(), revision) },
+                // SAFETY: The caller keeps the initialized slot alive without reuse.
+                memos_unchecked: |slot| unsafe { T::memos_unchecked(slot.cast()) },
             }
         }
     }
