@@ -461,6 +461,11 @@ where
     /// * `None` means a writer has claimed the slot or the slot has been deleted.
     updated_at: OptionalAtomicRevision,
 
+    /// The ID of this slot with its current generation. Identity changes bump the
+    /// generation in place, so a creator that was cancelled after the update may
+    /// retry with an older ID. Only written while holding the write lock.
+    id: Id,
+
     /// The durability minimum durability of all inputs consumed
     /// by the creator query prior to creating this tracked struct.
     /// If any of those inputs changes, then the creator query may
@@ -591,6 +596,7 @@ where
             unsafe {
                 let Value {
                     ref updated_at,
+                    id: ref mut slot_id,
                     ref mut durability,
                     ref revisions,
                     fields: ref mut slot_fields,
@@ -602,6 +608,7 @@ where
                 );
 
                 *slot_fields = fields;
+                *slot_id = id;
                 *durability = current_deps.durability;
                 for i in 0..C::TRACKED_FIELD_INDICES.len() {
                     revisions[i].store(current_deps.changed_at);
@@ -615,7 +622,8 @@ where
         // `new_revisions` can allocate another tracked struct. Run it before
         // the page selects a slot so the nested allocation cannot take it.
         let revisions = C::new_revisions(current_deps.changed_at);
-        let value = |_| Value {
+        let value = |id| Value {
+            id,
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
             durability: current_deps.durability,
             revisions,
@@ -691,8 +699,12 @@ where
             );
 
             // The value is already read-locked, but we can reuse it safely as per above.
+            // An earlier attempt in this revision may have changed the identity
+            // (and generation) before it was cancelled, so return the slot's current ID.
             if last_updated_at == Some(zalsa.current_revision()) {
-                return Ok(id);
+                // SAFETY: `updated_at` is `Some(current_revision)`, so no writer holds the
+                // slot and `id` is only written under the write lock.
+                return Ok(unsafe { (*data_raw).id });
             }
 
             // Updating the fields may make it necessary to increment the generation of the ID. In
@@ -753,6 +765,8 @@ where
             id = id
                 .next_generation()
                 .expect("already verified that generation is not maximum");
+            // SAFETY: We hold the slot's write lock.
+            unsafe { (*data_raw).id = id };
         }
 
         let durability = unsafe { &mut (*data_raw).durability };
@@ -1387,6 +1401,7 @@ mod persistence {
                 durability,
                 updated_at,
                 revisions,
+                id: _,
                 fields: _,
                 memos: _,
             } = self;
@@ -1457,6 +1472,7 @@ mod persistence {
                 let (page_idx, _) = crate::table::split_id(id);
 
                 let value = Value::<C> {
+                    id,
                     updated_at: value.updated_at,
                     durability: value.durability,
                     revisions: value.revisions,

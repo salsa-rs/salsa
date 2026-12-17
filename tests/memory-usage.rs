@@ -190,7 +190,7 @@ fn test() {
             IngredientInfo {
                 debug_name: "MyTracked",
                 count: 4,
-                size_of_metadata: 96,
+                size_of_metadata: 128,
                 size_of_fields: 96,
                 heap_size_of_fields: Some(
                     300,
