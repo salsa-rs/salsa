@@ -7,7 +7,7 @@ use crate::memo_ingredient_indices::{IngredientIndices, MemoIngredientSingletonI
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::memo::MemoTableWithTypes;
 use crate::zalsa::Zalsa;
-use crate::{DatabaseKeyIndex, Id, Revision};
+use crate::{DatabaseKeyIndex, Id};
 
 /// Access the argument interner created by a tracked function's jar.
 pub trait InternedArgumentsConfiguration: interned::Configuration {
@@ -60,17 +60,7 @@ impl<C: InternedArgumentsConfiguration> SalsaStructInDb for InternedArguments<'_
     }
 
     #[inline]
-    unsafe fn memo_table(
-        zalsa: &Zalsa,
-        id: Id,
-        current_revision: Revision,
-    ) -> MemoTableWithTypes<'_> {
-        // SAFETY: The caller supplies the current revision. The query's own
-        // configuration selects the matching interned argument table.
-        unsafe {
-            zalsa
-                .table()
-                .memos::<interned::Value<C>>(id, current_revision)
-        }
+    fn memo_table(zalsa: &Zalsa, id: Id) -> MemoTableWithTypes<'_> {
+        zalsa.memos::<interned::Value<C>>(id)
     }
 }

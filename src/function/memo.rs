@@ -7,6 +7,7 @@ use crate::cycle::{CycleHeads, empty_cycle_heads};
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
+use crate::salsa_struct::SalsaStructInDb;
 use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
@@ -33,14 +34,11 @@ impl<C: Configuration> IngredientImpl<C> {
         id: Id,
         memo_ingredient_index: MemoIngredientIndex,
     ) -> MemoSlot<'db> {
+        let memo_table = C::SalsaStruct::memo_table(zalsa, id);
+
         // SAFETY: The table stores 'static memos (to support `Any`), but the memos remain valid
         // for `'db` because dropping them is delayed until the end of the revision.
-        unsafe {
-            MemoSlot::new(
-                zalsa.memo_table_for::<C::SalsaStruct<'_>>(id),
-                memo_ingredient_index,
-            )
-        }
+        unsafe { MemoSlot::new(memo_table, memo_ingredient_index) }
     }
 
     /// Returns the cached memo for `input`, relying on the caller to prevent
@@ -498,7 +496,7 @@ mod _memory_usage {
     use crate::plumbing::{self, IngredientIndices, MemoIngredientSingletonIndex, SalsaStructInDb};
     use crate::table::memo::MemoTableWithTypes;
     use crate::zalsa::Zalsa;
-    use crate::{Database, Id, Revision};
+    use crate::{Database, Id};
 
     use std::any::TypeId;
     use std::num::NonZeroUsize;
@@ -532,7 +530,7 @@ mod _memory_usage {
             unimplemented!()
         }
 
-        unsafe fn memo_table(_: &Zalsa, _: Id, _: Revision) -> MemoTableWithTypes<'_> {
+        fn memo_table(_: &Zalsa, _: Id) -> MemoTableWithTypes<'_> {
             unimplemented!()
         }
 

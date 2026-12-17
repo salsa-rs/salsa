@@ -17,7 +17,7 @@ use crate::memo_ingredient_indices::{IngredientIndices, NewMemoIngredientIndices
 use crate::plumbing::{self, MemoIngredientMap};
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
-use crate::table::memo::{MemoEntryType, MemoSlot, MemoTableTypes};
+use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::QueryEdge;
@@ -395,9 +395,8 @@ where
             tracked_struct_ids.shrink_to_fit();
         }
 
-        let (memo, old_value) = zalsa
-            .memo_table_for::<C::SalsaStruct<'_>>(id)
-            .insert(memo_ingredient_index, Box::new(memo));
+        let memo_table = C::SalsaStruct::memo_table(zalsa, id);
+        let (memo, old_value) = memo_table.insert(memo_ingredient_index, Box::new(memo));
 
         if let Some(old_value) = old_value {
             // In case there is a reference to the old memo out there, we have to store it
@@ -433,16 +432,8 @@ where
     }
 
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
-        // SAFETY: `self` is borrowed for `'db`, so `deleted_entries` retains every allocation
-        // observed in this slot for that lifetime.
-        let memo_slot = unsafe {
-            MemoSlot::new(
-                zalsa.memo_table_for::<C::SalsaStruct<'_>>(input),
-                self.memo_ingredient_index(zalsa, input),
-            )
-        };
-
-        memo_slot.get_erased()
+        let index = self.memo_ingredient_index(zalsa, input);
+        self.memo_slot(zalsa, input, index).get_erased()
     }
 
     fn sync_table(&self) -> &SyncTable {
