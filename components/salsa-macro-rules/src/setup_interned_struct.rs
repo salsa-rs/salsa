@@ -159,11 +159,6 @@ macro_rules! setup_interned_struct {
             // retained after erasing the database lifetime.
             // `ingredient` uses the cache with the supplied storage.
             unsafe impl $zalsa::interned::Configuration for $StructWithStatic {
-                #[inline]
-                fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    Self::ingredient(zalsa)
-                }
-
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
@@ -183,6 +178,11 @@ macro_rules! setup_interned_struct {
 
                 type Fields<'a> = $StructDataIdent<'a>;
                 type Struct<'db> = $Struct< $($db_lt_arg)? >;
+
+                #[inline]
+                fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    Self::ingredient(zalsa)
+                }
 
                 $(
                     fn heap_size(value: &Self::Fields<'_>) -> Option<usize> {
@@ -305,9 +305,7 @@ macro_rules! setup_interned_struct {
                     )*
                 {
                     let key = StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default());
-                    $zalsa_struct::IngredientImpl::<$Configuration>::intern(
-                        $zalsa_struct::Interning::new(db), key,
-                    )
+                    $zalsa_struct::IngredientImpl::<$Configuration>::intern(db.zalsas(), key)
                 }
 
                 $(

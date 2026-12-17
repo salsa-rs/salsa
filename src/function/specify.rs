@@ -21,7 +21,7 @@ where
     where
         C::Input<'db>: TrackedStructInDb,
     {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let (zalsa, zalsa_local) = db.zalsas().into_parts();
 
         // `specify` only works if the key is a tracked struct created in the current query.
         //

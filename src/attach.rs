@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, interned::Interning, zalsa_local::ZalsaLocal};
+use crate::{Database, zalsa::Zalsas, zalsa_local::ZalsaLocal};
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -148,12 +148,12 @@ where
 #[inline]
 pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    op: impl FnOnce(Interning<'db>) -> R,
+    op: impl FnOnce(Zalsas<'db>) -> R,
 ) -> R {
-    let storage = Interning::new(db);
-    let (_, local) = storage.zalsas();
+    let zalsas = db.zalsas();
+    let (_, local) = zalsas.into_parts();
     let _guard = ATTACHED.with(|a| a.attach(db, local));
-    op(storage)
+    op(zalsas)
 }
 
 /// Attach the database to the current thread and execute `op`.

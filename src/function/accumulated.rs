@@ -16,7 +16,7 @@ where
     where
         A: accumulator::Accumulator,
     {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let (zalsa, zalsa_local) = db.zalsas().into_parts();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
         // so we report any read of them as an untracked read.
@@ -111,7 +111,7 @@ where
         db: &'db C::DbView,
         key: Id,
     ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let (zalsa, zalsa_local) = db.zalsas().into_parts();
         let (memo, _) = self.refresh_memo(db, zalsa, zalsa_local, key);
         (
             memo.header.revisions.accumulated(),

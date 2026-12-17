@@ -14,13 +14,32 @@ use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Database, Durability, Id, Revision};
 
+/// Shared and local state borrowed from the same database handle.
+///
+/// Only [`ZalsaDatabase::zalsas`] constructs this pair. Keeping the fields
+/// private prevents callers from mixing references from different handles.
+#[derive(Clone, Copy)]
+pub struct Zalsas<'db> {
+    zalsa: &'db Zalsa,
+    local: &'db ZalsaLocal,
+}
+
+impl<'db> Zalsas<'db> {
+    #[inline]
+    pub fn into_parts(self) -> (&'db Zalsa, &'db ZalsaLocal) {
+        (self.zalsa, self.local)
+    }
+}
+
 /// Internal plumbing trait.
 ///
 /// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
-/// is attached to a database struct. it Contains methods that give access
+/// is attached to a database struct. It contains methods that give access
 /// to the internal data from the `storage` field.
 ///
 /// # Safety
+///
+/// All accessors must return state from the same storage field owned by `self`.
 ///
 /// The system assumes this is implemented by a salsa procedural macro
 /// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
@@ -30,8 +49,11 @@ pub unsafe trait ZalsaDatabase: Any {
     /// Plumbing method: access both zalsa and zalsa-local at once.
     /// More efficient if you need both as it does only a single vtable dispatch.
     #[doc(hidden)]
-    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
-        (self.zalsa(), self.zalsa_local())
+    fn zalsas(&self) -> Zalsas<'_> {
+        Zalsas {
+            zalsa: self.zalsa(),
+            local: self.zalsa_local(),
+        }
     }
 
     /// Plumbing method: Access the internal salsa methods.

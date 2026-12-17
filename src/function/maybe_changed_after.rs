@@ -89,7 +89,7 @@ where
         id: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let (zalsa, zalsa_local) = db.zalsas().into_parts();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
         zalsa.unwind_if_revision_cancelled(zalsa_local);
 

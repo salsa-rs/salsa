@@ -150,12 +150,6 @@ macro_rules! setup_tracked_fn {
                     // can be retained after erasing the database lifetime.
                     // `intern_ingredient_` uses the cache with the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
-                        #[inline]
-                        fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
-                            Self::intern_ingredient_(zalsa)
-                        }
-
-                        type Revisions = $zalsa::interned::DefaultRevisions;
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
                             line: line!(),
@@ -163,9 +157,14 @@ macro_rules! setup_tracked_fn {
                         const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::",)? stringify!($fn_name), "::interned_arguments");
                         const PERSIST: bool = $persist;
 
+                        type Revisions = $zalsa::interned::DefaultRevisions;
                         type Fields<$db_lt> = ($($interned_input_ty),*);
-
                         type Struct<$db_lt> = $SalsaStruct<$db_lt>;
+
+                        #[inline]
+                        fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            Self::intern_ingredient_(zalsa)
+                        }
 
                         $zalsa::macro_if! { $persist =>
                             fn serialize<S: $zalsa::serde::Serializer>(
@@ -369,7 +368,7 @@ macro_rules! setup_tracked_fn {
                             if $needs_interner {{
                                 let inputs = ($($input_id),*);
                                 $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(
-                                    $zalsa::interned::Interning::new($db), inputs,
+                                    $db.zalsas(), inputs,
                                 )
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
@@ -414,13 +413,13 @@ macro_rules! setup_tracked_fn {
                     $db: &$db_lt dyn $Db,
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-                    $zalsa::attach_query($db, |storage| {
-                        let (zalsa, zalsa_local) = storage.zalsas();
+                    $zalsa::attach_query($db, |zalsas| {
+                        let (zalsa, zalsa_local) = zalsas.into_parts();
                         let result = $zalsa::macro_if! {
                             if $needs_interner {
                                 {
                                     let inputs = ($($input_id),*);
-                                    let key = $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(storage, inputs);
+                                    let key = $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(zalsas, inputs);
                                     $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
                                 }
                             } else {
