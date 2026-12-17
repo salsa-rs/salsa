@@ -157,7 +157,13 @@ macro_rules! setup_interned_struct {
 
             // SAFETY: The generated assertions above prove every field can be
             // retained after erasing the database lifetime.
+            // `ingredient` uses the cache with the supplied storage.
             unsafe impl $zalsa::interned::Configuration for $StructWithStatic {
+                #[inline]
+                fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    Self::ingredient(zalsa)
+                }
+
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
@@ -298,11 +304,10 @@ macro_rules! setup_interned_struct {
                         $field_ty: $zalsa::HashEqLike<$indexed_ty>,
                     )*
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    let interner = $Configuration::ingredient(zalsa);
                     let key = StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default());
-                    // SAFETY: The interner and both storage references come from `db`.
-                    unsafe { interner.intern(zalsa, zalsa_local, key) }
+                    $zalsa_struct::IngredientImpl::<$Configuration>::intern(
+                        $zalsa_struct::Interning::new(db), key,
+                    )
                 }
 
                 $(

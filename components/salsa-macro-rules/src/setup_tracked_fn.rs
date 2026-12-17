@@ -148,7 +148,13 @@ macro_rules! setup_tracked_fn {
 
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
+                    // `intern_ingredient_` uses the cache with the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
+                        #[inline]
+                        fn interner_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            Self::intern_ingredient_(zalsa)
+                        }
+
                         type Revisions = $zalsa::interned::DefaultRevisions;
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
@@ -361,11 +367,10 @@ macro_rules! setup_tracked_fn {
                         use ::salsa::plumbing as $zalsa;
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
-                                let (zalsa, zalsa_local) = $db.zalsas();
-                                let interner = $Configuration::intern_ingredient_(zalsa);
                                 let inputs = ($($input_id),*);
-                                // SAFETY: The interner and both storage references come from the same database.
-                                unsafe { interner.intern_id(zalsa, zalsa_local, inputs) }
+                                $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(
+                                    $zalsa::interned::Interning::new($db), inputs,
+                                )
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
@@ -409,14 +414,13 @@ macro_rules! setup_tracked_fn {
                     $db: &$db_lt dyn $Db,
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-                    $zalsa::attach_query($db, |zalsa, zalsa_local| {
+                    $zalsa::attach_query($db, |storage| {
+                        let (zalsa, zalsa_local) = storage.zalsas();
                         let result = $zalsa::macro_if! {
                             if $needs_interner {
                                 {
-                                    let interner = $Configuration::intern_ingredient_(zalsa);
                                     let inputs = ($($input_id),*);
-                                    // SAFETY: `attach_query` supplied both references and we looked up the interner in that storage.
-                                    let key = unsafe { interner.intern_id(zalsa, zalsa_local, inputs) };
+                                    let key = $zalsa::interned::IngredientImpl::<$Configuration>::intern_id(storage, inputs);
                                     $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
                                 }
                             } else {

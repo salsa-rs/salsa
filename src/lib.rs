@@ -409,8 +409,8 @@ pub mod plumbing {
 
     pub mod interned {
         pub use crate::interned::{
-            Configuration, DefaultRevisions, IngredientImpl, JarImpl, RevisionArray, Value,
-            history_len, needs_box,
+            Configuration, DefaultRevisions, IngredientImpl, Interning, JarImpl, RevisionArray,
+            Value, history_len, needs_box,
         };
     }
 
