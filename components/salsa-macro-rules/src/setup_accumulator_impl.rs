@@ -46,7 +46,7 @@ macro_rules! setup_accumulator_impl {
                 where
                     Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas().into_parts();
+                    let (zalsa, zalsa_local) = db.zalsas().into_tuple();
                     $ingredient(zalsa).push(zalsa_local, self);
                 }
             }

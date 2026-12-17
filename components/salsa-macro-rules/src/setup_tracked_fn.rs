@@ -398,7 +398,7 @@ macro_rules! setup_tracked_fn {
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
                     $zalsa::attach_query($db, |zalsas| {
-                        let (zalsa, zalsa_local) = zalsas.into_parts();
+                        let (zalsa, zalsa_local) = zalsas.into_tuple();
                         let result = $zalsa::macro_if! {
                             if $needs_interner {
                                 {

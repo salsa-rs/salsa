@@ -428,7 +428,7 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        let (zalsa, zalsa_local) = zalsas.into_parts();
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let interner = C::interner(zalsa);
 
         // Record the current revision as active.
@@ -633,7 +633,7 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        let (zalsa, zalsa_local) = zalsas.into_parts();
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let current_revision = zalsa.current_revision();
 
         // Record the durability of the current query on the interned value.
@@ -2021,7 +2021,7 @@ mod tests {
         let query = DatabaseKeyIndex::new(names(db.zalsa()).ingredient_index(), Id::from_bits(1));
         let intern = |db: &crate::DatabaseImpl, key: u32, durability: Durability| {
             let zalsas = db.zalsas();
-            let (zalsa, local) = zalsas.into_parts();
+            let (zalsa, local) = zalsas.into_tuple();
             let _frame = local.push_query(query);
             if durability == Durability::LOW {
                 local.report_untracked_read(zalsa.current_revision());

@@ -26,7 +26,7 @@ pub struct Zalsas<'db> {
 
 impl<'db> Zalsas<'db> {
     #[inline]
-    pub fn into_parts(self) -> (&'db Zalsa, &'db ZalsaLocal) {
+    pub fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
         (self.zalsa, self.local)
     }
 }
