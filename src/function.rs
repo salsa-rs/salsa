@@ -4,7 +4,6 @@ pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner,
 
 use std::any::Any;
 use std::fmt;
-use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
@@ -396,14 +395,11 @@ where
             tracked_struct_ids.shrink_to_fit();
         }
 
-        // We convert to a `NonNull` here as soon as possible because we are going to alias
-        // into the `Box`, which is a `noalias` type.
-        // FIXME: Use `Box::into_non_null` once stable
-        let memo = NonNull::from(Box::leak(Box::new(memo)));
+        let (memo, old_value) = zalsa
+            .memo_table_for::<C::SalsaStruct<'_>>(id)
+            .insert(memo_ingredient_index, Box::new(memo));
 
-        if let Some(old_value) =
-            self.insert_memo_into_table_for(zalsa, id, memo, memo_ingredient_index)
-        {
+        if let Some(old_value) = old_value {
             // In case there is a reference to the old memo out there, we have to store it
             // in the deleted entries. This will get cleared when a new revision starts.
             //
@@ -816,8 +812,6 @@ mod persistence {
     use serde::de;
     use serde::ser::SerializeMap;
 
-    use std::ptr::NonNull;
-
     pub struct SerializeIngredient<'db, C>
     where
         C: Configuration,
@@ -1017,11 +1011,12 @@ mod persistence {
                 // before its memos, but its saved revision may differ from the current runtime.
                 let memo_table = unsafe { table.dyn_memos_unchecked(id) };
 
-                memo_table.insert(
-                    memo_ingredient_index,
-                    // FIXME: Use `Box::into_non_null` once stable.
-                    NonNull::from(Box::leak(Box::new(memo))),
-                );
+                let (_, previous) = memo_table.insert(memo_ingredient_index, Box::new(memo));
+                if let Some(previous) = previous {
+                    // SAFETY: Insertion transferred ownership of the previous allocation
+                    // and exclusive table access rules out surviving readers.
+                    unsafe { drop(Box::from_raw(previous.as_ptr())) };
+                }
             }
 
             Ok(())
