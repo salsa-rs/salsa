@@ -223,12 +223,10 @@ impl LruEntry {
     /// Returns a pointer to `value.lru` with provenance derived from `value`.
     #[inline]
     fn ptr_from_value<C: Configuration>(value: &Value<C>) -> *const Self {
-        let value = std::ptr::from_ref(value).cast::<u8>();
-
-        // SAFETY: `lru` is a field within `value`, so adding its offset is in bounds. Starting from
-        // `value`, rather than `value.lru`, gives the result provenance that permits
-        // `value_from_ptr` to subtract the offset again.
-        unsafe { value.add(std::mem::offset_of!(Value<C>, lru)).cast() }
+        // Retain the enclosing value's provenance for `value_from_ptr`.
+        std::ptr::from_ref(value)
+            .wrapping_byte_add(std::mem::offset_of!(Value<C>, lru))
+            .cast()
     }
 
     /// Recovers a value from its LRU entry.
@@ -493,18 +491,16 @@ where
                 });
 
                 if C::REVISIONS != IMMORTAL && value.lru.link.is_linked() {
-                    // Move the value to the front of the LRU list.
-                    //
-                    // SAFETY: We hold the owning shard's lock and checked that the entry is linked.
-                    unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
-
-                    // SAFETY: The value pointer is valid for the lifetime of the database
-                    // and never accessed mutably directly.
-                    unsafe {
+                    // SAFETY: The owning shard is locked and the entry is linked. Keep
+                    // the enclosing value's provenance when recovering the list pointer.
+                    let entry = unsafe {
                         shard
                             .lru
-                            .push_front(UnsafeRef::from_raw(LruEntry::ptr_from_value(value)))
-                    };
+                            .cursor_mut_from_ptr(LruEntry::ptr_from_value(value))
+                    }
+                    .remove()
+                    .expect("linked LRU entry");
+                    shard.lru.push_front(entry);
                 }
             }
 
@@ -608,8 +604,9 @@ where
 
         // If the old key's hash changed and the lookup above panics, a later cache hit
         // still needs the value to be linked in the LRU.
-        // SAFETY: We hold the shard lock and `value` is currently in the LRU.
-        unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
+        // We selected the tail and have held the shard lock ever since.
+        let entry = shard.lru.pop_back().expect("stale slot must be in the LRU");
+        debug_assert!(std::ptr::eq(&*entry, &value.lru));
 
         // Replace the fields without dropping the previous value until the slot is consistent.
         //
@@ -623,15 +620,7 @@ where
         shard.key_map.insert_unique(hash, value_key, hasher);
 
         if should_link_in_lru::<C>(slot.new_id, durability) {
-            // Move the value to the front of the LRU list.
-            //
-            // SAFETY: The value pointer is valid for the lifetime of the database
-            // and is never accessed mutably directly.
-            unsafe {
-                shard
-                    .lru
-                    .push_front(UnsafeRef::from_raw(LruEntry::ptr_from_value(value)))
-            };
+            shard.lru.push_front(entry);
         }
 
         // Either atomic can allow a reader to access the slot without locking. Publish only
