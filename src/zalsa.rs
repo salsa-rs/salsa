@@ -7,7 +7,6 @@ use rustc_hash::FxHashMap;
 
 use crate::hash::TypeIdHasher;
 use crate::ingredient::{Ingredient, Jar};
-use crate::plumbing::SalsaStructInDb;
 use crate::runtime::Runtime;
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes};
 use crate::table::{Slot, Table};
@@ -270,11 +269,6 @@ impl Zalsa {
         // SAFETY: The table and revision come from the same runtime. Advancing
         // the revision requires exclusive access to `self`.
         unsafe { self.table().dyn_memos(id, self.current_revision()) }
-    }
-
-    /// Returns the [`MemoTable`][] for the salsa struct with the given id
-    pub(crate) fn memo_table_for<T: SalsaStructInDb>(&self, id: Id) -> MemoTableWithTypes<'_> {
-        T::memo_table(self, id)
     }
 
     /// Returns the ingredient at the given index, or panics if it is out-of-bounds.
