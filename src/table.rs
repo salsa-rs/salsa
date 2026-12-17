@@ -12,7 +12,6 @@ use rustc_hash::FxHashMap;
 use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes, MemoTableWithTypesMut};
-use crate::zalsa::Zalsa;
 use crate::{Id, IngredientIndex, Revision};
 
 pub(crate) mod memo;
@@ -333,37 +332,58 @@ impl Table {
             MemoTableTypes::default(),
         )))
     }
-}
 
-impl Zalsa {
-    /// Borrow the concrete slot's memo table in this database's current revision.
+    /// Get the memo table associated with `id` for the concrete type `T`.
+    ///
+    /// # Safety
+    ///
+    /// The database owning this table must stay at `current_revision` for the
+    /// lifetime of the returned borrow.
+    ///
+    /// # Panics
+    ///
+    /// If `page` is out of bounds or the type `T` is incorrect.
     #[inline]
-    pub fn memos<T: Slot>(&self, id: Id) -> MemoTableWithTypes<'_> {
+    pub(crate) unsafe fn memos<T: Slot>(
+        &self,
+        id: Id,
+        current_revision: Revision,
+    ) -> MemoTableWithTypes<'_> {
         let (page, slot) = split_id(id);
-        let page = self.table().page::<T>(page);
+        let page = self.page::<T>(page);
         let slot = page.get_raw(slot);
 
-        // SAFETY: The page checks the type and initialization. The same database
-        // borrow supplies the slot and its revision and keeps the revision current.
-        let memos = unsafe { &*T::memos(slot, self.current_revision()) };
+        // SAFETY: The page type and bounds checks give us an initialized slot of
+        // type `T`. The caller supplies the current revision for this table.
+        let memos = unsafe { &*T::memos(slot, current_revision) };
 
-        // SAFETY: The page owns the type list for this slot.
+        // SAFETY: The `Page` keeps the correct memo types.
         unsafe { page.0.memo_types.attach_memos(memos) }
     }
 
-    /// Borrow a supertype's memo table using the concrete type stored in the page.
-    pub fn dyn_memos(&self, id: Id) -> MemoTableWithTypes<'_> {
+    /// Get the memo table associated with `id`.
+    ///
+    /// Unlike `Table::memos`, this does not require a concrete type, and instead uses dynamic
+    /// dispatch.
+    ///
+    /// # Safety
+    ///
+    /// The database owning this table must stay at `current_revision` for the
+    /// lifetime of the returned borrow.
+    pub(crate) unsafe fn dyn_memos(
+        &self,
+        id: Id,
+        current_revision: Revision,
+    ) -> MemoTableWithTypes<'_> {
         let (page, slot) = split_id(id);
-        let page = &self.table().pages[page.0];
+        let page = &self.pages[page.0];
         // SAFETY: The page checks initialization and supplies the matching vtable.
-        // This database borrow supplies and pins the current revision.
-        let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), self.current_revision()) };
-        // SAFETY: The page owns the type list for this slot.
+        // The caller supplies the current revision for this table.
+        let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), current_revision) };
+        // SAFETY: The `Page` keeps the correct memo types.
         unsafe { page.memo_types.attach_memos(memos) }
     }
-}
 
-impl Table {
     /// Get the memo table without validating or locking its slot.
     ///
     /// # Safety
