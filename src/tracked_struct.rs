@@ -655,8 +655,7 @@ where
         // In that case we should not modify or touch it because there may be
         // `&`-references to its contents floating around.
         //
-        // Observing `Some(current_revision)` can happen in several scenarios:
-        // - a caller borrowed the stored value through `StructEntry::value`
+        // Observing `Some(current_revision)` can happen in two scenarios:
         // - leaks, see tests\preverify-struct-with-leaked-data.rs and tests\preverify-struct-with-leaked-data-2.rs
         // - or the following scenario (FIXME verify this? There is no test that covers this behavior):
         //
@@ -703,7 +702,7 @@ where
             }
 
             // Acquiring the write lock can fail if another thread read-locks this
-            // slot between the load and the swap, e.g. through `StructEntry::value`.
+            // slot between the load and the swap.
             // SAFETY: `updated_at` is never exclusively borrowed, so borrowing it is sound
             let swapped = unsafe { (*data_raw).updated_at.swap(None) };
             if last_updated_at != swapped {
@@ -897,22 +896,26 @@ where
 
     /// Enumerate live entries without read-locking their fields.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
-        Self::live_slots(zalsa).map(|(id, _)| StructEntry {
-            zalsa,
-            phantom: PhantomData,
+        let current_revision = zalsa.current_revision();
+        Self::live_slots(zalsa).map(move |(id, slot, updated_at)| StructEntry {
             key: self.database_key_index(id),
+            // SAFETY: `live_slots` observed the initialized slot's revision with an
+            // acquire load. A current slot cannot be updated or reused until this
+            // database borrow ends. Older slots may still have their fields replaced.
+            value: (updated_at == current_revision).then(|| unsafe { &*slot }),
         })
     }
 
-    fn live_slots(zalsa: &Zalsa) -> impl Iterator<Item = (Id, *const Value<C>)> + '_ {
+    fn live_slots(zalsa: &Zalsa) -> impl Iterator<Item = (Id, *const Value<C>, Revision)> + '_ {
         zalsa
             .table()
             .raw_slots_of::<Value<C>>()
-            .filter(|&(_, slot)| {
+            .filter_map(|(id, slot)| {
                 // Deleted values remain allocated for reuse with `updated_at == None`.
                 // SAFETY: The slot is initialized. Even during updates and reuse, writers
-                // leave the atomic in place. Only borrow that field until we lock the slot.
-                unsafe { &(*slot).updated_at }.load().is_some()
+                // leave the atomic in place. Borrow only that field to check the revision.
+                let updated_at = unsafe { &(*slot).updated_at }.load()?;
+                Some((id, slot, updated_at))
             })
     }
 }
@@ -923,8 +926,7 @@ where
     C: Configuration,
 {
     #[cfg_attr(not(feature = "salsa_unstable"), allow(dead_code))]
-    zalsa: &'db Zalsa,
-    phantom: PhantomData<&'db Value<C>>,
+    value: Option<&'db Value<C>>,
     key: DatabaseKeyIndex,
 }
 
@@ -938,19 +940,21 @@ where
     }
 
     /// Returns the tracked struct.
+    ///
+    /// This does not validate the producing query. Reading fields through the
+    /// returned handle can read-lock a stale slot and prevent an update.
     pub fn as_struct(&self) -> C::Struct<'_> {
         FromId::from_id(self.key.key_index())
     }
 
-    /// Read-lock the slot for the rest of this revision before borrowing its fields.
-    /// This can prevent the producing query from updating the slot in place.
+    /// Returns the stored value if the slot was already updated or read-locked
+    /// in the current revision when this entry was enumerated.
     ///
-    /// # Panics
-    ///
-    /// Panics if the slot is write-locked or still marked as deleted.
+    /// Inspecting a stale slot must leave the producer free to update or delete it.
+    /// To see a value produced later in this revision, enumerate the entries again.
     #[cfg(feature = "salsa_unstable")]
-    pub fn value(&self) -> &'db Value<C> {
-        IngredientImpl::<C>::read_lock(self.zalsa, self.key.key_index()).1
+    pub fn try_value(&self) -> Option<&'db Value<C>> {
+        self.value
     }
 }
 
@@ -1044,7 +1048,7 @@ where
             // SAFETY: Each value's memos were inserted using this ingredient's
             // type list. The caller guarantees exclusive database access, so the
             // initialized slots cannot be updated or reused during reporting.
-            .map(|(_, slot)| unsafe { (*slot).memory_usage(&self.memo_table_types) })
+            .map(|(_, slot, _)| unsafe { (*slot).memory_usage(&self.memo_table_types) })
             .collect();
 
         Some(memory_usage)
@@ -1069,7 +1073,7 @@ where
         f(&persistence::SerializeIngredient(|| {
             // SAFETY: The caller keeps storage exclusive until the callback returns.
             // Each slot is initialized and cannot change during serialization.
-            Self::live_slots(zalsa).map(|(id, slot)| (id, unsafe { &*slot }))
+            Self::live_slots(zalsa).map(|(id, slot, _)| (id, unsafe { &*slot }))
         }))
     }
 
