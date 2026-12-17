@@ -49,7 +49,7 @@ where
     }
 
     fn entries(zalsa: &Zalsa) -> impl Iterator<Item = DatabaseKeyIndex> + '_ {
-        C::interner(zalsa).entries(zalsa).map(|entry| entry.key())
+        C::ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
     }
 
     #[inline]

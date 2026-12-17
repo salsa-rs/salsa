@@ -142,7 +142,7 @@ macro_rules! setup_tracked_fn {
 
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
-                    // `interner` looks up this function's argument interner in the supplied storage.
+                    // `ingredient` returns the argument interner from the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
@@ -156,7 +156,7 @@ macro_rules! setup_tracked_fn {
                         type Struct<$db_lt> = $SalsaStruct<$db_lt>;
 
                         #[inline]
-                        fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                        fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
                             // SAFETY: `create_ingredients_with_interner` registers the function
                             // first and its `interned::IngredientImpl<$Configuration>` at offset 1.
                             unsafe { $INTERN_CACHE.get_or_create::<$fn_name, 1>(zalsa) }
@@ -294,8 +294,8 @@ macro_rules! setup_tracked_fn {
                 fn id_to_input<$db_lt>(zalsa: &$db_lt $zalsa::Zalsa, key: ::salsa::Id) -> Self::Input<$db_lt> {
                     $zalsa::macro_if! {
                         if $needs_interner {
-                            let interner = <Self as $zalsa::interned::Configuration>::interner(zalsa);
-                            interner.data(zalsa, key).clone()
+                            let ingredient = <Self as $zalsa::interned::Configuration>::ingredient(zalsa);
+                            ingredient.data(zalsa, key).clone()
                         } else {
                             $zalsa::FromIdWithDb::from_id(key, zalsa)
                         }

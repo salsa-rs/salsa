@@ -180,8 +180,8 @@ macro_rules! setup_interned_struct {
                 type Struct<'db> = $Struct< $($db_lt_arg)? >;
 
                 #[inline]
-                fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    Self::ingredient(zalsa)
+                fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    <$Configuration>::ingredient(zalsa)
                 }
 
                 $(

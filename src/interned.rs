@@ -43,8 +43,8 @@ const DEFAULT_REVISIONS: usize = 1;
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
-/// `interner` must look up the interner in the supplied storage. Its key
-/// map retains pointers into that storage's table.
+/// `ingredient` must return the ingredient registered for `Self` in the
+/// supplied storage. Its key map retains pointers into that storage's table.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
     const DEBUG_NAME: &'static str;
@@ -64,8 +64,8 @@ pub unsafe trait Configuration: Sized + 'static {
     /// The end user struct
     type Struct<'db>: Copy + FromId + AsId;
 
-    /// Look up this type's interner in the supplied database.
-    fn interner(zalsa: &Zalsa) -> &IngredientImpl<Self>;
+    /// Look up the ingredient for this interned struct or tracked function's arguments.
+    fn ingredient(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields<'_>) -> Option<usize> {
@@ -410,7 +410,7 @@ where
         unsafe { std::mem::transmute::<&'db C::Fields<'static>, &'db C::Fields<'db>>(data) }
     }
 
-    /// Intern `key` using the interner and local state of the same database handle.
+    /// Intern `key` using the ingredient and local state of the same database handle.
     #[inline]
     pub fn intern<'db, Key>(zalsas: Zalsas<'db>, key: Key) -> C::Struct<'db>
     where
@@ -429,20 +429,20 @@ where
         Key: Lookup<C::Fields<'db>>,
     {
         let (zalsa, zalsa_local) = zalsas.into_tuple();
-        let interner = C::interner(zalsa);
+        let ingredient = C::ingredient(zalsa);
 
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
         if C::REVISIONS != IMMORTAL {
-            interner.revision_queue.record(current_revision);
+            ingredient.revision_queue.record(current_revision);
         }
 
         // Hash the value before acquiring the lock.
-        let hash = interner.hasher.hash_one(&key);
+        let hash = ingredient.hasher.hash_one(&key);
 
-        let shard_index = interner.shard(hash);
-        // SAFETY: `shard_index` is guaranteed to be in-bounds for `interner.shards`.
-        let shard = unsafe { &mut *interner.shards.get_unchecked(shard_index).lock() };
+        let shard_index = ingredient.shard(hash);
+        // SAFETY: `shard_index` is guaranteed to be in-bounds for `ingredient.shards`.
+        let shard = unsafe { &mut *ingredient.shards.get_unchecked(shard_index).lock() };
 
         // SAFETY: We hold the lock for the shard containing the value.
         let eq = |value: &ValueKey| unsafe { Self::value_eq(value.value::<C>(), &key) };
@@ -455,7 +455,7 @@ where
             // SAFETY: We hold the lock for the shard containing the value.
             let id = unsafe { *value.lru.id.get() };
             let mut durability = value.durability.load();
-            let index = interner.database_key_index(id);
+            let index = ingredient.database_key_index(id);
 
             // Validate the value in this revision to avoid reuse.
             if value.lru.last_interned_at.load() < current_revision {
@@ -518,17 +518,18 @@ where
         }
 
         // Check IMMORTAL explicitly so the compiler can eliminate the slot reuse path.
-        if C::REVISIONS == IMMORTAL || !interner.revision_queue.is_primed() {
-            return interner.intern_id_cold(key, zalsas, shard, shard_index, hash);
+        if C::REVISIONS == IMMORTAL || !ingredient.revision_queue.is_primed() {
+            return ingredient.intern_id_cold(key, zalsas, shard, shard_index, hash);
         }
 
         // Otherwise, try to reuse a stale slot.
         // SAFETY: We hold the lock for this ingredient's shard, and `current_revision` is the
         // database's current revision.
-        let Some((slot, value)) = (unsafe { interner.find_reusable_slot(current_revision, shard) })
+        let Some((slot, value)) =
+            (unsafe { ingredient.find_reusable_slot(current_revision, shard) })
         else {
             // If we could not find a stale slot, we are forced to allocate a new one.
-            return interner.intern_id_cold(key, zalsas, shard, shard_index, hash);
+            return ingredient.intern_id_cold(key, zalsas, shard, shard_index, hash);
         };
 
         // Record the durability of the current query on the interned value.
@@ -542,12 +543,12 @@ where
         // Assemble and hash the replacement before mutating the existing slot. Both operations
         // can invoke user code and panic.
         // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
-        let new_fields = unsafe { interner.to_internal_data(key.into_owned()) };
+        let new_fields = unsafe { ingredient.to_internal_data(key.into_owned()) };
 
         // SAFETY: We hold the lock for the shard containing the value.
-        let old_hash = interner.hasher.hash_one(unsafe { &*value.fields.get() });
+        let old_hash = ingredient.hasher.hash_one(unsafe { &*value.fields.get() });
 
-        let index = interner.database_key_index(slot.new_id);
+        let index = ingredient.database_key_index(slot.new_id);
 
         // Record a dependency on the new value if its slot can be reused.
         //
@@ -558,7 +559,7 @@ where
         // doing it before mutating the slot leaves the old value reachable if that panics. Once
         // capacity is available, replacing the pointer entry cannot invoke user code.
         // SAFETY: We hold the lock for the shard containing every value passed to `hasher`.
-        let hasher = |value: &ValueKey| unsafe { interner.value_hash(value.value::<C>()) };
+        let hasher = |value: &ValueKey| unsafe { ingredient.value_hash(value.value::<C>()) };
         shard.key_map.reserve(1, hasher);
 
         // Clear the old memos before publishing either a current revision or a non-reusable
@@ -566,7 +567,7 @@ where
         // `clear_memos` drops the remaining memos during unwinding.
         // SAFETY: The slot is stale and we hold its shard lock. Its memos were
         // inserted using this ingredient's type list.
-        unsafe { interner.clear_memos(zalsa, &mut *value.memos.get(), slot.old_id) };
+        unsafe { ingredient.clear_memos(zalsa, &mut *value.memos.get(), slot.old_id) };
 
         // Remove the previous value from the key map.
         //
@@ -1945,7 +1946,7 @@ mod _static_assertions {
         type Fields<'db> = [u8; 1];
         type Struct<'db> = Id;
 
-        fn interner(_: &Zalsa) -> &IngredientImpl<Self> {
+        fn ingredient(_: &Zalsa) -> &IngredientImpl<Self> {
             unreachable!("layout checks never intern values")
         }
 
@@ -2001,7 +2002,7 @@ mod tests {
             type Fields<'db> = u32;
             type Struct<'db> = Id;
 
-            fn interner(db: &Zalsa) -> &IngredientImpl<Self> {
+            fn ingredient(db: &Zalsa) -> &IngredientImpl<Self> {
                 names(db)
             }
         }
