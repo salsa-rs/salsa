@@ -64,3 +64,53 @@ fn execute() {
     assert_eq!(tracked[0].as_struct(), tracked1);
     assert_eq!(tracked[0].value().fields().0, tracked1.field(&db));
 }
+
+#[salsa::tracked]
+struct Output<'db> {
+    #[tracked]
+    #[returns(copy)]
+    value: u32,
+}
+
+#[salsa::tracked(returns(copy))]
+fn output(db: &dyn salsa::Database, input: InputStruct) -> Output<'_> {
+    Output::new(db, input.field(db))
+}
+
+#[test]
+fn enumerating_keys_does_not_lock_tracked_fields() {
+    use salsa::Setter;
+    use salsa::plumbing::{AsId, ZalsaDatabase};
+
+    let mut db = salsa::DatabaseImpl::new();
+    let input = InputStruct::new(&db, 1);
+    output(&db, input);
+    input.set_field(&mut db).to(2);
+
+    let entry = Output::ingredient(&db).entries(db.zalsa()).next().unwrap();
+    let key = entry.key();
+    let handle = entry.as_struct();
+    let updated = output(&db, input);
+    assert_eq!(key.key_index(), updated.as_id());
+    assert_eq!(handle.as_id(), updated.as_id());
+    assert_eq!(updated.value(&db), 2);
+    assert_eq!(entry.value().fields().0, 2);
+}
+
+#[test]
+fn borrowed_entry_fields_survive_reexecution() {
+    use salsa::Setter;
+    use salsa::plumbing::ZalsaDatabase;
+
+    let mut db = salsa::DatabaseImpl::new();
+    let input = InputStruct::new(&db, 1);
+    output(&db, input);
+    input.set_field(&mut db).to(2);
+
+    let entry = Output::ingredient(&db).entries(db.zalsa()).next().unwrap();
+    let fields = entry.value().fields();
+    assert_eq!(fields.0, 1);
+    // Re-executing the producer cannot overwrite an outstanding borrow.
+    output(&db, input);
+    assert_eq!(fields.0, 1);
+}

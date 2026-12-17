@@ -531,10 +531,7 @@ where
                 id = self.database_key_index(id)
             );
 
-            // SAFETY: The `id` was present in the identity map, so the value must be initialized.
-            let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
-
-            fields = match update_result {
+            fields = match self.update(zalsa, id, &current_deps, fields) {
                 Ok(updated_id) if updated_id != id => {
                     entry.insert(zalsa_local, updated_id);
                     return FromId::from_id(updated_id);
@@ -627,18 +624,8 @@ where
         id
     }
 
-    /// Get mutable access to the data for `id` -- this holds a write lock for the duration
-    /// of the returned value.
-    ///
-    /// # Panics
-    ///
-    /// * If the value is not present in the map.
-    /// * If the value is already updated in this revision.
-    ///
-    /// # Safety
-    ///
-    /// The value at the given `id` must be initialized.
-    unsafe fn update<'db>(
+    /// Try to write the slot after checking its type and initialization in `data_raw`.
+    fn update<'db>(
         &'db self,
         zalsa: &'db Zalsa,
         mut id: Id,
@@ -778,21 +765,16 @@ where
         table.get_raw(id)
     }
 
-    /// Acquire the slot's read lock and borrow its tracked and untracked fields.
-    ///
-    /// # Safety
-    ///
-    /// `data` must point to a live `Value<C>` in a database borrowed for `'db`,
-    /// and `current_revision` must be that database's current revision.
-    unsafe fn lock_fields<'db>(
-        data: *const Value<C>,
-        current_revision: Revision,
-    ) -> &'db C::Fields<'db> {
-        // SAFETY: `data` is a valid pointer
-        acquire_read_lock(unsafe { &(*data).updated_at }, current_revision);
-        // SAFETY: `data` is valid, the read lock keeps its fields immutable,
-        // and `Configuration` guarantees lifetime restoration is valid.
-        unsafe { std::mem::transmute::<&C::Fields<'static>, &C::Fields<'_>>(&(*data).fields) }
+    /// Lock before borrowing any fields. The same database borrow supplies the
+    /// slot, the revision that pins it, and the lifetime of the result.
+    #[inline]
+    fn read_lock(zalsa: &Zalsa, id: Id) -> (IngredientIndex, &Value<C>) {
+        let (index, data) = zalsa.table().get_raw_with_ingredient_index::<Value<C>>(id);
+        // SAFETY: The table checks the slot's type and initialization. Even during
+        // reuse, writers leave the atomic in place and update it atomically.
+        acquire_read_lock(unsafe { &(*data).updated_at }, zalsa.current_revision());
+        // SAFETY: The read lock prevents writes and reuse for this revision.
+        (index, unsafe { &*data })
     }
 
     /// Deletes the given entities. This is used after a query `Q` executes and we can compare
@@ -883,23 +865,14 @@ where
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
-        let (ingredient_index, data) = zalsa.table().get_raw_with_ingredient_index::<Value<C>>(id);
+        let (ingredient_index, value) = Self::read_lock(zalsa, id);
         let field_ingredient_index = ingredient_index.successor(relative_tracked_index);
-
-        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
-        let fields = unsafe { Self::lock_fields(data, zalsa.current_revision()) };
-
-        // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `revisions` will not be able to alias
-        let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
-
-        // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `durability` will not be able to alias
         zalsa_local.report_tracked_read_simple(
             DatabaseKeyIndex::new(field_ingredient_index, id),
-            unsafe { (*data).durability },
-            field_changed_at,
+            value.durability,
+            value.revisions[relative_tracked_index].load(),
         );
-
-        fields
+        value.fields()
     }
 
     /// Access to this untracked field.
@@ -908,27 +881,28 @@ where
     /// The caller is responsible for selecting the appropriate element.
     pub fn untracked_field<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
-        let data = Self::data_raw(zalsa.table(), id);
-
-        // Note that we do not need to add a dependency on the tracked struct
-        // as IDs that are reused increment their generation, invalidating any
-        // dependent queries directly.
-        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
-        unsafe { Self::lock_fields(data, zalsa.current_revision()) }
+        // Reusing an ID increments its generation and invalidates dependent queries,
+        // so reading an untracked field does not need to record a dependency.
+        Self::read_lock(zalsa, id).1.fields()
     }
 
-    /// Returns all data corresponding to the tracked struct.
+    /// Enumerate live entries without read-locking their fields.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        Self::live_slots(zalsa).map(|(id, _)| StructEntry {
+            zalsa,
+            phantom: PhantomData,
+            key: self.database_key_index(id),
+        })
+    }
+
+    fn live_slots(zalsa: &Zalsa) -> impl Iterator<Item = (Id, *const Value<C>)> + '_ {
         zalsa
             .table()
-            .slots_of::<Value<C>>()
-            .filter(|(_, value)| {
-                // Deleted values remain allocated for reuse with `updated_at == None`.
-                value.updated_at.load().is_some()
-            })
-            .map(|(id, value)| StructEntry {
-                value,
-                key: self.database_key_index(id),
+            .raw_slots_of::<Value<C>>()
+            .filter(|&(_, slot)| {
+                // SAFETY: The slot is initialized. Even during updates and reuse, writers
+                // leave the atomic in place. Only borrow that field until we lock the slot.
+                unsafe { &(*slot).updated_at }.load().is_some()
             })
     }
 }
@@ -939,7 +913,8 @@ where
     C: Configuration,
 {
     #[cfg_attr(not(feature = "salsa_unstable"), allow(dead_code))]
-    value: &'db Value<C>,
+    zalsa: &'db Zalsa,
+    phantom: PhantomData<&'db Value<C>>,
     key: DatabaseKeyIndex,
 }
 
@@ -957,9 +932,15 @@ where
         FromId::from_id(self.key.key_index())
     }
 
+    /// Read-lock the slot for the rest of this revision before borrowing its fields.
+    /// This can prevent the producing query from updating the slot in place.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the slot is write-locked or still marked as deleted.
     #[cfg(feature = "salsa_unstable")]
     pub fn value(&self) -> &'db Value<C> {
-        self.value
+        IngredientImpl::<C>::read_lock(self.zalsa, self.key.key_index()).1
     }
 }
 
@@ -1049,11 +1030,10 @@ where
         &self,
         db: &dyn crate::Database,
     ) -> Option<Vec<crate::database::SlotInfo>> {
-        let memory_usage = self
-            .entries(db.zalsa())
-            // SAFETY: Each value's memos were inserted using this ingredient's
-            // type list. The caller guarantees exclusive database access.
-            .map(|entry| unsafe { entry.value.memory_usage(&self.memo_table_types) })
+        let memory_usage = Self::live_slots(db.zalsa())
+            // SAFETY: The caller grants exclusive access to this ingredient's database
+            // throughout reporting. The slots use its memo types and cannot be reused.
+            .map(|(_, slot)| unsafe { (*slot).memory_usage(&self.memo_table_types) })
             .collect();
 
         Some(memory_usage)
@@ -1064,13 +1044,7 @@ where
     }
 
     fn should_serialize(&self, zalsa: &Zalsa) -> bool {
-        C::PERSIST
-            && zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                // Serialization has exclusive database access, so any value that is not
-                // write-locked is live, even if it has not been verified in this revision.
-                .any(|(_, value)| value.updated_at.load().is_some())
+        C::PERSIST && self.entries(zalsa).next().is_some()
     }
 
     #[cfg(feature = "persistence")]
@@ -1079,10 +1053,11 @@ where
         zalsa: &'db Zalsa,
         f: &mut dyn FnMut(&dyn erased_serde::Serialize),
     ) {
-        f(&persistence::SerializeIngredient {
-            zalsa,
-            _ingredient: self,
-        })
+        f(&persistence::SerializeIngredient(|| {
+            // SAFETY: The caller keeps storage exclusive until the callback returns.
+            // Each slot is initialized and cannot change during serialization.
+            Self::live_slots(zalsa).map(|(id, slot)| (id, unsafe { &*slot }))
+        }))
     }
 
     #[cfg(feature = "persistence")]
@@ -1332,43 +1307,25 @@ mod persistence {
     use crate::revision::OptionalAtomicRevision;
     use crate::table::Table;
     use crate::table::memo::MemoTable;
-    use crate::zalsa::Zalsa;
     use crate::{Durability, Id};
 
-    pub struct SerializeIngredient<'db, C>
-    where
-        C: Configuration,
-    {
-        pub zalsa: &'db Zalsa,
-        pub _ingredient: &'db IngredientImpl<C>,
-    }
+    pub(super) struct SerializeIngredient<F>(pub(super) F);
 
-    impl<C> serde::Serialize for SerializeIngredient<'_, C>
+    impl<'db, C, F, I> serde::Serialize for SerializeIngredient<F>
     where
         C: Configuration,
+        F: Fn() -> I,
+        I: Iterator<Item = (Id, &'db Value<C>)>,
     {
         fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
         where
             S: serde::Serializer,
         {
-            let Self { zalsa, .. } = self;
-
-            let count = zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                // Deleted values remain allocated for reuse with `updated_at == None`.
-                .filter(|(_, value)| value.updated_at.load().is_some())
-                .count();
-            let mut map = serializer.serialize_map(Some(count))?;
-
-            for (id, value) in zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                .filter(|(_, value)| value.updated_at.load().is_some())
-            {
+            let Self(slots) = self;
+            let mut map = serializer.serialize_map(Some(slots().count()))?;
+            for (id, value) in slots() {
                 map.serialize_entry(&id.as_bits(), value)?;
             }
-
             map.end()
         }
     }
