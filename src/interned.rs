@@ -586,9 +586,10 @@ where
         // Clear the old memos before publishing either a current revision or a non-reusable
         // durability. If a callback panics, the old fields, ID and key-map entry remain intact;
         // `clear_memos` drops the remaining memos during unwinding.
-        // SAFETY: The slot is stale and we hold its shard lock. Its memos were
-        // inserted using this ingredient's type list.
-        unsafe { self.clear_memos(zalsa, &mut *value.memos.get(), slot.old_id) };
+        // SAFETY: `slot.old_id` identifies the stale slot selected under
+        // the shard lock. No readers remain, and we hold the lock without
+        // publishing the replacement until all discard callbacks finish.
+        unsafe { zalsa.clear_memos(slot.old_id) };
 
         // Remove the previous value from the key map.
         //
@@ -827,62 +828,6 @@ where
         let value = unsafe { LruEntry::value_from_ptr::<C>(slot.entry) };
 
         Some((slot, value))
-    }
-
-    /// Clears the given memo table.
-    ///
-    /// # Safety
-    ///
-    /// The caller must have exclusive access to `memo_table`, which belongs to
-    /// this ingredient's slot at `id`.
-    ///
-    /// `self.memo_table_types` must be the same immutable list used to populate
-    /// `memo_table`. Its entries determine how to drop each memo, and its length
-    /// determines the size of the allocation to free.
-    pub(crate) unsafe fn clear_memos(&self, zalsa: &Zalsa, memo_table: &mut MemoTable, id: Id) {
-        /// Clears the given memo table without depending on `C`.
-        ///
-        /// # Safety
-        ///
-        /// The caller must have exclusive access to `memo_table` for `id` in
-        /// `ingredient_index` and pass the same `memo_table_types` used for insertion.
-        unsafe fn inner(
-            zalsa: &Zalsa,
-            ingredient_index: IngredientIndex,
-            memo_table_types: &MemoTableTypes,
-            memo_table: &mut MemoTable,
-            id: Id,
-        ) {
-            // SAFETY: The caller guarantees these are the types used for insertion.
-            let mut table = unsafe { memo_table_types.attach_memos_mut(memo_table) };
-
-            // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
-            // to drop them.
-            unsafe {
-                table.take_memos(|memo_ingredient_index, memo| {
-                    let ingredient_index =
-                        zalsa.ingredient_index_for_memo(ingredient_index, memo_ingredient_index);
-
-                    let executor = DatabaseKeyIndex::new(ingredient_index, id);
-
-                    zalsa.event(&|| Event::new(EventKind::DidDiscard { key: executor }));
-
-                    memo.remove_outputs(zalsa, executor);
-                })
-            };
-        }
-
-        // SAFETY: The caller guarantees exclusive access to this slot's memos
-        // and that they were inserted using `self.memo_table_types`.
-        unsafe {
-            inner(
-                zalsa,
-                self.ingredient_index,
-                &self.memo_table_types,
-                memo_table,
-                id,
-            )
-        }
     }
 
     // Hashes the value by its fields.

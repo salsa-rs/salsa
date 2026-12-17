@@ -12,7 +12,7 @@ use crate::table::memo::{MemoTableTypes, MemoTableWithTypes};
 use crate::table::{Slot, Table};
 use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Database, Durability, Id, Revision};
+use crate::{Database, DatabaseKeyIndex, Durability, Event, EventKind, Id, Revision};
 
 /// Internal plumbing trait.
 ///
@@ -292,7 +292,24 @@ impl Zalsa {
         }
     }
 
-    pub(crate) fn ingredient_index_for_memo(
+    /// Discard the memos of a slot before deleting or reusing it.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to the memo table at `id` and
+    /// all its memos throughout cleanup, including during callbacks.
+    pub(crate) unsafe fn clear_memos(&self, id: Id) {
+        // SAFETY: The caller excludes all other access until the drain finishes.
+        let (ingredient, mut memos) = unsafe { self.table().locked_memos(id) };
+        memos.take_memos(|index, memo| {
+            let executor =
+                DatabaseKeyIndex::new(self.ingredient_index_for_memo(ingredient, index), id);
+            self.event(&|| Event::new(EventKind::DidDiscard { key: executor }));
+            memo.remove_outputs(self, executor);
+        });
+    }
+
+    fn ingredient_index_for_memo(
         &self,
         struct_ingredient_index: IngredientIndex,
         memo_ingredient_index: MemoIngredientIndex,

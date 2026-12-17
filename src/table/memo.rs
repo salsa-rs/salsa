@@ -29,9 +29,9 @@ pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 ///
 /// A page is a block of slots for one ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
-/// shared slice of registered memo types. Insertion, lookup and page destruction use the
-/// page's `Arc`. Slot reuse and memory reporting use the ingredient's `Arc`.
-/// Both must point to the same immutable list for the lifetime of the page.
+/// shared slice of registered memo types. Insertion, lookup, cleanup and page
+/// destruction use the page's copy. Memory reporting uses the ingredient's
+/// copy of the same immutable slice.
 #[derive(Default)]
 pub struct MemoTable {
     entries: storage::MemoEntries,
@@ -175,9 +175,10 @@ impl MemoTableTypes {
     /// # Safety
     ///
     /// The same requirements as for [`Self::attach_memos`] apply, including
-    /// when freeing the entries.
+    /// when freeing the entries. The caller must also have exclusive access
+    /// to every memo owned by the table for `'a`.
     #[inline]
-    pub(crate) unsafe fn attach_memos_mut<'a>(
+    pub(super) unsafe fn attach_memos_mut<'a>(
         &'a self,
         memos: &'a mut MemoTable,
     ) -> MemoTableWithTypesMut<'a> {
@@ -332,6 +333,8 @@ impl<'a> MemoTableWithTypes<'a> {
     }
 }
 
+/// An exclusive borrow of a table and the allocations it owns, paired with
+/// the immutable list of types used to insert its memos.
 pub(crate) struct MemoTableWithTypesMut<'a> {
     types: &'a MemoTableTypes,
     memos: &'a mut MemoTable,
@@ -359,14 +362,9 @@ impl MemoTableWithTypesMut<'_> {
     /// To drop an entry, we need its type, so we don't implement `Drop`, and instead have this method.
     ///
     /// Note that calling this multiple times is safe, dropping an uninitialized entry is a no-op.
-    ///
-    /// # Safety
-    ///
-    /// No references to the memos in this table may remain.
     #[inline]
-    pub unsafe fn drop(&mut self) {
-        // SAFETY: The caller guarantees that no memo is still borrowed.
-        unsafe { self.take_memos(|_, memo| drop(memo)) };
+    pub(super) fn drop(&mut self) {
+        self.take_memos(|_, memo| drop(memo));
     }
 }
 

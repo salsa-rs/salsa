@@ -35,6 +35,8 @@ pub struct Table {
 ///
 /// Implementors of this trait need to make sure that their type is unique with respect to
 /// their owning ingredient as the allocation strategy relies on this.
+/// Both memo accessors must return the address of the same initialized
+/// memo table within the supplied slot.
 pub unsafe trait Slot: Any + Send + Sync {
     /// Return a pointer to the [`MemoTable`] for `slot`.
     ///
@@ -76,8 +78,8 @@ struct SlotVTable {
     /// The type name of what is stored as entries in data.
     type_name: fn() -> &'static str,
     /// A drop impl to call when the own page drops
-    /// SAFETY: The caller is required to supply a valid pointer to a `Box<PageDataEntry<T>>`, and
-    /// the correct initialized length and memo types.
+    /// SAFETY: The caller transfers ownership of the `Box<PageData<T>>` and
+    /// its memos with the initialized length and the page's memo types.
     drop_impl: unsafe fn(data: *mut (), initialized: usize, memo_types: &MemoTableTypes),
 }
 
@@ -404,19 +406,30 @@ impl Table {
         &mut self,
         id: Id,
     ) -> (IngredientIndex, MemoTableWithTypesMut<'_>) {
+        // SAFETY: The exclusive table borrow covers the slot and its memos.
+        unsafe { self.locked_memos(id) }
+    }
+
+    /// Borrow just the memo table of a slot whose memos are already exclusive.
+    ///
+    /// # Safety
+    ///
+    /// The caller must have exclusive access to the memo table at `id` and
+    /// all its memos for the lifetime of the returned borrow.
+    pub(crate) unsafe fn locked_memos(
+        &self,
+        id: Id,
+    ) -> (IngredientIndex, MemoTableWithTypesMut<'_>) {
         let (page, slot) = split_id(id);
-        let page_index = page.0;
-        let page = self
-            .pages
-            .get_mut(page_index)
-            .unwrap_or_else(|| panic!("index `{page_index}` is uninitialized"));
-        let ingredient = page.ingredient;
+        let page = &self.pages[page.0];
         // Borrow only the memos so pointers retained by the interner stay valid.
-        // SAFETY: `Page::get` checks initialization, and we have exclusive
-        // access to the table for the duration of the mutable borrow.
+        // SAFETY: `Page::get` returns a writable pointer to an initialized
+        // slot. Its matching vtable preserves write access to the memo field.
+        // The caller keeps that field exclusively borrowed.
         let memos = unsafe { &mut *(page.slot_vtable.memos_unchecked)(page.get(slot)).cast_mut() };
-        // SAFETY: The `Page` keeps the correct memo types.
-        (ingredient, unsafe {
+        // SAFETY: The same page supplies the types used for insertion. The
+        // caller's exclusive access also covers the allocations in the table.
+        (page.ingredient, unsafe {
             page.memo_types.attach_memos_mut(memos)
         })
     }

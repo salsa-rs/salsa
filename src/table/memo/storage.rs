@@ -200,14 +200,8 @@ impl Entries<'_> {
 
 impl MemoTableWithTypesMut<'_> {
     /// Drain the table in memo index order. If `f` panics, drop the remaining memos.
-    ///
-    /// # Safety
-    ///
-    /// There must be no outstanding references to the memos.
-    pub(crate) unsafe fn take_memos(
-        &mut self,
-        mut f: impl FnMut(MemoIngredientIndex, Box<dyn Memo>),
-    ) {
+    #[inline]
+    pub(crate) fn take_memos(&mut self, mut f: impl FnMut(MemoIngredientIndex, Box<dyn Memo>)) {
         let storage_ptr = mem::replace(self.memos.entries.storage_ptr.get_mut(), ptr::null_mut());
         if storage_ptr.is_null() {
             return;
@@ -218,7 +212,7 @@ impl MemoTableWithTypesMut<'_> {
             let type_ = &self.types.types[index];
             let memo = NonNull::new(inline.memo_ptr()).unwrap();
             // SAFETY: We detached the original box. Insertion checked its type
-            // and the caller guarantees that no reader still borrows it.
+            // and `MemoTableWithTypesMut` excludes other borrowers.
             let memo = unsafe { Box::from_raw((type_.to_dyn_fn)(memo).as_ptr()) };
             f(MemoIngredientIndex::from_usize(index), memo);
             return;

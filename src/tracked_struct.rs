@@ -736,12 +736,9 @@ where
             // Note that we hold the lock and have exclusive access to the tracked struct data,
             // so there should be no live instances of IDs from the previous generation. We clear
             // the memos and return a new ID here as if we have allocated a new slot.
-            // SAFETY: We have acquired the write lock by swapping `None` into `updated_at`
-            let memo_table = unsafe { &mut (*data_raw).memos };
-
-            // SAFETY: We hold the slot's write lock. Its memos were inserted
-            // using this ingredient's type list.
-            unsafe { self.clear_memos(zalsa, memo_table, id) };
+            // SAFETY: We replaced a stale revision with `None`. The write
+            // lock excludes readers of this slot and its memos until publication.
+            unsafe { zalsa.clear_memos(id) };
 
             id = id
                 .next_generation()
@@ -795,7 +792,7 @@ where
     /// discussion and important considerations.
     pub(crate) fn delete_entity(&self, zalsa: &Zalsa, id: Id) {
         zalsa.event(&|| {
-            Event::new(crate::EventKind::DidDiscard {
+            Event::new(EventKind::DidDiscard {
                 key: self.database_key_index(id),
             })
         });
@@ -814,44 +811,12 @@ where
             Some(_) => (),
         }
 
-        // SAFETY: We have acquired the write lock by swapping `None` into `updated_at`
-        let memo_table = unsafe { &mut (*data).memos };
-
-        // SAFETY: We hold the slot's write lock. Its memos were inserted
-        // using this ingredient's type list.
-        unsafe { self.clear_memos(zalsa, memo_table, id) };
+        // SAFETY: We replaced a stale revision with `None`. The slot
+        // remains write-locked and off the free list throughout cleanup.
+        unsafe { zalsa.clear_memos(id) };
 
         // now that all cleanup has occurred, make available for re-use
         self.free_list.push(id);
-    }
-
-    /// Clears the given memo table.
-    ///
-    /// # Safety
-    ///
-    /// The caller must hold the write lock on the slot at `id`, which owns `memo_table`.
-    ///
-    /// `self.memo_table_types` must be the same immutable list used to populate
-    /// `memo_table`. Its entries determine how to drop each memo, and its length
-    /// determines the size of the allocation to free.
-    pub(crate) unsafe fn clear_memos(&self, zalsa: &Zalsa, memo_table: &mut MemoTable, id: Id) {
-        // SAFETY: The caller guarantees these are the types used for insertion.
-        let mut table = unsafe { self.memo_table_types.attach_memos_mut(memo_table) };
-
-        // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
-        // to drop them.
-        unsafe {
-            table.take_memos(|memo_ingredient_index, memo| {
-                let ingredient_index =
-                    zalsa.ingredient_index_for_memo(self.ingredient_index, memo_ingredient_index);
-
-                let executor = DatabaseKeyIndex::new(ingredient_index, id);
-
-                zalsa.event(&|| Event::new(EventKind::DidDiscard { key: executor }));
-
-                memo.remove_outputs(zalsa, executor);
-            })
-        };
     }
 
     /// Return reference to the field data ignoring dependency tracking.
