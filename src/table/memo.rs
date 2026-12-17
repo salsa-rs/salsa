@@ -95,19 +95,6 @@ impl MemoEntryType {
         }
     }
 
-    fn to_dummy<M: Memo>(memo: NonNull<M>) -> NonNull<DummyMemo> {
-        memo.cast()
-    }
-
-    /// Restores a concrete pointer previously erased by [`MemoEntryType::to_dummy`].
-    ///
-    /// # Safety
-    ///
-    /// `memo` must have been produced by [`MemoEntryType::to_dummy`] from a live, aligned `M`.
-    unsafe fn from_dummy<M: Memo>(memo: NonNull<DummyMemo>) -> NonNull<M> {
-        memo.cast()
-    }
-
     pub(crate) const fn to_dyn_fn<M: Memo>() -> ToDynMemo {
         fn to_dyn<M: Memo>(memo: NonNull<DummyMemo>) -> NonNull<dyn Memo> {
             let memo: NonNull<M> = memo.cast();
@@ -249,11 +236,16 @@ impl<'a> MemoSlot<'a> {
 }
 
 impl<'a> MemoTableWithTypes<'a> {
+    /// Transfer ownership to the table and return the new pointer and any
+    /// displaced allocation. Readers can still borrow the displaced memo
+    /// until the end of the revision.
+    #[inline]
+    #[must_use]
     pub(crate) fn insert<M: Memo>(
         self,
         memo_ingredient_index: MemoIngredientIndex,
-        memo: NonNull<M>,
-    ) -> Option<NonNull<M>> {
+        memo: Box<M>,
+    ) -> (NonNull<M>, Option<NonNull<M>>) {
         let index = memo_ingredient_index.as_usize();
         let type_ = &self.types.types[index];
 
@@ -262,10 +254,10 @@ impl<'a> MemoTableWithTypes<'a> {
             type_assert_failed(memo_ingredient_index);
         }
 
-        let old_memo = self.store(index, MemoEntryType::to_dummy(memo));
-
-        // SAFETY: We asserted that the type is correct above.
-        NonNull::new(old_memo).map(|old_memo| unsafe { MemoEntryType::from_dummy(old_memo) })
+        // Publish only after checking the type. No Box may alias a published memo.
+        let memo = NonNull::from(Box::leak(memo));
+        let old_memo = self.store(index, memo.cast());
+        (memo, NonNull::new(old_memo).map(NonNull::cast))
     }
 
     /// Returns a pointer to the memo at the given index, if one has been inserted.
@@ -287,8 +279,7 @@ impl<'a> MemoTableWithTypes<'a> {
             type_assert_failed(memo_ingredient_index);
         }
 
-        // SAFETY: We asserted that the type is correct above.
-        Some(unsafe { MemoEntryType::from_dummy(memo) })
+        Some(memo.cast())
     }
 
     /// Returns a type-erased view with the slot's registered type metadata.
