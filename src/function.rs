@@ -399,11 +399,9 @@ where
         let (memo, old_value) = memo_table.insert(memo_ingredient_index, Box::new(memo));
 
         if let Some(old_value) = old_value {
-            // In case there is a reference to the old memo out there, we have to store it
-            // in the deleted entries. This will get cleared when a new revision starts.
-            //
-            // SAFETY: Once the revision starts, there will be no outstanding borrows to the
-            // memo contents, and so it will be safe to free.
+            // SAFETY: The table transfers ownership of the old boxed memo and
+            // returns its original pointer. Readers may still borrow it until
+            // we regain exclusive access to the ingredient to clear or drop it.
             unsafe { self.deleted_entries.push(old_value) };
         }
         // SAFETY: The table owns the memo until it is replaced. Clearing the displaced
