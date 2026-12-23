@@ -1,5 +1,3 @@
-#![allow(clippy::undocumented_unsafe_blocks)] // TODO(#697) document safety
-
 use std::any::TypeId;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
@@ -748,6 +746,7 @@ where
                 .expect("already verified that generation is not maximum");
         }
 
+        // SAFETY: We have acquired the write lock by swapping `None` into `updated_at`
         let durability = unsafe { &mut (*data_raw).durability };
         if current_deps.durability < *durability {
             for i in 0..C::TRACKED_FIELD_INDICES.len() {
@@ -804,6 +803,7 @@ where
 
         // We want to set `updated_at` to `None`, signalling that other field values
         // cannot be read. The current value should be `Some(R0)` for some older revision.
+        // SAFETY: `updated_at` is never exclusively borrowed, so borrowing it is sound
         match unsafe { (*data).updated_at.swap(None) } {
             None => {
                 panic!("cannot delete write-locked id `{id:?}`; value leaked across threads");
