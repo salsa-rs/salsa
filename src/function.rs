@@ -18,7 +18,7 @@ use crate::plumbing::{self, MemoIngredientMap};
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
-use crate::views::DatabaseDownCaster;
+use crate::views::{CheckedDownCaster, DatabaseDownCaster};
 use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
@@ -52,8 +52,6 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
-///
-/// `register_downcaster` must return a downcaster valid for the concrete type of `db`.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
@@ -84,7 +82,7 @@ pub unsafe trait Configuration: Any {
     ///
     /// The downcaster recovers `&Self::DbView` from a `RawDatabase` pointing to
     /// any instance of the same concrete database type as `db`.
-    fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
+    fn register_downcaster(db: &Self::DbView) -> &DatabaseDownCaster<Self::DbView>;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to
@@ -276,7 +274,7 @@ pub struct IngredientImpl<C: Configuration> {
     ///
     /// The downcaster must be valid for the concrete type of the database
     /// that owns this ingredient.
-    view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
+    view_caster: OnceLock<CheckedDownCaster<C::DbView>>,
 
     /// The ingredient index we were assigned in the database.
     /// Used to construct `DatabaseKeyIndex` values.
@@ -366,17 +364,25 @@ where
         }
     }
 
-    /// Set the view-caster for this tracked function ingredient, if it has
-    /// not already been initialized.
+    /// Initialize the view for the database that owns this ingredient.
     #[inline]
-    pub fn get_or_init(
-        &self,
-        view_caster: impl FnOnce() -> DatabaseDownCaster<C::DbView>,
-    ) -> &Self {
-        // Note that we must set this lazily as we don't have access to the database
-        // type when ingredients are registered into the `Zalsa`.
-        self.view_caster.get_or_init(view_caster);
+    pub fn get_or_init(&self, db: &C::DbView) -> &Self {
+        if self.view_caster.get().is_none() {
+            self.init_view_caster(db);
+        }
         self
+    }
+
+    #[cold]
+    fn init_view_caster(&self, db: &C::DbView) {
+        self.view_caster.get_or_init(|| {
+            let owner = db.zalsa().lookup_ingredient(self.index);
+            assert!(
+                std::ptr::addr_eq(owner, self),
+                "ingredient belongs to another database"
+            );
+            C::register_downcaster(db).checked_for(db)
+        });
     }
 
     #[inline]
@@ -390,10 +396,10 @@ where
         C: plumbing::HasJar,
         C::Eviction: HasCapacity,
     {
-        let caster = C::register_downcaster(db);
+        let caster = C::register_downcaster(db).checked_for(db);
         let ingredient = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
         // A restored memo can be validated before the first direct call to this query.
-        ingredient.get_or_init(|| caster);
+        ingredient.view_caster.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);
     }
 
@@ -427,7 +433,7 @@ where
         self.memo_ingredient_indices.get_zalsa_id(zalsa, id)
     }
 
-    fn view_caster(&self) -> &DatabaseDownCaster<C::DbView> {
+    fn view_caster(&self) -> &CheckedDownCaster<C::DbView> {
         self.view_caster
             .get()
             .expect("tracked function ingredients cannot be accessed before calling `init`")
