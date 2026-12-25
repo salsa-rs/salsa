@@ -281,7 +281,7 @@ macro_rules! setup_input_struct {
                         $Db: ?Sized + $zalsa::Database,
                     {
                         $zalsa::input::SetterImpl::<$Configuration, _, _>::new(
-                            db,
+                            db.zalsa_mut(),
                             self,
                             $field_index,
                             |fields, f| ::std::mem::replace(&mut fields.$field_index, f),

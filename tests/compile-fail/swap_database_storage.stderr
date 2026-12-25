@@ -1,0 +1,11 @@
+error[E0614]: type `salsa::plumbing::ZalsaMut<'_>` cannot be dereferenced
+ --> tests/compile-fail/swap_database_storage.rs:2:25
+  |
+2 |     std::mem::swap(&mut *a.zalsa_mut(), &mut *b.zalsa_mut());
+  |                         ^^^^^^^^^^^^^^ can't be dereferenced
+
+error[E0614]: type `salsa::plumbing::ZalsaMut<'_>` cannot be dereferenced
+ --> tests/compile-fail/swap_database_storage.rs:2:46
+  |
+2 |     std::mem::swap(&mut *a.zalsa_mut(), &mut *b.zalsa_mut());
+  |                                              ^^^^^^^^^^^^^^ can't be dereferenced

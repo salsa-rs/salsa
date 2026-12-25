@@ -19,7 +19,7 @@ use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabaseMut};
+use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -387,7 +387,8 @@ where
         C::Eviction: HasCapacity,
     {
         let caster = C::register_downcaster(db);
-        let (ingredient, _) = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
+        let zalsa = db.zalsa_mut().into_inner();
+        let (ingredient, _) = zalsa.ingredient_mut::<C::Jar, Self>();
         // A restored memo can be validated before the first direct call to this query.
         ingredient.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);

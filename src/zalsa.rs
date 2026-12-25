@@ -14,11 +14,24 @@ use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Database, Durability, Id, Revision};
 
-/// Keep mutable storage inside Salsa. Exposing `&mut Zalsa` would let
-/// callers exchange storage between databases with different downcasters.
-pub(crate) trait ZalsaDatabaseMut {
-    /// Cancels other database handles and waits for them to be dropped.
-    fn zalsa_mut(&mut self) -> &mut Zalsa;
+/// Exclusive access to a database's storage.
+///
+/// Only Salsa can access the underlying `&mut Zalsa`. Exposing it would let
+/// callers swap storage between databases with different downcasters.
+pub struct ZalsaMut<'db> {
+    zalsa: &'db mut Zalsa,
+}
+
+impl<'db> ZalsaMut<'db> {
+    #[inline]
+    pub(crate) fn new(zalsa: &'db mut Zalsa) -> Self {
+        Self { zalsa }
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> &'db mut Zalsa {
+        self.zalsa
+    }
 }
 
 /// Internal plumbing trait.
@@ -33,8 +46,7 @@ pub(crate) trait ZalsaDatabaseMut {
 /// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
 /// Do not implement this yourself, instead, apply the [`#[salsa::db]`](`crate::db`) macro
 /// to your database.
-#[expect(private_bounds, reason = "only Salsa can access mutable storage")]
-pub unsafe trait ZalsaDatabase: Any + ZalsaDatabaseMut {
+pub unsafe trait ZalsaDatabase: Any {
     /// Plumbing method: access both zalsa and zalsa-local at once.
     /// More efficient if you need both as it does only a single vtable dispatch.
     #[doc(hidden)]
@@ -45,6 +57,12 @@ pub unsafe trait ZalsaDatabase: Any + ZalsaDatabaseMut {
     /// Plumbing method: Access the internal salsa methods.
     #[doc(hidden)]
     fn zalsa(&self) -> &Zalsa;
+
+    /// Cancels other handles and waits for exclusive access to the storage.
+    ///
+    /// This can deadlock if the current thread holds another handle.
+    #[doc(hidden)]
+    fn zalsa_mut(&mut self) -> ZalsaMut<'_>;
 
     /// Access the thread-local state associated with this database
     #[doc(hidden)]

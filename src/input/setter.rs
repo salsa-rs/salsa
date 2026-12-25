@@ -1,6 +1,7 @@
 use std::marker::PhantomData;
 
 use crate::input::{Configuration, IngredientImpl, JarImpl};
+use crate::zalsa::ZalsaMut;
 use crate::{Durability, Runtime};
 
 /// Setter for a field of an input.
@@ -37,13 +38,8 @@ where
     C: Configuration,
     S: FnOnce(&mut C::Fields, F) -> F,
 {
-    pub fn new(
-        db: &'setter mut (impl ?Sized + crate::Database),
-        id: C::Struct,
-        field_index: usize,
-        setter: S,
-    ) -> Self {
-        let zalsa = db.zalsa_mut();
+    pub fn new(zalsa: ZalsaMut<'setter>, id: C::Struct, field_index: usize, setter: S) -> Self {
+        let zalsa = zalsa.into_inner();
         zalsa.new_revision();
         let (ingredient, runtime) = zalsa.ingredient_mut::<JarImpl<C>, IngredientImpl<C>>();
         SetterImpl {
