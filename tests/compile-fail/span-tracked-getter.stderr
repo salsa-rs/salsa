@@ -16,13 +16,18 @@ note: method defined here
 2 | pub struct MyTracked<'db> {
 3 |     field: u32,
   |     ^^^^^
+  |
+ ::: components/salsa-macro-rules/src/setup_tracked_struct.rs
+  |
+  |             impl<$db_lt> $Struct<$db_lt> {
+  |
 help: consider borrowing here
   |
 9 |     x.field(&22);
   |             +
 
 warning: variable does not need to be mutable
-  --> tests/compile-fail/span-tracked-getter.rs:13:9
+  --> tests/compile-fail/span-tracked-getter.rs:13:13
    |
 13 |     let mut db = salsa::DatabaseImpl::new();
    |         ----^^
