@@ -80,6 +80,10 @@ pub unsafe trait Configuration: Any {
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
 
+    /// Returns the downcaster for this query's database view, registering it if needed.
+    ///
+    /// The downcaster recovers `&Self::DbView` from a `RawDatabase` pointing to
+    /// any instance of the same concrete database type as `db`.
     fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
@@ -270,8 +274,8 @@ pub struct IngredientImpl<C: Configuration> {
     ///
     /// # Safety
     ///
-    /// The supplied database must be the same as the database used to construct the [`Views`]
-    /// instances that this downcaster was derived from.
+    /// The downcaster must be valid for the concrete type of the database
+    /// that owns this ingredient.
     view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
 
     /// The ingredient index we were assigned in the database.
