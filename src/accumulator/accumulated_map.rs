@@ -51,6 +51,19 @@ impl AccumulatedMap {
         self.map.clear()
     }
 
+    pub(crate) fn extend_from(&mut self, other: AccumulatedMap) {
+        for (index, acc) in other.map {
+            match self.map.entry(index) {
+                hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().extend_from(acc);
+                }
+                hashbrown::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(acc);
+                }
+            }
+        }
+    }
+
     pub fn allocation_size(&self) -> usize {
         self.map.allocation_size()
     }
