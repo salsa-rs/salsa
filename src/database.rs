@@ -243,6 +243,7 @@ mod persistence {
         /// Acquires exclusive storage access for the lifetime of the serializer.
         fn new(db: &'db mut dyn Database) -> Self {
             let zalsa = db.zalsa_mut().into_inner();
+            zalsa.prepare_snapshot();
             Self {
                 runtime: zalsa.runtime(),
                 ingredients: SerializeIngredients(zalsa),

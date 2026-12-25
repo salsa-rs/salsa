@@ -8,7 +8,6 @@ use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
 use crate::revision::AtomicRevision;
 use crate::salsa_struct::SalsaStructInDb;
-use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
@@ -195,7 +194,7 @@ pub(super) struct MemoHeader {
 impl MemoHeader {
     fn new(revision_now: Revision, revisions: QueryRevisions) -> Self {
         debug_assert!(
-            !revisions.verified_final.load(Ordering::Relaxed) || revisions.cycle_heads().is_empty(),
+            revisions.may_be_provisional() || revisions.cycle_heads().is_empty(),
             "Memo must be finalized if it has no cycle heads"
         );
         Self {
@@ -207,6 +206,10 @@ impl MemoHeader {
     #[inline]
     pub(super) fn origin(&self) -> QueryOriginRef<'_> {
         self.revisions.origin()
+    }
+
+    pub(super) fn abandon(&self, key: DatabaseKeyIndex) {
+        self.revisions.abandon(key);
     }
 
     fn can_evict_value(&self) -> bool {

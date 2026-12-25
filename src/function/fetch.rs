@@ -185,8 +185,18 @@ where
                 // check if there's a provisional value for this query
                 // Note we don't `validate_may_be_provisional` the memo here as we want to reuse an
                 // existing provisional memo if it exists
-                let last_provisional_memo = slot.get::<Memo<C>>().filter(|memo| {
+                let snapshot = slot.get::<Memo<C>>();
+                let snapshot_address = snapshot.map(std::ptr::from_ref);
+                let snapshot_abandoned =
+                    snapshot.is_some_and(|memo| memo.header.revisions.is_abandoned());
+                let same_attempt = || {
+                    slot.get::<Memo<C>>().map(std::ptr::from_ref) == snapshot_address
+                        && snapshot.is_some_and(|memo| memo.header.revisions.is_abandoned())
+                            == snapshot_abandoned
+                };
+                let last_provisional_memo = snapshot.filter(|memo| {
                     memo.header.verified_at.load() == zalsa.current_revision()
+                        && !memo.header.revisions.is_abandoned()
                         && memo.header.may_be_provisional()
                         && memo.header.revisions.iteration().cancellation_count()
                             == cancellation_count
@@ -202,9 +212,21 @@ where
                     // `cycle_initial` below so the callback can introduce a cycle marker or
                     // choose to preserve the previous participant value.
                     if revisions.cycle_heads().contains(&database_key_index) {
-                        revisions
-                            .cycle_heads()
-                            .remove_all_except(database_key_index);
+                        let reused =
+                            self.sync_table
+                                .with_cycle_claim(zalsa, zalsa_local, id, || {
+                                    if same_attempt() {
+                                        revisions
+                                            .cycle_heads()
+                                            .remove_all_except(database_key_index);
+                                        Some(())
+                                    } else {
+                                        None
+                                    }
+                                });
+                        if reused.is_none() {
+                            zalsa_local.unwind_stack_inversion();
+                        }
 
                         crate::tracing::debug!(
                             "hit cycle at {database_key_index:#?}, \
@@ -227,6 +249,7 @@ where
                 // Record reads on the initial memo so every query using the provisional value
                 // inherits them when flattening its dependencies.
                 let active_query = zalsa_local.push_query(database_key_index);
+                active_query.mark_cycle_initializer();
                 if C::CYCLE_STRATEGY == CycleRecoveryStrategy::Fixpoint
                     && let Some(previous) = last_provisional_memo
                 {
@@ -242,17 +265,23 @@ where
                 let revisions = complete_cycle_query(zalsa, active_query, iteration)
                     .revisions
                     .into_fixpoint_initial(database_key_index, iteration);
-                // The initial memo is replaced without transferring ownership of tracked structs.
-                assert!(
-                    revisions.tracked_struct_ids().is_empty(),
-                    "cycle initializers cannot directly create tracked structs; call another tracked query instead"
-                );
-                self.insert_memo(
-                    zalsa,
-                    id,
-                    Memo::new(Some(initial_value), zalsa.current_revision(), revisions),
-                    slot.index(),
-                )
+                let mut candidate = Some(Memo::new(
+                    Some(initial_value),
+                    zalsa.current_revision(),
+                    revisions,
+                ));
+                let published = self
+                    .sync_table
+                    .with_cycle_claim(zalsa, zalsa_local, id, || {
+                        if !same_attempt() {
+                            return None;
+                        }
+                        Some(self.insert_memo(zalsa, id, candidate.take().unwrap(), slot.index()))
+                    });
+                match published {
+                    Some(memo) => memo,
+                    _ => zalsa_local.unwind_stack_inversion(),
+                }
             }
         }
     }

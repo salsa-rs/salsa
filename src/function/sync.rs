@@ -4,6 +4,8 @@ use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 use std::hash::BuildHasher;
 
+use crate::function::Configuration;
+use crate::function::memo::{Memo, MemoHeader};
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::ZalsaLocal;
 use crate::runtime::{ClaimState, WaitResult, Waiters};
@@ -274,6 +276,25 @@ impl SyncTable {
         })
     }
 
+    /// A cycle initializer can run user code while the remote head abandons its wait.
+    /// Recheck both ownership and the dependency path before publishing into the head's slot.
+    pub(super) fn with_cycle_claim<R>(
+        &self,
+        zalsa: &Zalsa,
+        local: &ZalsaLocal,
+        key: Id,
+        publish: impl FnOnce() -> Option<R>,
+    ) -> Option<R> {
+        let hash = FxBuildHasher.hash_one(key);
+        let states = self.shard_for(hash).syncs.lock();
+        let state = states.find(hash, |state| state.key == key)?;
+        let (SyncOwner::Local(owner) | SyncOwner::Reclaimed(owner)) = state.owner() else {
+            return None;
+        };
+        let _cycle = zalsa.runtime().cycle_guard(local.id(), owner)?;
+        publish()
+    }
+
     /// Probes whether claiming the given key index would succeed, block, or form a cycle,
     /// without acquiring a claim, allocating, or mutating the dependency graph.
     pub(crate) fn peek_claim(
@@ -368,7 +389,7 @@ impl<'me> ClaimGuard<'me> {
 
     #[cold]
     #[inline(never)]
-    fn transfer(&self, new_owner: DatabaseKeyIndex) -> Option<WaitResult> {
+    fn transfer(&self, new_owner: DatabaseKeyIndex, memo: &MemoHeader) -> Option<WaitResult> {
         let source = self.database_key_index();
         let target_hash = FxBuildHasher.hash_one(new_owner.key_index());
         let target_shard = self
@@ -410,6 +431,11 @@ impl<'me> ClaimGuard<'me> {
             .find_entry(self.hash(), |state| state.key == self.key_index)
             .expect("transfer source must be claimed");
         let Some(transfer) = transfer else {
+            // The destination could withdraw its wait while its cooperative callback runs.
+            // Make the stale provisional value unavailable before any waiter can reclaim it.
+            memo.abandon(source);
+            #[cfg(feature = "persistence")]
+            self.zalsa.note_interrupted_outputs();
             self.release(entry.remove().0, WaitResult::Cancelled);
             return Some(WaitResult::StackInversion);
         };
@@ -419,17 +445,17 @@ impl<'me> ClaimGuard<'me> {
 
     /// A memo may have changed while waiting for a new owner. Refetch it in that case.
     #[inline]
-    pub(super) fn complete(mut self) -> bool {
+    pub(super) fn complete<C: Configuration>(mut self, memo: &Memo<C>) -> Option<&Memo<C>> {
         match std::mem::replace(&mut self.mode, ReleaseMode::Released) {
             ReleaseMode::TransferTo(destination) => {
-                if let Some(result) = self.transfer(destination) {
+                if let Some(result) = self.transfer(destination, &memo.header) {
                     result.check(self.zalsa_local);
-                    return true;
+                    return None;
                 }
             }
             mode => self.release_mode(mode, WaitResult::Completed),
         }
-        false
+        Some(memo)
     }
 
     /// Releases a claim after successful validation, including inside a panicking destructor.

@@ -13,6 +13,7 @@ impl MemoHeader {
         zalsa: &Zalsa,
         key: DatabaseKeyIndex,
         completed_query: &CompletedQuery,
+        forget_tracked: impl Fn(crate::tracked_struct::Identity),
     ) {
         let (QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges)) =
             self.origin()
@@ -24,7 +25,7 @@ impl MemoHeader {
         // that need to be reported as stale.
         for (identity, id) in &completed_query.stale_tracked_structs {
             let output = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
-            report_stale_output(zalsa, key, output);
+            report_stale_output(zalsa, key, output, &|| forget_tracked(*identity));
         }
 
         // Even collecting an empty `FxIndexSet` initializes the set on the stack.
@@ -42,12 +43,17 @@ impl MemoHeader {
 
         // Any outputs that were created in a previous revision but not the current one are stale.
         for output in stale_outputs {
-            report_stale_output(zalsa, key, output);
+            report_stale_output(zalsa, key, output, &|| {});
         }
     }
 }
 
-fn report_stale_output(zalsa: &Zalsa, key: DatabaseKeyIndex, output: DatabaseKeyIndex) {
+fn report_stale_output(
+    zalsa: &Zalsa,
+    key: DatabaseKeyIndex,
+    output: DatabaseKeyIndex,
+    on_remove: &dyn Fn(),
+) {
     zalsa.event(&|| {
         Event::new(EventKind::WillDiscardStaleOutput {
             execute_key: key,
@@ -55,5 +61,7 @@ fn report_stale_output(zalsa: &Zalsa, key: DatabaseKeyIndex, output: DatabaseKey
         })
     });
 
-    output.remove_stale_output(zalsa, key);
+    zalsa
+        .lookup_ingredient(output.ingredient_index())
+        .remove_stale_output(zalsa, key, output.key_index(), on_remove);
 }

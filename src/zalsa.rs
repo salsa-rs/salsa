@@ -173,6 +173,15 @@ pub struct Zalsa {
     event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync>>,
 
     yield_callback: Option<YieldCallback>,
+
+    #[cfg(feature = "persistence")]
+    snapshot_exclusions: crate::hash::FxHashSet<Id>,
+    #[cfg(feature = "persistence")]
+    interrupted_outputs: crate::sync::atomic::AtomicBool,
+
+    /// Slots displaced by a replay can still be borrowed until the revision advances.
+    deferred_stale_outputs:
+        crate::sync::Mutex<Vec<(crate::DatabaseKeyIndex, crate::DatabaseKeyIndex)>>,
 }
 
 /// All fields on Zalsa are locked behind [`Mutex`]es and [`RwLock`]s and cannot enter
@@ -199,6 +208,11 @@ impl Zalsa {
             memo_ingredient_indices: Default::default(),
             event_callback,
             yield_callback,
+            deferred_stale_outputs: Default::default(),
+            #[cfg(feature = "persistence")]
+            snapshot_exclusions: Default::default(),
+            #[cfg(feature = "persistence")]
+            interrupted_outputs: Default::default(),
             storage_id: NONCE.nonce(),
         };
 
@@ -493,11 +507,85 @@ impl Zalsa {
         self.runtime.last_changed_revision(durability)
     }
 
+    /// Query memos from an abandoned attempt are omitted from a snapshot. Their owned
+    /// structs and the outputs of queries keyed by those structs must be omitted with them.
+    #[cfg(feature = "persistence")]
+    pub(crate) fn prepare_snapshot(&mut self) {
+        use crate::sync::atomic::Ordering;
+
+        self.snapshot_exclusions.clear();
+        if self.deferred_stale_outputs.get_mut().is_empty()
+            && !self.interrupted_outputs.load(Ordering::Relaxed)
+        {
+            return;
+        }
+
+        let mut pending: Vec<_> = self
+            .deferred_stale_outputs
+            .get_mut()
+            .iter()
+            .map(|(_, output)| output.key_index())
+            .collect();
+        let mut children = FxHashMap::<Id, Vec<Id>>::default();
+        let mut still_interrupted = false;
+        for ingredient in self.ingredients() {
+            if let Some(function) = ingredient.as_function() {
+                // SAFETY: Preparation holds exclusive storage access.
+                unsafe {
+                    function.visit_output_owners(self, &mut |parent, revisions, interrupted| {
+                        let owned = revisions.tracked_struct_ids().iter().map(|(_, id)| *id);
+                        if interrupted {
+                            still_interrupted = true;
+                            pending.extend(owned.clone());
+                        }
+                        children.entry(parent).or_default().extend(owned);
+                    })
+                };
+            }
+        }
+        self.interrupted_outputs
+            .store(still_interrupted, Ordering::Relaxed);
+        while let Some(id) = pending.pop() {
+            if self.snapshot_exclusions.insert(id)
+                && let Some(owned) = children.remove(&id)
+            {
+                pending.extend(owned);
+            }
+        }
+    }
+
+    #[cfg(feature = "persistence")]
+    pub(crate) fn note_interrupted_outputs(&self) {
+        self.interrupted_outputs
+            .store(true, crate::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "persistence")]
+    pub(crate) fn snapshot_includes(&self, id: Id) -> bool {
+        !self.snapshot_exclusions.contains(&id)
+    }
+
+    pub(crate) fn defer_stale_output(
+        &self,
+        owner: crate::DatabaseKeyIndex,
+        output: crate::DatabaseKeyIndex,
+    ) {
+        self.deferred_stale_outputs.lock().push((owner, output));
+    }
+
     /// **NOT SEMVER STABLE**
     /// Triggers a new revision.
     #[doc(hidden)]
     pub fn new_revision(&mut self) -> Revision {
         let new_revision = self.runtime.new_revision();
+        while let Some(&(owner, output)) = self.deferred_stale_outputs.get_mut().last() {
+            // A discard observer can unwind before the slot is deleted. Keep its entry
+            // for the next revision until the write lock makes the deletion irrevocable.
+            self.lookup_ingredient(output.ingredient_index())
+                .remove_stale_output(self, owner, output.key_index(), &|| {
+                    self.deferred_stale_outputs.lock().pop();
+                });
+        }
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("new_revision", ?new_revision).entered();
 

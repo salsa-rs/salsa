@@ -52,7 +52,7 @@ impl DatabaseKeyIndex {
     pub(crate) fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
         zalsa
             .lookup_ingredient(self.ingredient_index())
-            .remove_stale_output(zalsa, executor, self.key_index())
+            .remove_stale_output(zalsa, executor, self.key_index(), &|| {})
     }
 
     pub(crate) fn mark_validated_output(

@@ -172,6 +172,12 @@ macro_rules! setup_tracked_struct {
                     ::std::array::from_fn(|_| $zalsa::AtomicRevision::new(current_revision))
                 }
 
+                fn fields_equal<$db_lt>(old: &Self::Fields<$db_lt>, new: &Self::Fields<$db_lt>) -> bool {
+                    $( $tracked_field_equality(&old.$absolute_tracked_index, &new.$absolute_tracked_index) && )*
+                    $( $untracked_field_equality(&old.$absolute_untracked_index, &new.$absolute_untracked_index) && )*
+                    true
+                }
+
                 fn update_fields<$db_lt>(
                     current_revision: $Revision,
                     revisions: &Self::Revisions,
