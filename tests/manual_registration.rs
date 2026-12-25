@@ -4,7 +4,7 @@ mod ingredients {
     #[salsa::input]
     pub(super) struct MyInput {
         #[returns(copy)]
-        field: u32,
+        pub(super) field: u32,
     }
 
     #[salsa::tracked]
@@ -92,4 +92,19 @@ fn multiple_databases() {
     let input = ingredients::MyInput::new(&db2, 3);
     let tracked = ingredients::track(&db2, input);
     assert_eq!(tracked.field(&db2), 3);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "was not registered")]
+fn setter_requires_registered_input() {
+    let source = DatabaseImpl {
+        storage: salsa::Storage::builder()
+            .ingredient::<ingredients::MyInput>()
+            .build(),
+    };
+    let input = ingredients::MyInput::new(&source, 1);
+
+    let mut other = DatabaseImpl::default();
+    let _setter = input.set_field(&mut other);
 }

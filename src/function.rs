@@ -387,8 +387,7 @@ where
         C::Eviction: HasCapacity,
     {
         let caster = C::register_downcaster(db);
-        let zalsa = db.zalsa_mut().into_inner();
-        let (ingredient, _) = zalsa.ingredient_mut::<C::Jar, Self>();
+        let ingredient = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
         // A restored memo can be validated before the first direct call to this query.
         ingredient.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);

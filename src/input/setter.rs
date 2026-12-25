@@ -26,7 +26,6 @@ pub trait Setter: Sized {
 pub struct SetterImpl<'setter, C: Configuration, S, F> {
     runtime: &'setter mut Runtime,
     id: C::Struct,
-    ingredient: &'setter mut IngredientImpl<C>,
     durability: Option<Durability>,
     field_index: usize,
     setter: S,
@@ -41,12 +40,16 @@ where
     pub fn new(zalsa: ZalsaMut<'setter>, id: C::Struct, field_index: usize, setter: S) -> Self {
         let zalsa = zalsa.into_inner();
         zalsa.new_revision();
-        let (ingredient, runtime) = zalsa.ingredient_mut::<JarImpl<C>, IngredientImpl<C>>();
+
+        // Catch missing registration even if the setter is dropped without writing.
+        if cfg!(debug_assertions) {
+            zalsa.lookup_jar_by_type::<JarImpl<C>>();
+        }
+
         SetterImpl {
-            runtime,
+            runtime: zalsa.runtime_mut(),
             id,
             field_index,
-            ingredient,
             durability: None,
             setter,
             phantom: PhantomData,
@@ -70,14 +73,13 @@ where
         let Self {
             runtime,
             id,
-            ingredient,
             durability,
             field_index,
             setter,
             phantom: _,
         } = self;
 
-        ingredient.set_field(runtime, id, field_index, durability, |tuple| {
+        IngredientImpl::<C>::set_field(runtime, id, field_index, durability, |tuple| {
             setter(tuple, value)
         })
     }

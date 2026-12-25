@@ -32,6 +32,14 @@ impl<'db> ZalsaMut<'db> {
     pub(crate) fn into_inner(self) -> &'db mut Zalsa {
         self.zalsa
     }
+
+    /// Borrow the first ingredient in jar `J`.
+    #[inline]
+    pub(crate) fn ingredient_mut<J: Jar, I: Ingredient>(self) -> &'db mut I {
+        let index = self.zalsa.lookup_jar_by_type::<J>();
+        let (ingredient, _) = self.zalsa.lookup_ingredient_mut(index);
+        ingredient.assert_type_mut::<I>()
+    }
 }
 
 /// Internal plumbing trait.
@@ -442,14 +450,6 @@ impl Zalsa {
 
         self.ingredient_to_id_struct_type_id_map
             .insert(index, (jar.id_struct_type_id)());
-    }
-
-    /// Borrow the first ingredient in jar `J` together with this database's runtime.
-    #[inline]
-    pub(crate) fn ingredient_mut<J: Jar, I: Ingredient>(&mut self) -> (&mut I, &mut Runtime) {
-        let index = self.lookup_jar_by_type::<J>();
-        let (ingredient, runtime) = self.lookup_ingredient_mut(index);
-        (ingredient.assert_type_mut::<I>(), runtime)
     }
 
     #[inline]
