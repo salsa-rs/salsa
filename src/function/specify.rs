@@ -1,13 +1,14 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
+use crate::attach::QueryDb;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
 use crate::sync::atomic::AtomicBool;
 use crate::table::memo::MemoSlot;
 use crate::tracked_struct::TrackedStructInDb;
-use crate::zalsa::{Zalsa, ZalsaDatabase};
+use crate::zalsa::Zalsa;
 use crate::zalsa_local::{OriginAndExtra, QueryOriginRef, QueryRevisions};
 use crate::{DatabaseKeyIndex, Id};
 
@@ -17,11 +18,14 @@ where
 {
     /// Specify the value for `key` *and* record that we did so.
     /// Used for explicit calls to `specify`, but not needed for pre-declared tracked struct fields.
-    pub fn specify_and_record<'db>(&'db self, db: &'db C::DbView, key: Id, value: C::Output<'db>)
+    pub fn specify_and_record<'db>(db: &'db C::DbView, key: Id, value: C::Output<'db>)
     where
         C::Input<'db>: TrackedStructInDb,
     {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let query = QueryDb::new(db);
+        let zalsas = query.zalsas();
+        let ingredient = super::fetch::ingredient::<C>(&query);
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // `specify` only works if the key is a tracked struct created in the current query.
         //
@@ -58,25 +62,24 @@ where
         // - a result that is NOT verified and has untracked inputs, which will re-execute (and likely panic)
 
         let revision = zalsa.current_revision();
-        let database_key_index = self.database_key_index(key);
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, key);
+        let database_key_index = ingredient.database_key_index(key);
+        let memo_ingredient_index = ingredient.memo_ingredient_index(zalsa, key);
 
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
-        let _claim_guard =
-            match self
-                .sync_table
-                .try_claim(zalsa, zalsa_local, key, Reentrancy::Deny)
-            {
-                ClaimResult::Claimed(guard) => guard,
-                ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
-                    // The one-shot query is already running and therefore wins this revision.
-                    return;
-                }
-            };
+        zalsas.unwind_if_revision_cancelled();
+        let _claim_guard = match ingredient
+            .sync_table
+            .try_claim(zalsas, key, Reentrancy::Deny)
+        {
+            ClaimResult::Claimed(guard) => guard,
+            ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
+                // The one-shot query is already running and therefore wins this revision.
+                return;
+            }
+        };
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
-        let old_memo = self.get_memo_from_table_for(zalsa, key, memo_ingredient_index);
+        let old_memo = ingredient.get_memo_from_table_for(zalsa, key, memo_ingredient_index);
 
         if let Some(old_memo) = old_memo
             && old_memo.header.verified_at.load() == revision
@@ -122,7 +125,7 @@ where
             completed_query
                 .stale_tracked_structs
                 .extend_from_slice(old_memo.header.revisions.tracked_struct_ids());
-            self.backdate_if_appropriate(
+            ingredient.backdate_if_appropriate(
                 old_memo,
                 database_key_index,
                 &mut completed_query.revisions,
@@ -140,7 +143,7 @@ where
             memo.tracing_debug(),
             key
         );
-        self.insert_memo(zalsa, key, memo, memo_ingredient_index);
+        ingredient.insert_memo(zalsa, key, memo, memo_ingredient_index);
 
         // Record that the current query *specified* a value for this cell.
         zalsa_local.add_output(database_key_index);

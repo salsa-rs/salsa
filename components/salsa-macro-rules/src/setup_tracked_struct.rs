@@ -140,7 +140,8 @@ macro_rules! setup_tracked_struct {
             }
 
             // SAFETY: The generated assertions above prove every field can be
-            // retained after erasing the database lifetime.
+            // retained after erasing the database lifetime. The ingredient lookup
+            // uses the supplied storage.
             unsafe impl $zalsa_struct::Configuration for $Configuration {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
@@ -163,6 +164,11 @@ macro_rules! setup_tracked_struct {
                 type Revisions = [$zalsa::AtomicRevision; $N];
 
                 type Struct<$db_lt> = $Struct<$db_lt>;
+
+                #[inline]
+                fn ingredient_for(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    Self::ingredient_(zalsa)
+                }
 
                 fn untracked_fields(fields: &Self::Fields<'_>) -> impl ::std::hash::Hash {
                     ( $( &fields.$absolute_untracked_index ),* )
@@ -337,11 +343,8 @@ macro_rules! setup_tracked_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient_(zalsa).new_struct(
-                        zalsa,zalsa_local,
-                        ($($field_id,)*)
-                    )
+                    let zalsas = db.zalsas();
+                    $zalsa_struct::new_struct::<$Configuration>(zalsas, ($($field_id,)*))
                 }
 
                 $(
@@ -351,8 +354,11 @@ macro_rules! setup_tracked_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let (zalsa, zalsa_local) = db.zalsas();
-                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::tracked_field(zalsa, zalsa_local, self, $relative_tracked_index);
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::tracked_field(
+                            db.zalsas(),
+                            self,
+                            $relative_tracked_index,
+                        );
                         $crate::return_mode_expression!(
                             $tracked_option,
                             $tracked_ty,

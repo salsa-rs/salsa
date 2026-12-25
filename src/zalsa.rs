@@ -17,10 +17,12 @@ use crate::{Database, Durability, Id, Revision};
 /// Internal plumbing trait.
 ///
 /// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
-/// is attached to a database struct. it Contains methods that give access
+/// is attached to a database struct. It contains methods that give access
 /// to the internal data from the `storage` field.
 ///
 /// # Safety
+///
+/// All accessors must return state from the same storage field owned by `self`.
 ///
 /// The system assumes this is implemented by a salsa procedural macro
 /// which makes use of private data from the [`Storage`](`crate::storage::Storage`) struct.
@@ -30,8 +32,11 @@ pub unsafe trait ZalsaDatabase: Any {
     /// Plumbing method: access both zalsa and zalsa-local at once.
     /// More efficient if you need both as it does only a single vtable dispatch.
     #[doc(hidden)]
-    fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
-        (self.zalsa(), self.zalsa_local())
+    fn zalsas(&self) -> Zalsas<'_> {
+        Zalsas {
+            zalsa: self.zalsa(),
+            local: self.zalsa_local(),
+        }
     }
 
     /// Plumbing method: Access the internal salsa methods.
@@ -47,6 +52,53 @@ pub unsafe trait ZalsaDatabase: Any {
     /// Access the thread-local state associated with this database
     #[doc(hidden)]
     fn zalsa_local(&self) -> &ZalsaLocal;
+}
+
+/// Shared and local state borrowed from the same database handle.
+///
+/// Only [`ZalsaDatabase::zalsas`] constructs this pair. Keeping the fields
+/// private prevents callers from mixing references from different handles.
+#[derive(Clone, Copy)]
+pub struct Zalsas<'db> {
+    zalsa: &'db Zalsa,
+    local: &'db ZalsaLocal,
+}
+
+impl<'db> Zalsas<'db> {
+    #[inline]
+    pub const fn zalsa(self) -> &'db Zalsa {
+        self.zalsa
+    }
+
+    #[inline]
+    pub(crate) const fn local(self) -> &'db ZalsaLocal {
+        self.local
+    }
+
+    #[inline]
+    pub fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
+        (self.zalsa, self.local)
+    }
+
+    /// Starts unwinding the stack if the current revision is cancelled.
+    ///
+    /// This method can be called by query implementations that perform
+    /// potentially expensive computations, in order to speed up propagation of
+    /// cancellation.
+    ///
+    /// Cancellation will automatically be triggered by salsa on any query
+    /// invocation.
+    #[inline]
+    pub(crate) fn unwind_if_revision_cancelled(self) {
+        self.zalsa
+            .event(&|| crate::Event::new(crate::EventKind::WillCheckCancellation));
+        if self.local.should_trigger_local_cancellation() {
+            self.local.unwind_cancelled();
+        }
+        if self.zalsa.runtime().load_cancellation_flag() {
+            self.local.unwind_pending_write();
+        }
+    }
 }
 
 pub fn views<Db: ?Sized + Database>(db: &Db) -> &Views {
@@ -305,25 +357,6 @@ impl Zalsa {
         self.ingredients_vec
             .iter()
             .map(|ingredient| ingredient.as_ref())
-    }
-
-    /// Starts unwinding the stack if the current revision is cancelled.
-    ///
-    /// This method can be called by query implementations that perform
-    /// potentially expensive computations, in order to speed up propagation of
-    /// cancellation.
-    ///
-    /// Cancellation will automatically be triggered by salsa on any query
-    /// invocation.
-    #[inline]
-    pub(crate) fn unwind_if_revision_cancelled(&self, zalsa_local: &ZalsaLocal) {
-        self.event(&|| crate::Event::new(crate::EventKind::WillCheckCancellation));
-        if zalsa_local.should_trigger_local_cancellation() {
-            zalsa_local.unwind_cancelled();
-        }
-        if self.runtime().load_cancellation_flag() {
-            zalsa_local.unwind_pending_write();
-        }
     }
 
     pub(crate) fn next_memo_ingredient_index(

@@ -40,7 +40,8 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
-pub use interned_arguments::{InternedArguments, InternedArgumentsConfiguration};
+pub use fetch::fetch;
+pub use interned_arguments::InternedArguments;
 
 pub type Memo<C> = memo::Memo<C>;
 
@@ -53,6 +54,7 @@ pub type Memo<C> = memo::Memo<C>;
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
 ///
+/// `ingredient_for` must resolve this query's ingredient in the supplied storage.
 /// `register_downcaster` must return a downcaster valid for the concrete type of `db`.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
@@ -79,6 +81,10 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>
+    where
+        Self: Sized;
 
     /// Returns the downcaster for this query's database view, registering it if needed.
     ///
@@ -366,19 +372,6 @@ where
         }
     }
 
-    /// Set the view-caster for this tracked function ingredient, if it has
-    /// not already been initialized.
-    #[inline]
-    pub fn get_or_init(
-        &self,
-        view_caster: impl FnOnce() -> DatabaseDownCaster<C::DbView>,
-    ) -> &Self {
-        // Note that we must set this lazily as we don't have access to the database
-        // type when ingredients are registered into the `Zalsa`.
-        self.view_caster.get_or_init(view_caster);
-        self
-    }
-
     #[inline]
     pub fn database_key_index(&self, key: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.index, key)
@@ -393,7 +386,7 @@ where
         let caster = C::register_downcaster(db);
         let ingredient = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
         // A restored memo can be validated before the first direct call to this query.
-        ingredient.get_or_init(|| caster);
+        ingredient.view_caster.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);
     }
 
@@ -550,7 +543,7 @@ where
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         _zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
