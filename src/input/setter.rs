@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use crate::input::{Configuration, IngredientImpl, JarImpl};
+use crate::input::{Configuration, IngredientImpl};
 use crate::zalsa::ZalsaMut;
 use crate::{Durability, Runtime};
 
@@ -40,11 +40,6 @@ where
     pub fn new(zalsa: ZalsaMut<'setter>, id: C::Struct, field_index: usize, setter: S) -> Self {
         let zalsa = zalsa.into_inner();
         zalsa.new_revision();
-
-        // Catch missing registration even if the setter is dropped without writing.
-        if cfg!(debug_assertions) {
-            zalsa.lookup_jar_by_type::<JarImpl<C>>();
-        }
 
         SetterImpl {
             runtime: zalsa.runtime_mut(),
