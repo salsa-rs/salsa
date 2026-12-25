@@ -48,14 +48,7 @@ pub unsafe trait ZalsaDatabase: Any {
     fn zalsa_local(&self) -> &ZalsaLocal;
 }
 
-/// Nonce type representing the underlying database storage.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
-#[cfg(not(feature = "inventory"))]
-pub struct StorageNonce;
-
-// Generator for storage nonces.
-#[cfg(not(feature = "inventory"))]
-static NONCE: crate::nonce::NonceGenerator<StorageNonce> = crate::nonce::NonceGenerator::new();
+static NONCE: crate::nonce::NonceGenerator = crate::nonce::NonceGenerator::new();
 
 /// An ingredient index identifies a particular [`Ingredient`] in the database.
 ///
@@ -134,8 +127,7 @@ type JarMap = HashMap<TypeId, (IngredientIndex, u32), BuildHasherDefault<TypeIdH
 ///
 /// **NOT SEMVER STABLE.**
 pub struct Zalsa {
-    #[cfg(not(feature = "inventory"))]
-    nonce: crate::nonce::Nonce<StorageNonce>,
+    pub(crate) storage_id: crate::StorageId,
 
     /// Map from the [`IngredientIndex::as_usize`][] of a salsa struct to a list of
     /// [ingredient-indices](`IngredientIndex`) for tracked functions that have this salsa struct
@@ -190,8 +182,7 @@ impl Zalsa {
             runtime: Runtime::default(),
             memo_ingredient_indices: Default::default(),
             event_callback,
-            #[cfg(not(feature = "inventory"))]
-            nonce: NONCE.nonce(),
+            storage_id: NONCE.nonce(),
         };
 
         // Collect and initialize all registered ingredients.
@@ -271,11 +262,6 @@ impl Zalsa {
         let types = || self.ingredients().map(|ingredient| ingredient.type_id());
         let (jars, slots) = LAYOUT.get_or_init(|| (self.jar_map.clone(), types().collect()));
         self.jar_map == *jars && types().eq(slots.iter().copied())
-    }
-
-    #[cfg(not(feature = "inventory"))]
-    pub(crate) fn nonce(&self) -> crate::nonce::Nonce<StorageNonce> {
-        self.nonce
     }
 
     pub(crate) fn runtime(&self) -> &Runtime {

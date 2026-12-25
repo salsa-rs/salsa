@@ -82,24 +82,11 @@ impl NewMemoIngredientIndices for MemoIngredientIndices {
     }
 }
 
-/// This type is to [`MemoIngredientIndex`] what [`IngredientIndices`] is to [`IngredientIndex`]:
-/// since enums can contain different ingredient indices, they can also have different memo indices,
-/// so we need to keep track of them.
+/// Maps each concrete [`IngredientIndex`] of a supertype to its memo slot.
 ///
-/// This acts a map from [`IngredientIndex`] to [`MemoIngredientIndex`] but implemented
-/// via a slice for fast lookups, trading memory for speed. With these changes, lookups are `O(1)`
-/// instead of `O(n)`.
-///
-/// A database tends to have few ingredients (i), less function ingredients and even less
-/// function ingredients targeting `#[derive(Supertype)]` enums (e).
-/// While this is bounded as `O(i * e)` memory usage, the average case is significantly smaller: a
-/// function ingredient targeting enums only stores a slice whose length corresponds to the largest
-/// ingredient index's _value_. For example, if we have the ingredient indices `[2, 6, 17]`, then we
-/// will allocate a slice whose length is `17 + 1`.
-///
-/// Assuming a heavy example scenario of 1000 ingredients (500 of which are function ingredients, 100
-/// of which are enum targeting functions) this would come out to a maximum possibly memory usage of
-/// 4bytes * 1000 * 100 ~= 0.38MB which is negligible.
+/// Variants can store the same function's memo at different indices. A dense
+/// slice gives constant-time lookup and needs one entry per index through
+/// the largest variant index, including gaps.
 pub struct MemoIngredientIndices {
     indices: Box<[MemoIngredientIndex]>,
 }
