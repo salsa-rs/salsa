@@ -75,3 +75,18 @@ fn test1() {
     "#]]
     .assert_debug_eq(&compute::accumulated::<Integers>(&db, l1));
 }
+
+#[test]
+fn accumulated_rejects_a_suspended_handle_before_fetch() {
+    let db = salsa::DatabaseImpl::new();
+    let input = List::new(&db, 7, None);
+    salsa::attach(&db, || {
+        salsa::with_suspended_database_for_prewarm(|| {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                compute::accumulated::<Integers>(&db, input)
+            }));
+            assert!(result.is_err());
+        });
+        assert_eq!(compute::accumulated::<Integers>(&db, input)[0].0, 7);
+    });
+}

@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 
 use crate::hash::TypeIdHasher;
 use crate::ingredient::{Ingredient, Jar};
-use crate::runtime::Runtime;
+use crate::runtime::{Runtime, YieldCallback, YieldOutcome, YieldWaker};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa_local::ZalsaLocal;
@@ -29,7 +29,20 @@ pub unsafe trait ZalsaDatabase: Any {
     /// Plumbing method: access both zalsa and zalsa-local at once.
     /// More efficient if you need both as it does only a single vtable dispatch.
     #[doc(hidden)]
+    #[inline]
     fn zalsas(&self) -> (&Zalsa, &ZalsaLocal) {
+        let (zalsa, local) = self.zalsas_raw();
+        // Generated field accessors and constructors may run outside an attach scope.
+        crate::attach::check_suspended_access(zalsa, local);
+        (zalsa, local)
+    }
+
+    /// Plumbing method: access both zalsa and zalsa-local without checking
+    /// for a suspended handle. Used by `attach_query`, which checks suspension
+    /// on its own cold path.
+    #[doc(hidden)]
+    #[inline]
+    fn zalsas_raw(&self) -> (&Zalsa, &ZalsaLocal) {
         (self.zalsa(), self.zalsa_local())
     }
 
@@ -158,6 +171,8 @@ pub struct Zalsa {
     runtime: Runtime,
 
     event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync>>,
+
+    yield_callback: Option<YieldCallback>,
 }
 
 /// All fields on Zalsa are locked behind [`Mutex`]es and [`RwLock`]s and cannot enter
@@ -170,6 +185,7 @@ impl RefUnwindSafe for Zalsa {}
 impl Zalsa {
     pub(crate) fn new(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
+        yield_callback: Option<YieldCallback>,
         jars: Vec<ErasedJar>,
     ) -> Self {
         let mut zalsa = Self {
@@ -182,6 +198,7 @@ impl Zalsa {
             runtime: Runtime::default(),
             memo_ingredient_indices: Default::default(),
             event_callback,
+            yield_callback,
             storage_id: NONCE.nonce(),
         };
 
@@ -509,9 +526,20 @@ impl Zalsa {
     }
 
     #[inline(always)]
+    pub(crate) fn has_event_callback(&self) -> bool {
+        self.event_callback.is_some()
+    }
+
+    #[inline(always)]
     pub fn event(&self, event: &dyn Fn() -> crate::Event) {
         if self.event_callback.is_some() {
             self.event_cold(event);
+        }
+    }
+
+    pub(crate) fn event_while_blocked(&self, event: impl FnOnce() -> crate::Event) {
+        if let Some(callback) = &self.event_callback {
+            crate::attach::observe_wait(|| callback(event()));
         }
     }
 
@@ -521,6 +549,13 @@ impl Zalsa {
     pub fn event_cold(&self, event: &dyn Fn() -> crate::Event) {
         let event_callback = self.event_callback.as_ref().unwrap();
         event_callback(event());
+    }
+
+    #[inline(always)]
+    pub(crate) fn yield_callback(
+        &self,
+    ) -> Option<&(dyn Fn(&YieldWaker) -> YieldOutcome + Send + Sync)> {
+        self.yield_callback.as_deref()
     }
 }
 
@@ -640,7 +675,7 @@ fn shared_layout_requires_matching_ingredient_types() {
     #[salsa::accumulator]
     struct Second;
 
-    let mut db = Zalsa::new(None, vec![]);
+    let mut db = Zalsa::new(None, None, vec![]);
     assert!(db.matches_shared_layout());
 
     // A custom jar can return another ingredient type at the same index.

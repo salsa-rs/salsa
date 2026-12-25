@@ -3,7 +3,7 @@ use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
-use crate::function::sync::{ClaimGuard, ClaimResult};
+use crate::function::sync::{ClaimGuard, ClaimResult, PeekResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
 use std::sync::atomic::Ordering;
@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
-use crate::{Cancelled, Id, Revision};
+use crate::{Id, Revision};
 
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
@@ -172,11 +172,8 @@ where
                 Reentrancy::Deny,
             ) {
                 ClaimResult::Claimed(guard) => guard,
-                ClaimResult::Running(blocked_on) => {
-                    let _ = blocked_on.block_on(zalsa);
-                    return ColdResult::Retry;
-                }
-                ClaimResult::Cycle { .. } => {
+                ClaimResult::Retry => return ColdResult::Retry,
+                ClaimResult::Cycle => {
                     return ColdResult::Verified(maybe_changed_after_cold_cycle(
                         zalsa_local,
                         database_key_index,
@@ -188,6 +185,7 @@ where
             // Load the current memo after claiming the query because it may have changed while
             // this query was blocked on another thread.
             let Some(old_memo) = memo_slot.get_erased() else {
+                claim_guard.release_verified();
                 return ColdResult::Verified(VerifyResult::changed());
             };
 
@@ -199,13 +197,27 @@ where
                 old_memo = old_header.tracing_debug(old_memo.has_value()),
             );
 
-            if old_header.verify_memo(
-                db,
-                &claim_guard,
-                cycle_recovery_strategy,
-                #[cfg(feature = "detailed-trace")]
-                old_memo.has_value(),
-            ) {
+            let verified = if zalsa.has_event_callback() {
+                zalsa_local.classify_unwind(|| {
+                    old_header.verify_memo(
+                        db,
+                        &claim_guard,
+                        cycle_recovery_strategy,
+                        #[cfg(feature = "detailed-trace")]
+                        old_memo.has_value(),
+                    )
+                })
+            } else {
+                old_header.verify_memo(
+                    db,
+                    &claim_guard,
+                    cycle_recovery_strategy,
+                    #[cfg(feature = "detailed-trace")]
+                    old_memo.has_value(),
+                )
+            };
+            if verified {
+                claim_guard.release_verified();
                 return ColdResult::Verified(if old_header.revisions.changed_at > revision {
                     VerifyResult::changed()
                 } else {
@@ -222,6 +234,7 @@ where
                     old_memo,
                 }
             } else {
+                claim_guard.release_verified();
                 ColdResult::Verified(VerifyResult::changed())
             }
         }
@@ -245,6 +258,7 @@ where
                 let old_memo = old_memo.downcast::<C>();
 
                 if old_memo.value.is_none() {
+                    claim_guard.release_verified();
                     return Some(VerifyResult::changed());
                 }
 
@@ -753,14 +767,14 @@ fn validate_same_iteration(
 
         match function
             .sync_table()
-            .peek_claim(zalsa, head_key_index, Reentrancy::Deny)
+            .peek_claim(zalsa, zalsa_local, head_key_index)
         {
-            ClaimResult::Claimed(()) => return false,
-            ClaimResult::Running(running) => {
-                crate::tracing::trace!("Ingredient {head_database_key:?} is running: {running:?}");
+            PeekResult::Unclaimed => return false,
+            PeekResult::Running => {
+                crate::tracing::trace!("Ingredient {head_database_key:?} is running");
                 return false;
             }
-            ClaimResult::Cycle { .. } => {
+            PeekResult::Cycle | PeekResult::TransferredToCaller => {
                 // Waiting for this head would form a cycle, so this query participates in it.
                 crate::tracing::trace!("Waiting for {head_database_key:?} results in a cycle");
             }
@@ -786,7 +800,7 @@ fn validate_same_iteration(
                 if verified_at == zalsa.current_revision()
                     && iteration.cancellation_count() == zalsa.runtime().cancellation_count()
                 {
-                    Cancelled::PropagatedPanic.throw();
+                    zalsa_local.unwind_propagated_panic();
                 }
                 false
             }

@@ -366,7 +366,7 @@ macro_rules! setup_tracked_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let zalsa = db.zalsa();
+                        let (zalsa, _) = db.zalsas();
                         let fields = $zalsa_struct::IngredientImpl::<$Configuration>::untracked_field(zalsa, self);
                         $crate::return_mode_expression!(
                             $untracked_option,

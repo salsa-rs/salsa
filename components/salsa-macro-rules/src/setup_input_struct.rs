@@ -293,7 +293,7 @@ macro_rules! setup_input_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + salsa::Database,
                     {
-                        let zalsa = db.zalsa();
+                        let (zalsa, _) = db.zalsas();
                         $Configuration::ingredient_(zalsa).get_singleton_input(zalsa)
                     }
 

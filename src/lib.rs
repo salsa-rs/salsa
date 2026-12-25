@@ -310,12 +310,14 @@ pub use self::nonce::StorageId;
 pub use self::return_mode::SalsaAsDeref;
 pub use self::return_mode::SalsaAsRef;
 pub use self::revision::Revision;
-pub use self::runtime::Runtime;
+pub use self::runtime::{Runtime, YieldOutcome, YieldWaker};
 pub use self::salsa_value::SalsaValue;
 pub use self::storage::{Storage, StorageHandle};
 pub use self::zalsa::IngredientIndex;
-pub use self::zalsa_local::CancellationToken;
-pub use crate::attach::{attach, attach_allow_change, with_attached_database};
+pub use self::zalsa_local::{CancellationToken, with_abandon_on_contention};
+pub use crate::attach::{
+    attach, attach_allow_change, with_attached_database, with_suspended_database_for_prewarm,
+};
 pub use crate::interned::{HashEqLike, Lookup};
 
 pub mod prelude {

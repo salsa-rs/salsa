@@ -1,6 +1,6 @@
 pub(crate) use maybe_changed_after::VerifyResult;
 pub(crate) use memo::ErasedMemo;
-pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner, SyncTable};
+pub(crate) use sync::{ClaimGuard, PeekResult, Reentrancy, SyncGuard, SyncOwner, SyncTable};
 
 use std::any::Any;
 use std::fmt;

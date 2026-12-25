@@ -7,7 +7,7 @@ use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
 use crate::zalsa::Zalsa;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Cancelled, DatabaseKeyIndex, Id};
+use crate::{DatabaseKeyIndex, Id};
 
 impl<C> IngredientImpl<C>
 where
@@ -114,11 +114,8 @@ where
             .try_claim(zalsa, zalsa_local, id, Reentrancy::Allow)
         {
             ClaimResult::Claimed(guard) => guard,
-            ClaimResult::Running(blocked_on) => {
-                let _ = blocked_on.block_on(zalsa);
-                return None;
-            }
-            ClaimResult::Cycle { .. } => {
+            ClaimResult::Retry => return None,
+            ClaimResult::Cycle => {
                 return Some(self.fetch_cold_cycle(
                     zalsa,
                     zalsa_local,
@@ -135,14 +132,27 @@ where
 
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
-            && old_memo.header.verify_memo(
-                db.into(),
-                &claim_guard,
-                C::CYCLE_STRATEGY,
-                #[cfg(feature = "detailed-trace")]
-                true,
-            )
+            && if zalsa.has_event_callback() {
+                zalsa_local.classify_unwind(|| {
+                    old_memo.header.verify_memo(
+                        db.into(),
+                        &claim_guard,
+                        C::CYCLE_STRATEGY,
+                        #[cfg(feature = "detailed-trace")]
+                        true,
+                    )
+                })
+            } else {
+                old_memo.header.verify_memo(
+                    db.into(),
+                    &claim_guard,
+                    C::CYCLE_STRATEGY,
+                    #[cfg(feature = "detailed-trace")]
+                    true,
+                )
+            }
         {
+            claim_guard.release_verified();
             return Some(old_memo);
         }
 
@@ -185,7 +195,7 @@ where
                     let revisions = &memo.header.revisions;
                     // Don't replace a poisoned memo from this execution with a new initial value.
                     if memo.value.is_none() {
-                        Cancelled::PropagatedPanic.throw();
+                        zalsa_local.unwind_propagated_panic();
                     }
 
                     // An existing cycle head can reuse its memo directly. Otherwise, call
