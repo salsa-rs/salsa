@@ -234,11 +234,6 @@ macro_rules! setup_tracked_fn {
             // a `SalsaValue` or the same `'static` type for every database lifetime.
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
             unsafe impl $zalsa::function::Configuration for $Configuration {
-                #[inline]
-                fn register_downcaster(db: &Self::DbView) -> $zalsa::DatabaseDownCaster<Self::DbView> {
-                    *<dyn $Db as $Db>::zalsa_register_downcaster(db)
-                }
-
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
@@ -257,6 +252,11 @@ macro_rules! setup_tracked_fn {
                 type Eviction = $Eviction;
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
+
+                #[inline]
+                fn register_downcaster(db: &Self::DbView) -> $zalsa::DatabaseDownCaster<Self::DbView> {
+                    *<dyn $Db as $Db>::zalsa_register_downcaster(db)
+                }
 
                 $($values_equal)+
 

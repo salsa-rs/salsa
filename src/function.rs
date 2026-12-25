@@ -55,8 +55,6 @@ pub type Memo<C> = memo::Memo<C>;
 ///
 /// `register_downcaster` must return a downcaster valid for the concrete type of `db`.
 pub unsafe trait Configuration: Any {
-    fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
-
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;
@@ -81,6 +79,8 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to

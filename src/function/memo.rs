@@ -543,10 +543,6 @@ mod _memory_usage {
 
     // SAFETY: `NonZeroUsize` is `'static` and contains no database lifetime.
     unsafe impl super::Configuration for DummyConfiguration {
-        fn register_downcaster(_: &Self::DbView) -> crate::views::DatabaseDownCaster<Self::DbView> {
-            unreachable!()
-        }
-
         const DEBUG_NAME: &'static str = "";
         const LOCATION: Location = Location { file: "", line: 0 };
         const PERSIST: bool = false;
@@ -557,6 +553,10 @@ mod _memory_usage {
         type Input<'db> = ();
         type Output<'db> = NonZeroUsize;
         type Eviction = crate::function::eviction::NoopEviction;
+
+        fn register_downcaster(_: &Self::DbView) -> crate::views::DatabaseDownCaster<Self::DbView> {
+            unreachable!()
+        }
 
         fn values_equal<'db>(_: &Self::Output<'db>, _: &Self::Output<'db>) -> bool {
             unimplemented!()
