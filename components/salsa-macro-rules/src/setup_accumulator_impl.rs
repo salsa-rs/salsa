@@ -31,12 +31,12 @@ macro_rules! setup_accumulator_impl {
             }
 
             fn $ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<$Struct> {
-                static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Struct>> =
-                    $zalsa::IngredientCache::new();
+                static $CACHE: $zalsa::IngredientCache<
+                    $zalsa_struct::IngredientImpl<$Struct>,
+                    $zalsa_struct::JarImpl<$Struct>,
+                > = $zalsa::IngredientCache::new();
 
-                // SAFETY: The ingredient at offset 0 in `JarImpl<$Struct>` has type
-                // `IngredientImpl<$Struct>`.
-                unsafe { $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Struct>, 0>(zalsa) }
+                $CACHE.get(zalsa)
             }
 
             impl $zalsa::Accumulator for $Struct {

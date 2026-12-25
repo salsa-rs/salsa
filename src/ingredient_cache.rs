@@ -1,250 +1,115 @@
-pub use imp::IngredientCache;
+use std::marker::PhantomData;
 
+use crate::ingredient::{Ingredient, Jar};
 #[cfg(feature = "inventory")]
-mod imp {
-    use crate::IngredientIndex;
-    use crate::plumbing::{Ingredient, Jar};
-    use crate::sync::atomic::{self, AtomicU32, Ordering};
-    use crate::zalsa::Zalsa;
+use crate::sync::atomic::AtomicU32;
+#[cfg(not(feature = "inventory"))]
+use crate::sync::atomic::AtomicU64;
+use crate::sync::atomic::Ordering;
+use crate::zalsa::Zalsa;
 
-    use std::any::{TypeId, type_name};
-    use std::marker::PhantomData;
+type Invariant<T> = PhantomData<fn(T) -> T>;
 
-    /// Caches an ingredient index.
-    ///
-    /// Note that all ingredients are statically registered with `inventory`, so their
-    /// indices should be stable across any databases.
-    pub struct IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        ingredient_index: AtomicU32,
-        // Cache hits use `assert_type_unchecked`, so `I` must be invariant.
-        phantom: PhantomData<fn(I) -> I>,
-    }
+/// Caches the index of ingredient `I` at `OFFSET` in jar `J`.
+///
+/// With inventory, databases share an index only when their jar ranges and
+/// ingredient types match. Other databases resolve the jar locally.
+/// Without inventory, an index is specific to one storage nonce.
+pub struct IngredientCache<I, J, const OFFSET: u32 = 0> {
+    #[cfg(feature = "inventory")]
+    index: AtomicU32,
+    #[cfg(not(feature = "inventory"))]
+    nonce_and_index: AtomicU64,
+    // An initialized cache must keep its exact ingredient and jar types.
+    marker: Invariant<(I, J)>,
+}
 
-    impl<I> Default for IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-
-    impl<I> IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        const UNINITIALIZED: u32 = u32::MAX;
-
-        /// Create a new cache
-        pub const fn new() -> Self {
-            Self {
-                ingredient_index: atomic::AtomicU32::new(Self::UNINITIALIZED),
-                phantom: PhantomData,
-            }
-        }
-
-        /// Get a reference to the ingredient in the database.
-        ///
-        /// If the ingredient index is not already in the cache, it will be loaded and cached.
-        ///
-        /// # Safety
-        ///
-        /// Ingredient `OFFSET` in `J` must have type `I`.
-        pub unsafe fn get_or_create<'db, J: Jar, const OFFSET: usize>(
-            &self,
-            zalsa: &'db Zalsa,
-        ) -> &'db I {
-            let mut ingredient_index = self.ingredient_index.load(Ordering::Acquire);
-            if ingredient_index == Self::UNINITIALIZED {
-                ingredient_index = get_or_create_index_slow(
-                    &self.ingredient_index,
-                    zalsa,
-                    TypeId::of::<J>(),
-                    type_name::<J>(),
-                    OFFSET,
-                )
-                .as_u32();
-            };
-
-            // SAFETY: `ingredient_index` is initialized from a valid `IngredientIndex`.
-            let ingredient_index = unsafe { IngredientIndex::new_unchecked(ingredient_index) };
-
-            // SAFETY: There are a two cases here:
-            // - The jar was looked up because the data was uncached. In this case, the caller
-            //   guarantees the index is in-bounds and has the correct type.
-            // - The index was cached. While the current database might not be the same database
-            //   the ingredient was initially loaded from, the `inventory` feature is enabled, so
-            //   ingredient indices are stable across databases. Thus the index is still in-bounds
-            //   and has the correct type.
-            unsafe {
-                zalsa
-                    .lookup_ingredient_unchecked(ingredient_index)
-                    .assert_type_unchecked()
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn get_or_create_index_slow(
-        cached_index: &AtomicU32,
-        zalsa: &Zalsa,
-        jar_type_id: TypeId,
-        jar_type_name: &'static str,
-        ingredient_offset: usize,
-    ) -> IngredientIndex {
-        let ingredient_index = zalsa
-            .lookup_jar_by_type_id(jar_type_id, jar_type_name)
-            .at_offset(ingredient_offset);
-
-        // It doesn't matter if we overwrite any stores, as the jar lookup should
-        // always return the same index when the `inventory` feature is enabled.
-        cached_index.store(ingredient_index.as_u32(), Ordering::Release);
-
-        ingredient_index
+impl<I, J, const OFFSET: u32> Default for IngredientCache<I, J, OFFSET> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
-#[cfg(not(feature = "inventory"))]
-mod imp {
-    use crate::IngredientIndex;
-    use crate::nonce::Nonce;
-    use crate::plumbing::{Ingredient, Jar};
-    use crate::sync::atomic::{AtomicU64, Ordering};
-    use crate::zalsa::{StorageNonce, Zalsa};
-
-    use std::any::{TypeId, type_name};
-    use std::marker::PhantomData;
-    use std::mem;
-
-    const UNINITIALIZED: u64 = 0;
-
-    /// Caches an ingredient index.
-    ///
-    /// With manual registration, ingredient indices can vary across databases,
-    /// but we can retain most of the benefit by optimizing for the the case of
-    /// a single database.
-    pub struct IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        // A packed representation of `Option<(Nonce<StorageNonce>, IngredientIndex)>`.
-        //
-        // This allows us to replace a lock in favor of an atomic load. This works thanks to `Nonce`
-        // having a niche, which means the entire type can fit into an `AtomicU64`.
-        cached_data: AtomicU64,
-        // Cache hits use `assert_type_unchecked`, so `I` must be invariant.
-        phantom: PhantomData<fn(I) -> I>,
-    }
-
-    impl<I> Default for IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        fn default() -> Self {
-            Self::new()
+impl<I, J, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(feature = "inventory")]
+            index: AtomicU32::new(u32::MAX),
+            #[cfg(not(feature = "inventory"))]
+            nonce_and_index: AtomicU64::new(0),
+            marker: PhantomData,
         }
     }
+}
 
-    impl<I> IngredientCache<I>
-    where
-        I: Ingredient,
-    {
-        /// Create a new cache
-        pub const fn new() -> Self {
-            Self {
-                cached_data: AtomicU64::new(UNINITIALIZED),
-                phantom: PhantomData,
-            }
-        }
+impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
+    /// Resolve this ingredient in `zalsa`. Panics on a mismatched registration.
+    #[inline]
+    pub fn get<'db>(&self, zalsa: &'db Zalsa) -> &'db I {
+        #[cfg(feature = "inventory")]
+        let cached = zalsa.shared_ingredient(self.index.load(Ordering::Acquire));
 
-        /// Get a reference to the ingredient in the database.
-        ///
-        /// If the ingredient is not already in the cache, it will be created.
-        ///
-        /// # Safety
-        ///
-        /// Ingredient `OFFSET` in `J` must have type `I`.
-        #[inline(always)]
-        pub unsafe fn get_or_create<'db, J: Jar, const OFFSET: usize>(
-            &self,
-            zalsa: &'db Zalsa,
-        ) -> &'db I {
-            let index = self.get_or_create_index::<J, OFFSET>(zalsa);
-
-            // SAFETY: There are a two cases here:
-            // - The jar was looked up because the data was uncached for the provided database.
-            //   In this case, the caller guarantees the index is in-bounds and has the correct
-            //   type.
-            // - We verified the index was cached for the same database, by the nonce check.
-            //   Thus the initial safety argument still applies.
-            unsafe {
-                zalsa
-                    .lookup_ingredient_unchecked(index)
-                    .assert_type_unchecked::<I>()
-            }
-        }
-
-        fn get_or_create_index<J: Jar, const OFFSET: usize>(
-            &self,
-            zalsa: &Zalsa,
-        ) -> IngredientIndex {
-            const _: () = assert!(
-                mem::size_of::<(Nonce<StorageNonce>, IngredientIndex)>() == mem::size_of::<u64>()
-            );
-
-            let cached_data = self.cached_data.load(Ordering::Acquire);
-            if cached_data == UNINITIALIZED {
-                return get_or_create_index_slow(
-                    &self.cached_data,
-                    zalsa,
-                    TypeId::of::<J>(),
-                    type_name::<J>(),
-                    OFFSET,
-                );
+        #[cfg(not(feature = "inventory"))]
+        let (cached, cache_was_empty) = {
+            let packed = self.nonce_and_index.load(Ordering::Acquire);
+            let nonce = (packed >> 32) as u32;
+            let cached = if nonce == zalsa.nonce().into_u32().get() {
+                zalsa.ingredient_at(packed as u32)
+            } else {
+                None
             };
+            (cached, packed == 0)
+        };
 
-            // Unpack our `u64` into the nonce and index.
-            //
-            // SAFETY: The lower bits of `cached_data` are initialized from a valid `IngredientIndex`.
-            let index = unsafe { IngredientIndex::new_unchecked(cached_data as u32) };
-
-            let nonce = (cached_data >> u32::BITS) as u32;
-
-            // The data was cached for a different database, we have to ensure the ingredient was
-            // created in ours. Keep this call statically dispatched because this is the hot path
-            // for programs that use multiple databases.
-            if zalsa.nonce().into_u32().get() != nonce {
-                return zalsa.lookup_jar_by_type::<J>().at_offset(OFFSET);
-            }
-
-            index
+        if let Some(ingredient) = cached {
+            debug_assert!(ingredient.type_id() == std::any::TypeId::of::<I>());
+            // SAFETY: resolve checks the type before publishing an index. A hit
+            // refers to that storage or an identical sequence of ingredient types.
+            // Registered ingredients cannot change type and the cache is invariant in I.
+            return unsafe { &*std::ptr::from_ref(ingredient).cast::<I>() };
         }
+
+        self.resolve(
+            zalsa,
+            #[cfg(not(feature = "inventory"))]
+            cache_was_empty,
+        )
     }
 
     #[cold]
     #[inline(never)]
-    fn get_or_create_index_slow(
-        cache: &AtomicU64,
-        zalsa: &Zalsa,
-        jar_type_id: TypeId,
-        jar_type_name: &'static str,
-        ingredient_offset: usize,
-    ) -> IngredientIndex {
-        let index = zalsa
-            .lookup_jar_by_type_id(jar_type_id, jar_type_name)
-            .at_offset(ingredient_offset);
-        let nonce = zalsa.nonce().into_u32().get() as u64;
-        let packed = (nonce << u32::BITS) | (index.as_u32() as u64);
-        debug_assert_ne!(packed, UNINITIALIZED);
+    fn resolve<'db>(
+        &self,
+        zalsa: &'db Zalsa,
+        #[cfg(not(feature = "inventory"))] cache_was_empty: bool,
+    ) -> &'db I {
+        let (first, count) =
+            zalsa.jar_range(std::any::TypeId::of::<J>(), std::any::type_name::<J>());
+        assert!(OFFSET < count, "ingredient offset outside the jar");
+        let index = first.as_u32() + OFFSET;
+        let ingredient = zalsa
+            .ingredient_at(index)
+            .expect("ingredient index outside the database")
+            .assert_type::<I>();
 
-        // Discard the result, whether we won over the cache or not doesn't matter.
-        _ = cache.compare_exchange(UNINITIALIZED, packed, Ordering::Release, Ordering::Relaxed);
+        #[cfg(feature = "inventory")]
+        if index < zalsa.shared_ingredient_count() {
+            self.index.store(index, Ordering::Release);
+        }
 
-        // Use our locally computed index regardless of which one was cached.
-        index
+        // Once a database has populated the cache, no other database can replace it.
+        #[cfg(not(feature = "inventory"))]
+        if cache_was_empty {
+            let nonce = u64::from(zalsa.nonce().into_u32().get());
+            let packed = (nonce << 32) | u64::from(index);
+            _ = self.nonce_and_index.compare_exchange(
+                0,
+                packed,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+        }
+
+        ingredient
     }
 }

@@ -372,7 +372,7 @@ pub mod plumbing {
     pub use crate::views::DatabaseDownCaster;
     pub use crate::zalsa::{
         ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, register_jar,
-        transmute_data_ptr, views,
+        views,
     };
     pub use crate::zalsa_local::ZalsaLocal;
 
