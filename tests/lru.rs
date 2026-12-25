@@ -261,7 +261,8 @@ fn lru_capacity_uses_the_returned_downcaster() {
             // All DatabaseImpl instances can use the same cast. Only the first
             // instance registers it in its own views.
             static CASTER: OnceLock<DatabaseDownCaster<dyn Db>> = OnceLock::new();
-            CASTER.get_or_init(|| *views(self).add::<Self, dyn Db>(|db| db))
+            // SAFETY: The coercion only adds the vtable for `dyn Db`.
+            CASTER.get_or_init(|| unsafe { *views(self).add::<Self, dyn Db>(|db| db) })
         }
 
         fn downcast(&self) -> &dyn Db {

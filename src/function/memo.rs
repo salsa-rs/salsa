@@ -554,7 +554,9 @@ mod _memory_usage {
         type Output<'db> = NonZeroUsize;
         type Eviction = crate::function::eviction::NoopEviction;
 
-        fn register_downcaster(_: &Self::DbView) -> crate::views::DatabaseDownCaster<Self::DbView> {
+        fn register_downcaster(
+            _: &Self::DbView,
+        ) -> &crate::views::DatabaseDownCaster<Self::DbView> {
             unreachable!()
         }
 

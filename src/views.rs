@@ -20,6 +20,7 @@ pub struct Views {
 
 #[derive(Copy, Clone)]
 struct ViewCaster {
+    source_type_id: TypeId,
     /// The id of the target type `dyn DbView` that we can cast to.
     target_type_id: TypeId,
 
@@ -31,8 +32,12 @@ struct ViewCaster {
 }
 
 impl ViewCaster {
-    fn new<DbView: ?Sized + Any>(func: DatabaseDownCasterSig<DbView>) -> ViewCaster {
+    fn new<DbView: ?Sized + Any>(
+        source_type_id: TypeId,
+        func: DatabaseDownCasterSig<DbView>,
+    ) -> ViewCaster {
         ViewCaster {
+            source_type_id,
             target_type_id: TypeId::of::<DbView>(),
             type_name: std::any::type_name::<DbView>(),
             // SAFETY: We are type erasing for storage, taking care of unerasing before we call
@@ -47,13 +52,12 @@ impl ViewCaster {
 type ErasedDatabaseDownCasterSig = unsafe fn(RawDatabase<'_>) -> NonNull<()>;
 type DatabaseDownCasterSig<DbView> = unsafe fn(RawDatabase<'_>) -> NonNull<DbView>;
 
-/// A typed view of the cast function. Only `Views` needs the target type ID
-/// and name, so each query ingredient can cache just the function pointer.
+/// A registered cast, including the concrete database type it accepts.
 #[repr(transparent)]
-pub struct DatabaseDownCaster<DbView: ?Sized>(
-    ErasedDatabaseDownCasterSig,
-    PhantomData<fn() -> DbView>,
-);
+pub struct DatabaseDownCaster<DbView: ?Sized>(ViewCaster, PhantomData<fn(&DbView) -> &DbView>);
+
+/// Only the checked function pointer is cached in each query ingredient.
+pub(crate) struct CheckedDownCaster<DbView: ?Sized>(DatabaseDownCasterSig<DbView>);
 
 impl<DbView: ?Sized> Copy for DatabaseDownCaster<DbView> {}
 impl<DbView: ?Sized> Clone for DatabaseDownCaster<DbView> {
@@ -63,24 +67,29 @@ impl<DbView: ?Sized> Clone for DatabaseDownCaster<DbView> {
 }
 
 impl<DbView: ?Sized + Any> DatabaseDownCaster<DbView> {
-    /// Downcast `db` to `DbView`.
-    ///
+    pub(crate) fn checked_for(&self, db: &DbView) -> CheckedDownCaster<DbView> {
+        assert_eq!(
+            self.0.source_type_id,
+            db.type_id(),
+            "wrong database type for view"
+        );
+        // SAFETY: The registry checked the target type before returning this caster.
+        let cast = unsafe {
+            mem::transmute::<ErasedDatabaseDownCasterSig, DatabaseDownCasterSig<DbView>>(
+                self.0.cast,
+            )
+        };
+        CheckedDownCaster(cast)
+    }
+}
+
+impl<DbView: ?Sized> CheckedDownCaster<DbView> {
     /// # Safety
     ///
-    /// The caller must ensure that `db` is of the correct type.
-    #[inline]
-    pub unsafe fn downcast_unchecked<'db>(&self, db: RawDatabase<'db>) -> &'db DbView {
-        // SAFETY: The caller must ensure that `db` is of the correct type.
-        // The returned pointer is live for `'db` due to construction of the downcaster functions.
-        unsafe { (self.unerased_downcaster())(db).as_ref() }
-    }
-
-    #[inline]
-    fn unerased_downcaster(&self) -> DatabaseDownCasterSig<DbView> {
-        // SAFETY: The type-erased function pointer is guaranteed to be ABI compatible for `DbView`
-        unsafe {
-            mem::transmute::<ErasedDatabaseDownCasterSig, DatabaseDownCasterSig<DbView>>(self.0)
-        }
+    /// `db` must belong to the ingredient that checked this cast.
+    pub(crate) unsafe fn downcast_unchecked<'db>(&self, db: RawDatabase<'db>) -> &'db DbView {
+        // SAFETY: The database has the checked type and the registered cast preserves its lifetime.
+        unsafe { (self.0)(db).as_ref() }
     }
 }
 
@@ -88,7 +97,9 @@ impl Views {
     pub(crate) fn new<Db: Database>() -> Self {
         let source_type_id = TypeId::of::<Db>();
         let view_casters = boxcar::Vec::new();
-        view_casters.push(ViewCaster::new::<dyn Database>(|db| db.ptr.cast::<Db>()));
+        view_casters.push(ViewCaster::new::<dyn Database>(source_type_id, |db| {
+            db.ptr.cast::<Db>()
+        }));
         Self {
             source_type_id,
             view_casters,
@@ -96,7 +107,12 @@ impl Views {
     }
 
     /// Add a new downcaster to `dyn DbView`.
-    pub fn add<Concrete: 'static, DbView: ?Sized + Any>(
+    ///
+    /// # Safety
+    ///
+    /// For every live `Concrete`, `func` must return a pointer to the same
+    /// database viewed as `DbView`, with the correct metadata and provenance.
+    pub unsafe fn add<Concrete: 'static, DbView: ?Sized + Any>(
         &self,
         func: fn(NonNull<Concrete>) -> NonNull<DbView>,
     ) -> &DatabaseDownCaster<DbView> {
@@ -111,8 +127,8 @@ impl Views {
             .iter()
             .find(|(_, u)| u.target_type_id == target_type_id)
         {
-            // SAFETY: The target type matches and `DatabaseDownCaster` is transparent over `cast`.
-            return unsafe { &*(&raw const caster.cast).cast::<DatabaseDownCaster<DbView>>() };
+            // SAFETY: The target type matches and `DatabaseDownCaster` is transparent over `ViewCaster`.
+            return unsafe { &*std::ptr::from_ref(caster).cast::<DatabaseDownCaster<DbView>>() };
         }
 
         // SAFETY: We are type erasing the function pointer for storage, and we will unerase it
@@ -122,23 +138,23 @@ impl Views {
                 func,
             )
         };
-        let caster = ViewCaster::new::<DbView>(caster);
+        let caster = ViewCaster::new::<DbView>(self.source_type_id, caster);
         let idx = self.view_casters.push(caster);
         // SAFETY: We registered this cast for `DbView` and `DatabaseDownCaster` is transparent over it.
-        unsafe { &*(&raw const self.view_casters[idx].cast).cast::<DatabaseDownCaster<DbView>>() }
+        unsafe { &*(&raw const self.view_casters[idx]).cast::<DatabaseDownCaster<DbView>>() }
     }
 
-    /// Retrieve an downcaster function to `dyn DbView`.
+    /// Retrieve the registered downcaster for `DbView`.
     ///
     /// # Panics
     ///
-    /// If the underlying type of `db` is not the same as the database type this downcasts was created for.
+    /// Panics if no downcaster has been registered for `DbView`.
     pub fn downcaster_for<DbView: ?Sized + Any>(&self) -> &DatabaseDownCaster<DbView> {
         let view_type_id = TypeId::of::<DbView>();
         for (_, view) in self.view_casters.iter() {
             if view.target_type_id == view_type_id {
-                // SAFETY: The target type matches and `DatabaseDownCaster` is transparent over `cast`.
-                return unsafe { &*(&raw const view.cast).cast::<DatabaseDownCaster<DbView>>() };
+                // SAFETY: The target type matches and `DatabaseDownCaster` is transparent over `ViewCaster`.
+                return unsafe { &*std::ptr::from_ref(view).cast::<DatabaseDownCaster<DbView>>() };
             }
         }
 
