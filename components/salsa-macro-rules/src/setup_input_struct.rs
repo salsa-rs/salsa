@@ -162,14 +162,6 @@ macro_rules! setup_input_struct {
                         CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
                     }
                 }
-
-                pub fn ingredient_mut(zalsa_mut: &mut $zalsa::Zalsa) -> (&mut $zalsa_struct::IngredientImpl<Self>, &mut $zalsa::Runtime) {
-                    zalsa_mut.new_revision();
-                    let index = zalsa_mut.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
-                    let (ingredient, runtime) = zalsa_mut.lookup_ingredient_mut(index);
-                    let ingredient = ingredient.assert_type_mut::<$zalsa_struct::IngredientImpl<Self>>();
-                    (ingredient, runtime)
-                }
             }
 
             impl $zalsa::FromId for $Struct {
@@ -288,13 +280,10 @@ macro_rules! setup_input_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let zalsa = db.zalsa_mut();
-                        let (ingredient, revision) = $Configuration::ingredient_mut(zalsa);
-                        $zalsa::input::SetterImpl::new(
-                            revision,
+                        $zalsa::input::SetterImpl::<$Configuration, _, _>::new(
+                            db.zalsa_mut(),
                             self,
                             $field_index,
-                            ingredient,
                             |fields, f| ::std::mem::replace(&mut fields.$field_index, f),
                         )
                     }

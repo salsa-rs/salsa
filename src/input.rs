@@ -168,7 +168,7 @@ impl<C: Configuration> IngredientImpl<C> {
     ///
     /// # Parameters
     ///
-    /// * `runtime`, the salsa runtiem
+    /// * `runtime`, the Salsa runtime
     /// * `id`, id of the input struct
     /// * `field_index`, index of the field that will be changed
     /// * `durability`, durability of the new value. If omitted, uses the durability of the previous value.
@@ -177,8 +177,7 @@ impl<C: Configuration> IngredientImpl<C> {
     /// # Panics
     ///
     /// Panics if the field's current durability is [`Durability::NEVER_CHANGE`].
-    pub fn set_field<R>(
-        &mut self,
+    fn set_field<R>(
         runtime: &mut Runtime,
         id: C::Struct,
         field_index: usize,
@@ -189,8 +188,9 @@ impl<C: Configuration> IngredientImpl<C> {
 
         let data_raw = Self::data_raw(runtime.table(), id);
 
-        // SAFETY: We hold `&mut` on the runtime so no `&`-references can be active.
-        // Also, we don't access any other data from the table while `r` is active.
+        // SAFETY: The lookup checks the slot's type and bounds. Exclusive access
+        // to the runtime rules out outstanding borrows of the slot, and we don't
+        // access the table again while `data` is borrowed.
         let data = unsafe { &mut *data_raw };
 
         assert_ne!(

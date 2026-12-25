@@ -19,7 +19,7 @@ use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -52,6 +52,8 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
+///
+/// `register_downcaster` must return a downcaster valid for the concrete type of `db`.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
@@ -77,6 +79,12 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    /// Returns the downcaster for this query's database view, registering it if needed.
+    ///
+    /// The downcaster recovers `&Self::DbView` from a `RawDatabase` pointing to
+    /// any instance of the same concrete database type as `db`.
+    fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to
@@ -266,8 +274,8 @@ pub struct IngredientImpl<C: Configuration> {
     ///
     /// # Safety
     ///
-    /// The supplied database must be the same as the database used to construct the [`Views`]
-    /// instances that this downcaster was derived from.
+    /// The downcaster must be valid for the concrete type of the database
+    /// that owns this ingredient.
     view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
 
     /// The ingredient index we were assigned in the database.
@@ -377,11 +385,16 @@ where
     }
 
     /// Set eviction capacity. Only available when eviction policy supports it.
-    pub fn set_capacity(&mut self, capacity: usize)
+    pub fn set_capacity(db: &mut C::DbView, capacity: usize)
     where
+        C: plumbing::HasJar,
         C::Eviction: HasCapacity,
     {
-        self.eviction.set_capacity(capacity);
+        let caster = C::register_downcaster(db);
+        let ingredient = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
+        // A restored memo can be validated before the first direct call to this query.
+        ingredient.get_or_init(|| caster);
+        ingredient.eviction.set_capacity(capacity);
     }
 
     fn insert_memo<'db>(

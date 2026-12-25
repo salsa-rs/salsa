@@ -38,12 +38,11 @@ pub unsafe trait ZalsaDatabase: Any {
     #[doc(hidden)]
     fn zalsa(&self) -> &Zalsa;
 
-    /// Plumbing method: Access the internal salsa methods for mutating the database.
+    /// Cancels other handles and waits for exclusive access to the storage.
     ///
-    /// **WARNING:** Triggers cancellation to other database handles.
-    /// This can lead to deadlock!
+    /// This can deadlock if the current thread holds another handle.
     #[doc(hidden)]
-    fn zalsa_mut(&mut self) -> &mut Zalsa;
+    fn zalsa_mut(&mut self) -> ZalsaMut<'_>;
 
     /// Access the thread-local state associated with this database
     #[doc(hidden)]
@@ -425,9 +424,8 @@ impl Zalsa {
             .insert(index, (jar.id_struct_type_id)());
     }
 
-    /// **NOT SEMVER STABLE**
-    #[doc(hidden)]
-    pub fn lookup_ingredient_mut(
+    #[inline]
+    pub(crate) fn lookup_ingredient_mut(
         &mut self,
         index: IngredientIndex,
     ) -> (&mut dyn Ingredient, &mut Runtime) {
@@ -498,6 +496,34 @@ impl Zalsa {
     pub fn event_cold(&self, event: &dyn Fn() -> crate::Event) {
         let event_callback = self.event_callback.as_ref().unwrap();
         event_callback(event());
+    }
+}
+
+/// Exclusive access to a database's storage.
+///
+/// Only Salsa can access the underlying `&mut Zalsa`. Exposing it would let
+/// callers swap storage between databases with different downcasters.
+pub struct ZalsaMut<'db> {
+    zalsa: &'db mut Zalsa,
+}
+
+impl<'db> ZalsaMut<'db> {
+    #[inline]
+    pub(crate) fn new(zalsa: &'db mut Zalsa) -> Self {
+        Self { zalsa }
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> &'db mut Zalsa {
+        self.zalsa
+    }
+
+    /// Borrow the first ingredient in jar `J`.
+    #[inline]
+    pub(crate) fn ingredient_mut<J: Jar, I: Ingredient>(self) -> &'db mut I {
+        let index = self.zalsa.lookup_jar_by_type::<J>();
+        let (ingredient, _) = self.zalsa.lookup_ingredient_mut(index);
+        ingredient.assert_type_mut::<I>()
     }
 }
 

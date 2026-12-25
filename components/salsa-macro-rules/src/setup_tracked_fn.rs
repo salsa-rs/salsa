@@ -121,6 +121,11 @@ macro_rules! setup_tracked_fn {
                 const KIND: $zalsa::JarKind = $zalsa::JarKind::TrackedFn;
             }
 
+            impl $zalsa::HasJar for $Configuration {
+                type Jar = $fn_name;
+                const KIND: $zalsa::JarKind = <$fn_name as $zalsa::HasJar>::KIND;
+            }
+
             static $FN_CACHE: $zalsa::IngredientCache<$zalsa::function::IngredientImpl<$Configuration>> =
                 $zalsa::IngredientCache::new();
 
@@ -206,17 +211,7 @@ macro_rules! setup_tracked_fn {
                     unsafe {
                         $FN_CACHE.get_or_create::<$fn_name, 0>(zalsa)
                     }
-                    .get_or_init(|| *<dyn $Db as $Db>::zalsa_register_downcaster(db))
-                }
-
-                pub fn fn_ingredient_mut(db: &mut dyn $Db) -> &mut $zalsa::function::IngredientImpl<Self> {
-                    let view = *<dyn $Db as $Db>::zalsa_register_downcaster(db);
-                    let zalsa_mut = db.zalsa_mut();
-                    let index = zalsa_mut.lookup_jar_by_type::<$fn_name>();
-                    let (ingredient, _) = zalsa_mut.lookup_ingredient_mut(index);
-                    let ingredient = ingredient.assert_type_mut::<$zalsa::function::IngredientImpl<Self>>();
-                    ingredient.get_or_init(|| view);
-                    ingredient
+                    .get_or_init(|| <Self as $zalsa::function::Configuration>::register_downcaster(db))
                 }
 
                 $zalsa::macro_if! { $needs_interner =>
@@ -257,6 +252,11 @@ macro_rules! setup_tracked_fn {
                 type Eviction = $Eviction;
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
+
+                #[inline]
+                fn register_downcaster(db: &Self::DbView) -> $zalsa::DatabaseDownCaster<Self::DbView> {
+                    *<dyn $Db as $Db>::zalsa_register_downcaster(db)
+                }
 
                 $($values_equal)+
 
@@ -398,7 +398,7 @@ macro_rules! setup_tracked_fn {
                     /// will block until that snapshot is dropped -- if that snapshot
                     /// is owned by the current thread, this could trigger deadlock.
                     fn $setter(db: &mut dyn $Db, value: usize) {
-                        $Configuration::fn_ingredient_mut(db).set_capacity(value);
+                        $zalsa::function::IngredientImpl::<$Configuration>::set_capacity(db, value);
                     }
                 )?
 

@@ -52,7 +52,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// will block until that snapshot is dropped -- if that snapshot
     /// is owned by the current thread, this could trigger deadlock.
     fn trigger_lru_eviction(&mut self) {
-        let zalsa_mut = self.zalsa_mut();
+        let zalsa_mut = self.zalsa_mut().into_inner();
         zalsa_mut.evict_lru();
     }
 
@@ -69,7 +69,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     ///
     /// Panics if `durability` is [`Durability::NEVER_CHANGE`].
     fn synthetic_write(&mut self, durability: Durability) {
-        let zalsa_mut = self.zalsa_mut();
+        let zalsa_mut = self.zalsa_mut().into_inner();
         zalsa_mut.new_revision();
         zalsa_mut.runtime_mut().report_tracked_write(durability);
     }
@@ -200,7 +200,7 @@ mod persistence {
         where
             D: serde::Deserializer<'db>,
         {
-            DeserializeDatabase(self.zalsa_mut()).deserialize(deserializer)
+            DeserializeDatabase(self.zalsa_mut().into_inner()).deserialize(deserializer)
         }
     }
 
@@ -214,7 +214,7 @@ mod persistence {
     impl<'db> SerializeDatabase<'db> {
         /// Acquires exclusive storage access for the lifetime of the serializer.
         fn new(db: &'db mut dyn Database) -> Self {
-            let zalsa = db.zalsa_mut();
+            let zalsa = db.zalsa_mut().into_inner();
             Self {
                 runtime: zalsa.runtime(),
                 ingredients: SerializeIngredients(zalsa),
