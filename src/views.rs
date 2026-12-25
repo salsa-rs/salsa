@@ -20,7 +20,10 @@ pub struct Views {
 
 #[derive(Copy, Clone)]
 struct ViewCaster {
+    /// The type ID of the concrete database that `cast` expects.
+    /// Each query ingredient checks this against its database before caching `cast`.
     source_type_id: TypeId,
+
     /// The id of the target type `dyn DbView` that we can cast to.
     target_type_id: TypeId,
 
