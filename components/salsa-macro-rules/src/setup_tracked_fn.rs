@@ -121,6 +121,11 @@ macro_rules! setup_tracked_fn {
                 const KIND: $zalsa::JarKind = $zalsa::JarKind::TrackedFn;
             }
 
+            impl $zalsa::HasJar for $Configuration {
+                type Jar = $fn_name;
+                const KIND: $zalsa::JarKind = <$fn_name as $zalsa::HasJar>::KIND;
+            }
+
             static $FN_CACHE: $zalsa::IngredientCache<$zalsa::function::IngredientImpl<$Configuration>> =
                 $zalsa::IngredientCache::new();
 
@@ -206,7 +211,7 @@ macro_rules! setup_tracked_fn {
                     unsafe {
                         $FN_CACHE.get_or_create::<$fn_name, 0>(zalsa)
                     }
-                    .get_or_init(|| *<dyn $Db as $Db>::zalsa_register_downcaster(db))
+                    .get_or_init(|| <Self as $zalsa::function::Configuration>::register_downcaster(db))
                 }
 
                 $zalsa::macro_if! { $needs_interner =>
@@ -229,6 +234,11 @@ macro_rules! setup_tracked_fn {
             // a `SalsaValue` or the same `'static` type for every database lifetime.
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
             unsafe impl $zalsa::function::Configuration for $Configuration {
+                #[inline]
+                fn register_downcaster(db: &Self::DbView) -> $zalsa::DatabaseDownCaster<Self::DbView> {
+                    *<dyn $Db as $Db>::zalsa_register_downcaster(db)
+                }
+
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
                     line: line!(),
@@ -388,9 +398,7 @@ macro_rules! setup_tracked_fn {
                     /// will block until that snapshot is dropped -- if that snapshot
                     /// is owned by the current thread, this could trigger deadlock.
                     fn $setter(db: &mut dyn $Db, value: usize) {
-                        // Register the view without consulting the global ingredient cache.
-                        <dyn $Db as $Db>::zalsa_register_downcaster(db);
-                        $zalsa::function::IngredientImpl::<$Configuration>::set_capacity::<Self>(db, value);
+                        $zalsa::function::IngredientImpl::<$Configuration>::set_capacity(db, value);
                     }
                 )?
 

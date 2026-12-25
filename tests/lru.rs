@@ -245,6 +245,47 @@ fn lru_capacity_uses_the_local_jar_index() {
     read::set_lru_capacity(&mut b, 3);
 }
 
+#[cfg(feature = "accumulator")]
+#[test]
+fn lru_capacity_uses_the_returned_downcaster() {
+    use std::sync::OnceLock;
+
+    use salsa::plumbing::{DatabaseDownCaster, views};
+    use salsa::{Accumulator, DatabaseImpl};
+
+    #[salsa::db]
+    trait Db: salsa::Database {}
+
+    impl Db for DatabaseImpl {
+        fn zalsa_register_downcaster(&self) -> &DatabaseDownCaster<dyn Db> {
+            // All DatabaseImpl instances can use the same cast. Only the first
+            // instance registers it in its own views.
+            static CASTER: OnceLock<DatabaseDownCaster<dyn Db>> = OnceLock::new();
+            CASTER.get_or_init(|| *views(self).add::<Self, dyn Db>(|db| db))
+        }
+
+        fn downcast(&self) -> &dyn Db {
+            self
+        }
+    }
+
+    #[salsa::accumulator]
+    #[derive(Debug, PartialEq)]
+    struct Seen(u32);
+
+    #[salsa::tracked(returns(copy), lru = 1)]
+    fn read(db: &dyn Db, a: u32, b: u32) -> u32 {
+        Seen(a + b).accumulate(db);
+        a + b
+    }
+
+    for _ in 0..2 {
+        let mut db = DatabaseImpl::default();
+        read::set_lru_capacity(&mut db, 2);
+        assert_eq!(read::accumulated::<Seen>(&db, 20, 22), [&Seen(42)]);
+    }
+}
+
 #[cfg(feature = "persistence")]
 #[test]
 fn lru_capacity_initializes_the_view_for_a_restored_dependency() {

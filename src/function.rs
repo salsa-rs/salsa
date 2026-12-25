@@ -52,7 +52,11 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
+///
+/// `register_downcaster` must return a downcaster valid for the concrete type of `db`.
 pub unsafe trait Configuration: Any {
+    fn register_downcaster(db: &Self::DbView) -> DatabaseDownCaster<Self::DbView>;
+
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;
@@ -377,16 +381,15 @@ where
     }
 
     /// Set eviction capacity. Only available when eviction policy supports it.
-    pub fn set_capacity<J: plumbing::Jar>(db: &mut C::DbView, capacity: usize)
+    pub fn set_capacity(db: &mut C::DbView, capacity: usize)
     where
+        C: plumbing::HasJar,
         C::Eviction: HasCapacity,
     {
-        let zalsa = db.zalsa_mut();
-        let index = zalsa.lookup_jar_by_type::<J>();
-        let (ingredient, _, views) = zalsa.lookup_ingredient_mut(index);
-        let ingredient = ingredient.assert_type_mut::<Self>();
+        let caster = C::register_downcaster(db);
+        let (ingredient, _) = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
         // A restored memo can be validated before the first direct call to this query.
-        ingredient.get_or_init(|| *views.downcaster_for::<C::DbView>());
+        ingredient.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);
     }
 
