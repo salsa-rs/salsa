@@ -1,5 +1,0 @@
-error[E0614]: type `salsa::plumbing::ZalsaMut<'_>` cannot be dereferenced
- --> tests/compile-fail/borrow_database_storage.rs:2:25
-  |
-2 |     let _storage = &mut *db.zalsa_mut();
-  |                         ^^^^^^^^^^^^^^^ can't be dereferenced
