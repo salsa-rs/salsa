@@ -67,8 +67,9 @@ where
         revision: crate::Revision,
     ) -> VerifyResult {
         let data = <super::IngredientImpl<C>>::data_raw(zalsa.table(), input);
-        // SAFETY: The table checks the slot's type and initialization. Even during updates
-        // and reuse, writers only borrow `revisions` shared and update it atomically.
+        // SAFETY: The table checks the slot's type and initialization.
+        // Updates and slot reuse leave `revisions` in place and update
+        // each field revision atomically through a shared reference.
         let field_changed_at = unsafe { (&(*data).revisions)[self.field_index].load() };
         VerifyResult::changed_if(field_changed_at > revision)
     }
