@@ -14,34 +14,6 @@ use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
 use crate::{Database, Durability, Id, Revision};
 
-/// Exclusive access to a database's storage.
-///
-/// Only Salsa can access the underlying `&mut Zalsa`. Exposing it would let
-/// callers swap storage between databases with different downcasters.
-pub struct ZalsaMut<'db> {
-    zalsa: &'db mut Zalsa,
-}
-
-impl<'db> ZalsaMut<'db> {
-    #[inline]
-    pub(crate) fn new(zalsa: &'db mut Zalsa) -> Self {
-        Self { zalsa }
-    }
-
-    #[inline]
-    pub(crate) fn into_inner(self) -> &'db mut Zalsa {
-        self.zalsa
-    }
-
-    /// Borrow the first ingredient in jar `J`.
-    #[inline]
-    pub(crate) fn ingredient_mut<J: Jar, I: Ingredient>(self) -> &'db mut I {
-        let index = self.zalsa.lookup_jar_by_type::<J>();
-        let (ingredient, _) = self.zalsa.lookup_ingredient_mut(index);
-        ingredient.assert_type_mut::<I>()
-    }
-}
-
 /// Internal plumbing trait.
 ///
 /// [`ZalsaDatabase`] is created automatically when [`#[salsa::db]`](`crate::db`)
@@ -524,6 +496,34 @@ impl Zalsa {
     pub fn event_cold(&self, event: &dyn Fn() -> crate::Event) {
         let event_callback = self.event_callback.as_ref().unwrap();
         event_callback(event());
+    }
+}
+
+/// Exclusive access to a database's storage.
+///
+/// Only Salsa can access the underlying `&mut Zalsa`. Exposing it would let
+/// callers swap storage between databases with different downcasters.
+pub struct ZalsaMut<'db> {
+    zalsa: &'db mut Zalsa,
+}
+
+impl<'db> ZalsaMut<'db> {
+    #[inline]
+    pub(crate) fn new(zalsa: &'db mut Zalsa) -> Self {
+        Self { zalsa }
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> &'db mut Zalsa {
+        self.zalsa
+    }
+
+    /// Borrow the first ingredient in jar `J`.
+    #[inline]
+    pub(crate) fn ingredient_mut<J: Jar, I: Ingredient>(self) -> &'db mut I {
+        let index = self.zalsa.lookup_jar_by_type::<J>();
+        let (ingredient, _) = self.zalsa.lookup_ingredient_mut(index);
+        ingredient.assert_type_mut::<I>()
     }
 }
 
