@@ -18,13 +18,10 @@
 //! must propagate the panic, not merge the two iterations. All dependencies are determined by
 //! tracked arguments and provisional results; there is no thread-local query state.
 
-#![cfg(not(feature = "shuttle"))]
-
+use crate::sync::{Arc, Barrier, thread};
 use salsa::Database;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::{Arc, Barrier};
-use std::thread;
 
 const NUM_SCOPES: u32 = 3;
 const NUM_EXPRESSIONS: u32 = 16;
@@ -115,8 +112,13 @@ fn attempt() {
 
 #[test]
 fn cycle_heads_from_different_iterations() {
-    let count = if cfg!(miri) { 1 } else { 100 };
-    for _ in 0..count {
-        attempt();
+    #[cfg(feature = "shuttle")]
+    crate::sync::check(attempt);
+    #[cfg(not(feature = "shuttle"))]
+    {
+        let count = if cfg!(miri) { 1 } else { 100 };
+        for _ in 0..count {
+            attempt();
+        }
     }
 }

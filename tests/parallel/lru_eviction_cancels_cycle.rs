@@ -1,7 +1,4 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use salsa::{Cancelled, Database};
 
@@ -44,60 +41,77 @@ fn cycle_initial(
 /// Test that `trigger_lru_eviction` during cycle iteration causes the query to recompute.
 #[test]
 fn lru_eviction_recomputes_cycle_query() {
-    let db = Knobs::default();
+    crate::sync::check(|| {
+        let db = Knobs::default();
 
-    // Create clones BEFORE setting up signal handlers
-    let db_writer = db.clone();
-    let db_t1 = db.clone();
-    let db_waiter = db.clone();
+        // Create clones BEFORE setting up signal handlers
+        let db_writer = db.clone();
+        let db_t1 = db.clone();
+        let db_waiter = db.clone();
 
-    // Create input before setting up signal handlers
-    let input = Input::new(&db, 42);
+        // Create input before setting up signal handlers
+        let input = Input::new(&db, 42);
 
-    // Set up: when cancellation flag is set, signal stage 2 so thread 1 can continue
-    db.signal_on_did_cancel(2);
+        // Set up: when cancellation flag is set, signal stage 2 so thread 1 can continue
+        db.signal_on_did_cancel(2);
 
-    // Drop the original db so trigger_lru_eviction can complete
-    // (it waits for all snapshots to be dropped)
-    drop(db);
+        // Drop the original db so trigger_lru_eviction can complete
+        // (it waits for all snapshots to be dropped)
+        drop(db);
 
-    // Thread 1: Start a cycle query that will be interrupted
-    let t1 = thread::spawn(move || catch_unwind(|| cycle_query(&db_t1, input)));
+        // Thread 1: Start a cycle query that will be interrupted
+        let t1 =
+            thread::spawn(move || catch_unwind(AssertUnwindSafe(|| cycle_query(&db_t1, input))));
 
-    // Wait for thread 1 to enter the cycle query and signal stage 1
-    db_waiter.wait_for(1);
+        // Wait for thread 1 to enter the cycle query and signal stage 1
+        db_waiter.wait_for(1);
 
-    // Drop waiter so trigger_lru_eviction can proceed after t1 drops its handle
-    drop(db_waiter);
+        // Drop waiter so trigger_lru_eviction can proceed after t1 drops its handle
+        drop(db_waiter);
 
-    // Thread 2: Trigger LRU eviction, which will:
-    // 1. Set the cancellation flag (this signals stage 2, letting thread 1 continue)
-    // 2. Wait for thread 1 to drop its snapshot (thread 1 will check cancellation and panic)
-    // 3. NOT bump the revision
-    let t2 = thread::spawn({
-        let mut db_writer = db_writer;
-        move || {
-            db_writer.trigger_lru_eviction();
-            db_writer
+        // Thread 2: Trigger LRU eviction, which will:
+        // 1. Set the cancellation flag (this signals stage 2, letting thread 1 continue)
+        // 2. Wait for thread 1 to drop its snapshot (thread 1 will check cancellation and panic)
+        // 3. NOT bump the revision
+        let t2 = thread::spawn({
+            let mut db_writer = db_writer;
+            move || {
+                db_writer.trigger_lru_eviction();
+                db_writer
+            }
+        });
+
+        // Thread 1 should have been cancelled with PendingWrite (or finished before eviction under Shuttle)
+        let r1 = t1.join().unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        {
+            assert!(
+                r1.is_err(),
+                "Thread 1 should have panicked due to PendingWrite cancellation"
+            );
+            let err = r1.unwrap_err();
+            assert!(
+                err.downcast_ref::<Cancelled>().is_some(),
+                "Thread 1 should have been cancelled, got: {err:?}"
+            );
         }
+        #[cfg(feature = "shuttle")]
+        match r1 {
+            Ok(v) => assert_eq!(v, 42),
+            Err(err) => assert!(
+                matches!(
+                    err.downcast_ref::<Cancelled>(),
+                    Some(Cancelled::PendingWrite)
+                ),
+                "Thread 1 should have been cancelled with PendingWrite, got: {err:?}"
+            ),
+        }
+
+        // Thread 2 should complete successfully
+        let db_after = t2.join().unwrap();
+
+        assert_eq!(cycle_query(&db_after, input), 42);
     });
-
-    // Thread 1 should have been cancelled with PendingWrite
-    let r1 = t1.join().unwrap();
-    assert!(
-        r1.is_err(),
-        "Thread 1 should have panicked due to PendingWrite cancellation"
-    );
-    let err = r1.unwrap_err();
-    assert!(
-        err.downcast_ref::<Cancelled>().is_some(),
-        "Thread 1 should have been cancelled, got: {err:?}"
-    );
-
-    // Thread 2 should complete successfully
-    let db_after = t2.join().unwrap();
-
-    assert_eq!(cycle_query(&db_after, input), 42);
 }
 
 /// Test that local cancellation via CancellationToken does NOT poison
@@ -105,96 +119,123 @@ fn lru_eviction_recomputes_cycle_query() {
 /// cycle iteration.
 #[test]
 fn local_cancellation_does_not_poison_cycle_query() {
-    let db = Knobs::default();
+    crate::sync::check(|| {
+        let db = Knobs::default();
 
-    // Create clones BEFORE setting up signal handlers
-    let db_t1 = db.clone();
+        // Create clones BEFORE setting up signal handlers
+        let db_t1 = db.clone();
 
-    // Create input before setting up signal handlers
-    let input = Input::new(&db, 42);
+        // Create input before setting up signal handlers
+        let input = Input::new(&db, 42);
 
-    // Get cancellation token for t1
-    let token = db_t1.cancellation_token();
+        // Get cancellation token for t1
+        let token = db_t1.cancellation_token();
 
-    // Set up: when thread 1 signals stage 1, we'll cancel it
-    // But this should NOT affect the cycle query because local cancellation
-    // is disabled during execute_maybe_iterate
+        // Set up: when thread 1 signals stage 1, we'll cancel it
+        // But this should NOT affect the cycle query because local cancellation
+        // is disabled during execute_maybe_iterate
 
-    // Thread 1: Start a cycle query
-    let t1 = thread::spawn({
-        let db = db_t1;
-        move || {
-            // This query has cycle recovery, so cancellation should be disabled
-            cycle_query(&db, input)
-        }
+        // Thread 1: Start a cycle query
+        let t1 = thread::spawn({
+            let db = db_t1;
+            move || {
+                // This query has cycle recovery, so cancellation should be disabled
+                Cancelled::catch(AssertUnwindSafe(|| cycle_query(&db, input)))
+            }
+        });
+
+        // Wait for thread 1 to enter the cycle query
+        db.wait_for(1);
+
+        // Try to cancel - but this should be ignored because cancellation is disabled
+        token.cancel();
+
+        // Let thread 1 continue
+        db.signal(2);
+
+        // Concurrently read the same cycle query from a second handle while thread 1 runs.
+        assert_eq!(cycle_query(&db, input), 42);
+
+        // Thread 1 should complete successfully despite cancellation request
+        // because local cancellation is disabled during cycle iteration
+        let r1 = t1.join().unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        assert_eq!(
+            r1.unwrap(),
+            42,
+            "Query should complete successfully despite cancellation request"
+        );
+        #[cfg(feature = "shuttle")]
+        assert!(
+            matches!(r1, Ok(42) | Err(Cancelled::Local)),
+            "unexpected result under Shuttle: {r1:?}"
+        );
     });
-
-    // Wait for thread 1 to enter the cycle query
-    db.wait_for(1);
-
-    // Try to cancel - but this should be ignored because cancellation is disabled
-    token.cancel();
-
-    // Let thread 1 continue
-    db.signal(2);
-
-    // Thread 1 should complete successfully despite cancellation request
-    // because local cancellation is disabled during cycle iteration
-    let r1 = t1.join().unwrap();
-    assert_eq!(
-        r1, 42,
-        "Query should complete successfully despite cancellation request"
-    );
 }
 
 /// Test that the recomputed query remains valid after a revision bump.
 #[test]
 fn revision_bump_after_cancellation_recomputes_cycle_query() {
-    let db = Knobs::default();
+    crate::sync::check(|| {
+        let db = Knobs::default();
 
-    // Create clones BEFORE setting up signal handlers
-    let db_writer = db.clone();
-    let db_t1 = db.clone();
-    let db_waiter = db.clone();
+        // Create clones BEFORE setting up signal handlers
+        let db_writer = db.clone();
+        let db_t1 = db.clone();
+        let db_waiter = db.clone();
 
-    // Create input before setting up signal handlers
-    let input = Input::new(&db, 42);
+        // Create input before setting up signal handlers
+        let input = Input::new(&db, 42);
 
-    // Set up: when cancellation flag is set, signal stage 2 so thread 1 can continue
-    db.signal_on_did_cancel(2);
+        // Set up: when cancellation flag is set, signal stage 2 so thread 1 can continue
+        db.signal_on_did_cancel(2);
 
-    // Drop the original db so trigger_lru_eviction can complete
-    drop(db);
+        // Drop the original db so trigger_lru_eviction can complete
+        drop(db);
 
-    // Thread 1: Start a cycle query that will be interrupted
-    let t1 = thread::spawn(move || catch_unwind(|| cycle_query(&db_t1, input)));
+        // Thread 1: Start a cycle query that will be interrupted
+        let t1 =
+            thread::spawn(move || catch_unwind(AssertUnwindSafe(|| cycle_query(&db_t1, input))));
 
-    // Wait for thread 1 to enter the cycle query
-    db_waiter.wait_for(1);
+        // Wait for thread 1 to enter the cycle query
+        db_waiter.wait_for(1);
 
-    // Drop waiter so trigger_lru_eviction can proceed
-    drop(db_waiter);
+        // Drop waiter so trigger_lru_eviction can proceed
+        drop(db_waiter);
 
-    // Thread 2: Trigger LRU eviction
-    let t2 = thread::spawn({
-        let mut db_writer = db_writer;
-        move || {
-            db_writer.trigger_lru_eviction();
-            db_writer
+        // Thread 2: Trigger LRU eviction
+        let t2 = thread::spawn({
+            let mut db_writer = db_writer;
+            move || {
+                db_writer.trigger_lru_eviction();
+                db_writer
+            }
+        });
+
+        // Thread 1 should have been cancelled
+        let r1 = t1.join().unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        assert!(r1.is_err());
+        #[cfg(feature = "shuttle")]
+        match r1 {
+            Ok(v) => assert_eq!(v, 42),
+            Err(err) => assert!(
+                matches!(
+                    err.downcast_ref::<Cancelled>(),
+                    Some(Cancelled::PendingWrite)
+                ),
+                "unexpected error: {err:?}"
+            ),
         }
+
+        // Thread 2 should complete
+        let mut db_after = t2.join().unwrap();
+
+        assert_eq!(cycle_query(&db_after, input), 42);
+
+        // Trigger a synthetic write to bump the revision
+        db_after.synthetic_write(salsa::Durability::HIGH);
+
+        assert_eq!(cycle_query(&db_after, input), 42);
     });
-
-    // Thread 1 should have been cancelled
-    let r1 = t1.join().unwrap();
-    assert!(r1.is_err());
-
-    // Thread 2 should complete
-    let mut db_after = t2.join().unwrap();
-
-    assert_eq!(cycle_query(&db_after, input), 42);
-
-    // Trigger a synthetic write to bump the revision
-    db_after.synthetic_write(salsa::Durability::HIGH);
-
-    assert_eq!(cycle_query(&db_after, input), 42);
 }

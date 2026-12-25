@@ -1,11 +1,10 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! A pending write must not leave reusable provisional memos behind.
 //!
 //! `cycle_a` and `cycle_b` establish a fixpoint cycle. The test interrupts that cycle
 //! with an explicit cancellation that does not advance the revision. The retry must start from a
 //! fresh cycle initial value.
+
+use std::panic::AssertUnwindSafe;
 
 use salsa::{Cancelled, Database};
 
@@ -61,31 +60,38 @@ fn cycle_fn(
 
 #[test]
 fn same_revision_cancellation_leaves_fixpoint_cycle_reusable() {
-    let db = Knobs::default();
-    let db_writer = db.clone();
-    let db_t1 = db.clone();
-    let db_waiter = db.clone();
-    let input = Input::new(&db, 3);
+    crate::sync::check(|| {
+        let db = Knobs::default();
+        let db_writer = db.clone();
+        let db_t1 = db.clone();
+        let db_waiter = db.clone();
+        let input = Input::new(&db, 3);
 
-    db.signal_on_did_cancel(2);
-    drop(db);
+        db.signal_on_did_cancel(2);
+        drop(db);
 
-    let t1 = thread::spawn(move || Cancelled::catch(|| cycle_a(&db_t1, input)));
+        let t1 =
+            thread::spawn(move || Cancelled::catch(AssertUnwindSafe(|| cycle_a(&db_t1, input))));
 
-    db_waiter.wait_for(1);
-    drop(db_waiter);
+        db_waiter.wait_for(1);
+        drop(db_waiter);
 
-    let t2 = thread::spawn({
-        let mut db_writer = db_writer;
-        move || {
-            db_writer.trigger_cancellation();
-            db_writer
-        }
+        let t2 = thread::spawn({
+            let mut db_writer = db_writer;
+            move || {
+                db_writer.trigger_cancellation();
+                db_writer
+            }
+        });
+
+        let r1 = t1.join().unwrap();
+        #[cfg(not(feature = "shuttle"))]
+        assert!(matches!(r1, Err(Cancelled::PendingWrite)));
+        #[cfg(feature = "shuttle")]
+        assert!(matches!(r1, Ok(3) | Err(Cancelled::PendingWrite)), "{r1:?}");
+
+        let db_after = t2.join().unwrap();
+
+        assert_eq!(cycle_a(&db_after, input), 3);
     });
-
-    assert!(matches!(t1.join().unwrap(), Err(Cancelled::PendingWrite)));
-
-    let db_after = t2.join().unwrap();
-
-    assert_eq!(cycle_a(&db_after, input), 3);
 }

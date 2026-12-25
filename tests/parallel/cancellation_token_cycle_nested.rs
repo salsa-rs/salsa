@@ -1,12 +1,11 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! Test for cancellation with deeply nested cycles across multiple threads.
 //!
 //! These tests verify that local cancellation is disabled during cycle iteration,
 //! allowing multi-threaded cycles to complete successfully before cancellation
 //! can take effect.
-use salsa::Database;
+use std::panic::AssertUnwindSafe;
+
+use salsa::{Cancelled, Database};
 
 use crate::setup::{Knobs, KnobsDatabase};
 use crate::sync::thread;
@@ -77,74 +76,80 @@ fn initial(
 /// the cycle to verify that cancellation is properly deferred.
 #[test]
 fn multi_threaded_cycle_completes_despite_cancellation() {
-    let db = Knobs::default();
-    let db_t1 = db.clone();
-    let db_t2 = db.clone();
-    let db_t3 = db.clone();
-    let db_t4 = db.clone();
-    let db_t5 = db.clone();
-    let db_signaler = db;
+    crate::sync::check(|| {
+        let db = Knobs::default();
+        let db_t1 = db.clone();
+        let db_t2 = db.clone();
+        let db_t3 = db.clone();
+        let db_t4 = db.clone();
+        let db_t5 = db.clone();
+        let db_signaler = db;
 
-    let token_t1 = db_t1.cancellation_token();
-    let token_t2 = db_t2.cancellation_token();
-    let token_t3 = db_t3.cancellation_token();
-    let token_t5 = db_t5.cancellation_token();
+        let token_t1 = db_t1.cancellation_token();
+        let token_t2 = db_t2.cancellation_token();
+        let token_t3 = db_t3.cancellation_token();
+        let token_t5 = db_t5.cancellation_token();
 
-    // Thread 1: Runs the main cycle, will have cancellation requested during it
-    let t1 = thread::spawn(move || query_a(&db_t1));
+        // Thread 1: Runs the main cycle, will have cancellation requested during it
+        let t1 = thread::spawn(move || Cancelled::catch(AssertUnwindSafe(|| query_a(&db_t1))));
 
-    // Wait for t1 to start the cycle
-    db_signaler.wait_for(1);
+        // Wait for t1 to start the cycle
+        db_signaler.wait_for(1);
 
-    // Spawn t2 and wait for it to block on the cycle
-    db_signaler.signal_on_will_block(2);
-    let t2 = thread::spawn(move || query_b(&db_t2));
-    db_signaler.wait_for(2);
+        // Spawn t2 and wait for it to block on the cycle
+        db_signaler.signal_on_will_block(2);
+        let t2 = thread::spawn(move || Cancelled::catch(AssertUnwindSafe(|| query_b(&db_t2))));
+        db_signaler.wait_for(2);
 
-    // Spawn t3 and wait for it to block on the cycle
-    db_signaler.signal_on_will_block(3);
-    let t3 = thread::spawn(move || query_d(&db_t3));
-    db_signaler.wait_for(3);
+        // Spawn t3 and wait for it to block on the cycle
+        db_signaler.signal_on_will_block(3);
+        let t3 = thread::spawn(move || Cancelled::catch(AssertUnwindSafe(|| query_d(&db_t3))));
+        db_signaler.wait_for(3);
 
-    // Spawn t4 - doesn't get cancelled
-    db_signaler.signal_on_will_block(4);
-    let t4 = thread::spawn(move || query_e(&db_t4));
-    db_signaler.wait_for(4);
+        // Spawn t4 - doesn't get cancelled
+        db_signaler.signal_on_will_block(4);
+        let t4 = thread::spawn(move || query_e(&db_t4));
+        db_signaler.wait_for(4);
 
-    // Spawn t5 - doesn't get cancelled
-    db_signaler.signal_on_will_block(5);
-    let t5 = thread::spawn(move || query_f(&db_t5));
-    db_signaler.wait_for(5);
+        // Spawn t5 - calls an uncomputed query after the cycle
+        db_signaler.signal_on_will_block(5);
+        let t5 = thread::spawn(move || Cancelled::catch(AssertUnwindSafe(|| query_f(&db_t5))));
+        db_signaler.wait_for(5);
 
-    // Request cancellation while t2 and t3 are blocked on the cycle
-    // This should be deferred until after the cycle completes
-    token_t1.cancel();
-    token_t2.cancel();
-    token_t3.cancel();
-    token_t5.cancel();
+        // Request cancellation while t2 and t3 are blocked on the cycle
+        // This should be deferred until after the cycle completes
+        token_t1.cancel();
+        token_t2.cancel();
+        token_t3.cancel();
+        token_t5.cancel();
 
-    // Let t1 continue - the cycle should still complete because
-    // cancellation is disabled during fixpoint iteration
-    db_signaler.signal(6);
+        // Let t1 continue - the cycle should still complete because
+        // cancellation is disabled during fixpoint iteration
+        db_signaler.signal(6);
 
-    // All threads should complete successfully
-    let r_t1 = t1.join().unwrap();
-    let r_t2 = t2.join().unwrap();
-    let r_t3 = t3.join().unwrap();
-    let r_t4 = t4.join().unwrap();
+        let r_t1 = t1.join().unwrap();
+        let r_t2 = t2.join().unwrap();
+        let r_t3 = t3.join().unwrap();
+        let r_t4 = t4.join().unwrap();
+        let r_t5 = t5.join().unwrap();
 
-    let r_t5 = t5.join().unwrap_err();
-
-    // All should get MAX because cycles defer cancellation
-    assert_eq!(r_t1, MAX, "t1 should get MAX");
-    assert_eq!(r_t2, MAX, "t2 should get MAX");
-    assert_eq!(r_t3, MAX, "t3 should get MAX");
-    assert_eq!(r_t4, MAX, "t4 should get MAX");
-    assert!(
-        matches!(
-            *r_t5.downcast::<salsa::Cancelled>().unwrap(),
-            salsa::Cancelled::Local
-        ),
-        "t5 should be cancelled as its blocked on the cycle, not participating in it and calling an uncomputed query after"
-    );
+        assert_eq!(r_t4, MAX, "t4 should get MAX");
+        #[cfg(not(feature = "shuttle"))]
+        {
+            assert_eq!(r_t1.unwrap(), MAX, "t1 should get MAX");
+            assert_eq!(r_t2.unwrap(), MAX, "t2 should get MAX");
+            assert_eq!(r_t3.unwrap(), MAX, "t3 should get MAX");
+            assert!(
+                matches!(r_t5, Err(Cancelled::Local)),
+                "t5 should be cancelled as its blocked on the cycle, not participating in it and calling an uncomputed query after: {r_t5:?}"
+            );
+        }
+        #[cfg(feature = "shuttle")]
+        {
+            assert!(matches!(r_t1, Ok(v) if v == MAX) || matches!(r_t1, Err(Cancelled::Local)));
+            assert!(matches!(r_t2, Ok(v) if v == MAX) || matches!(r_t2, Err(Cancelled::Local)));
+            assert!(matches!(r_t3, Ok(v) if v == MAX) || matches!(r_t3, Err(Cancelled::Local)));
+            assert!(matches!(r_t5, Ok(v) if v == MAX) || matches!(r_t5, Err(Cancelled::Local)));
+        }
+    });
 }
