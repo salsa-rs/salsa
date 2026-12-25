@@ -9,7 +9,7 @@ use crate::table::memo::MemoSlot;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
-use crate::zalsa::{Zalsa, ZalsaDatabase};
+use crate::zalsa::{Zalsa, ZalsaDatabase, Zalsas};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
 use crate::{Cancelled, Id, Revision};
 
@@ -89,9 +89,10 @@ where
         id: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let zalsas = db.zalsas();
+        let zalsa = zalsas.zalsa();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
+        zalsas.unwind_if_revision_cancelled();
 
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
@@ -124,8 +125,7 @@ where
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
-                zalsa,
-                zalsa_local,
+                zalsas,
                 db,
                 self.database_key_index(id),
                 revision,
@@ -138,8 +138,7 @@ where
 
     fn maybe_changed_after_cold(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        zalsas: Zalsas<'_>,
         db: &C::DbView,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
@@ -154,11 +153,9 @@ where
             },
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn inner<'db>(
             sync_table: &'db SyncTable,
-            zalsa: &'db Zalsa,
-            zalsa_local: &'db ZalsaLocal,
+            zalsas: Zalsas<'db>,
             db: RawDatabase<'db>,
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
@@ -166,19 +163,18 @@ where
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let claim_guard = match sync_table.try_claim(
-                zalsa,
-                zalsa_local,
+                zalsas,
                 database_key_index.key_index(),
                 Reentrancy::Deny,
             ) {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(blocked_on) => {
-                    let _ = blocked_on.block_on(zalsa);
+                    let _ = blocked_on.block_on(zalsas.zalsa());
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle { .. } => {
                     return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsa_local,
+                        zalsas.local(),
                         database_key_index,
                         cycle_recovery_strategy,
                     ));
@@ -228,8 +224,7 @@ where
 
         match inner(
             &self.sync_table,
-            zalsa,
-            zalsa_local,
+            zalsas,
             db.into(),
             memo_slot,
             database_key_index,
@@ -306,7 +301,6 @@ impl MemoHeader {
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
         let zalsa = claim_guard.zalsa();
-        let zalsa_local = claim_guard.zalsa_local();
         let database_key_index = claim_guard.database_key_index();
 
         let can_shallow_update = self.shallow_verify_memo(
@@ -318,8 +312,7 @@ impl MemoHeader {
         );
         if can_shallow_update.yes()
             && self.validate_may_be_provisional(
-                zalsa,
-                zalsa_local,
+                claim_guard.zalsas(),
                 database_key_index,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -417,8 +410,7 @@ impl MemoHeader {
     #[inline]
     fn validate_may_be_provisional(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        zalsas: Zalsas<'_>,
         database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -432,6 +424,7 @@ impl MemoHeader {
             return true;
         }
 
+        let zalsa = zalsas.zalsa();
         // A pending write can cancel a fixpoint iteration without advancing the revision.
         // Provisional results from the abandoned execution must not be reused.
         if self.revisions.iteration().cancellation_count() != zalsa.runtime().cancellation_count() {
@@ -451,13 +444,7 @@ impl MemoHeader {
             &self.revisions,
             verified_at,
             cycle_heads,
-        ) || validate_same_iteration(
-            zalsa,
-            zalsa_local,
-            database_key_index,
-            verified_at,
-            cycle_heads,
-        )
+        ) || validate_same_iteration(zalsas, database_key_index, verified_at, cycle_heads)
     }
 
     /// VerifyResult::Unchanged if the memo's value and `changed_at` time is up-to-date in the
@@ -712,12 +699,12 @@ fn validate_provisional(
 /// same cycle(s) that we are still executing. If so, it is valid for reuse. This avoids
 /// runaway re-execution of the same queries within a fixpoint iteration.
 fn validate_same_iteration(
-    zalsa: &Zalsa,
-    zalsa_local: &ZalsaLocal,
+    zalsas: Zalsas<'_>,
     memo_database_key_index: DatabaseKeyIndex,
     memo_verified_at: Revision,
     cycle_heads: &CycleHeads,
 ) -> bool {
+    let (zalsa, zalsa_local) = zalsas.into_tuple();
     crate::tracing::trace!("validate_same_iteration({memo_database_key_index:?})",);
 
     // This is an optimization to avoid unnecessary re-execution within the same revision.

@@ -150,16 +150,10 @@ macro_rules! setup_tracked_fn {
                         1,
                     > = $zalsa::IngredientCache::new();
 
-                    impl $zalsa::function::InternedArgumentsConfiguration for $Configuration {
-                        fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
-                            Self::intern_ingredient_(zalsa)
-                        }
-                    }
-
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
+                    // `ingredient` returns the argument interner from the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
-                        type Revisions = $zalsa::interned::DefaultRevisions;
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
                             line: line!(),
@@ -167,9 +161,14 @@ macro_rules! setup_tracked_fn {
                         const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::",)? stringify!($fn_name), "::interned_arguments");
                         const PERSIST: bool = $persist;
 
+                        type Revisions = $zalsa::interned::DefaultRevisions;
                         type Fields<$db_lt> = ($($interned_input_ty),*);
-
                         type Struct<$db_lt> = $SalsaStruct<$db_lt>;
+
+                        #[inline]
+                        fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            $INTERN_CACHE.get(zalsa)
+                        }
 
                         $zalsa::macro_if! { $persist =>
                             fn serialize<S: $zalsa::serde::Serializer>(
@@ -203,32 +202,12 @@ macro_rules! setup_tracked_fn {
                 }
             }
 
-            impl $Configuration {
-                fn fn_ingredient(db: &dyn $Db) -> &$zalsa::function::IngredientImpl<$Configuration> {
-                    let zalsa = db.zalsa();
-                    Self::fn_ingredient_(db, zalsa)
-                }
-
-                #[inline]
-                fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
-                    $FN_CACHE.get(zalsa).get_or_init(db)
-                }
-
-                $zalsa::macro_if! { $needs_interner =>
-                    #[inline]
-                    fn intern_ingredient_<'z>(
-                        zalsa: &'z $zalsa::Zalsa
-                    ) -> &'z $zalsa::interned::IngredientImpl<$Configuration> {
-                        $INTERN_CACHE.get(zalsa)
-                    }
-                }
-            }
-
             $($assert_output_is_salsa_value_or_static)*
 
             // SAFETY: The generated assertion above proves the output is either
             // a `SalsaValue` or the same `'static` type for every database lifetime.
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
+            // `ingredient_for` looks up this function in the supplied storage.
             unsafe impl $zalsa::function::Configuration for $Configuration {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
@@ -248,6 +227,11 @@ macro_rules! setup_tracked_fn {
                 type Eviction = $Eviction;
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
+
+                #[inline]
+                fn ingredient_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::function::IngredientImpl<Self> {
+                    $FN_CACHE.get(zalsa)
+                }
 
                 $($values_equal)+
 
@@ -297,7 +281,8 @@ macro_rules! setup_tracked_fn {
                 fn id_to_input<$db_lt>(zalsa: &$db_lt $zalsa::Zalsa, key: ::salsa::Id) -> Self::Input<$db_lt> {
                     $zalsa::macro_if! {
                         if $needs_interner {
-                            $Configuration::intern_ingredient_(zalsa).data(zalsa, key).clone()
+                            let ingredient = <Self as $zalsa::interned::Configuration>::ingredient(zalsa);
+                            ingredient.data(zalsa, key).clone()
                         } else {
                             $zalsa::FromIdWithDb::from_id(key, zalsa)
                         }
@@ -352,17 +337,16 @@ macro_rules! setup_tracked_fn {
                         use ::salsa::plumbing as $zalsa;
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
-                                let (zalsa, zalsa_local) = $db.zalsas();
-                                let interner = $Configuration::intern_ingredient_(zalsa);
                                 let inputs = ($($input_id),*);
-                                // SAFETY: The interner and both storage references come from the same database.
-                                unsafe { interner.intern_id(zalsa, zalsa_local, inputs) }
+                                $zalsa::interned::intern_id::<$Configuration, _>(
+                                    $db.zalsas(), inputs,
+                                )
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
                         };
 
-                        $Configuration::fn_ingredient($db).accumulated_by::<A>($db, key)
+                        $zalsa::function::IngredientImpl::<$Configuration>::accumulated_by::<A>($db, key)
                     }
                 }
 
@@ -373,7 +357,7 @@ macro_rules! setup_tracked_fn {
                         value: $output_ty,
                     ) {
                         let key = $zalsa::AsId::as_id(&($($input_id),*));
-                        $Configuration::fn_ingredient($db).specify_and_record(
+                        $zalsa::function::IngredientImpl::<$Configuration>::specify_and_record(
                             $db,
                             key,
                             value,
@@ -400,23 +384,16 @@ macro_rules! setup_tracked_fn {
                     $db: &$db_lt dyn $Db,
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-                    $zalsa::attach_query($db, |zalsa, zalsa_local| {
-                        let result = $zalsa::macro_if! {
-                            if $needs_interner {
-                                {
-                                    let interner = $Configuration::intern_ingredient_(zalsa);
-                                    let inputs = ($($input_id),*);
-                                    // SAFETY: `attach_query` supplied both references and we looked up the interner in that storage.
-                                    let key = unsafe { interner.intern_id(zalsa, zalsa_local, inputs) };
-                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
-                                }
-                            } else {
-                                {
-                                    $Configuration::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, $zalsa::AsId::as_id(&($($input_id),*)))
-                                }
+                    $zalsa::attach_query($db, |query| {
+                        let key = $zalsa::macro_if! {
+                            if $needs_interner {{
+                                let inputs = ($($input_id),*);
+                                $zalsa::interned::intern_id::<$Configuration, _>(query.zalsas(), inputs)
+                            }} else {
+                                $zalsa::AsId::as_id(&($($input_id),*))
                             }
                         };
-
+                        let result = $zalsa::function::fetch::<$Configuration>(query, key);
                         $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
                     })
                 }

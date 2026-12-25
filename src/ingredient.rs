@@ -88,7 +88,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// revision, but was NOT output in the current revision.
     ///
     /// This hook is used to clear out the stale value so others cannot read it.
-    fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex, stale_output_key: Id) {
+    ///
+    /// # Safety
+    /// The receiver must be the ingredient for this stale output in `zalsa`.
+    /// The output must actually be stale for this executor.
+    unsafe fn remove_stale_output(
+        &self,
+        zalsa: &Zalsa,
+        executor: DatabaseKeyIndex,
+        stale_output_key: Id,
+    ) {
         let _ = (zalsa, executor, stale_output_key);
         unreachable!("only tracked struct ingredients can have stale outputs")
     }

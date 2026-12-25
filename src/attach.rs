@@ -1,7 +1,7 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, zalsa::Zalsa, zalsa_local::ZalsaLocal};
+use crate::{Database, zalsa::Zalsas, zalsa_local::ZalsaLocal};
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -144,15 +144,41 @@ where
     op()
 }
 
-/// Attach a tracked function using the storage references needed by the query.
+/// A database view and the storage borrowed from the same handle.
+pub struct QueryDb<'db, Db: ?Sized> {
+    db: &'db Db,
+    zalsas: Zalsas<'db>,
+}
+
+impl<'db, Db: ?Sized + Database> QueryDb<'db, Db> {
+    #[inline]
+    pub(crate) fn new(db: &'db Db) -> Self {
+        Self {
+            db,
+            zalsas: db.zalsas(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn db(&self) -> &'db Db {
+        self.db
+    }
+
+    #[inline]
+    pub fn zalsas(&self) -> Zalsas<'db> {
+        self.zalsas
+    }
+}
+
+/// Run a tracked call with the database attached to this thread.
 #[inline]
 pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    op: impl FnOnce(&'db Zalsa, &'db ZalsaLocal) -> R,
+    op: impl FnOnce(&QueryDb<'db, Db>) -> R,
 ) -> R {
-    let (zalsa, local) = db.zalsas();
-    let _guard = ATTACHED.with(|a| a.attach(db, local));
-    op(zalsa, local)
+    let query = QueryDb::new(db);
+    let _guard = ATTACHED.with(|a| a.attach(db, query.zalsas().local()));
+    op(&query)
 }
 
 /// Attach the database to the current thread and execute `op`.

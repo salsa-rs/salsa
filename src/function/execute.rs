@@ -8,7 +8,7 @@ use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Re
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
+use crate::zalsa::{MemoIngredientIndex, Zalsa, Zalsas};
 use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
@@ -220,7 +220,7 @@ where
         loop {
             let (mut new_value, active_query) = execution;
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
-                match try_complete_query(zalsa, active_query, claim_guard, iteration) {
+                match try_complete_query(active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
                         break (new_value, completed_query);
                     }
@@ -444,7 +444,6 @@ impl MemoHeader {
 }
 
 fn try_complete_query<'db>(
-    zalsa: &Zalsa,
     mut active_query: ActiveQueryGuard<'db>,
     claim_guard: &mut ClaimGuard<'db>,
     iteration: IterationStamp,
@@ -466,15 +465,11 @@ fn try_complete_query<'db>(
         return QueryExecutionOutcome::Completed(active_query.pop(iteration));
     }
 
+    let zalsa = claim_guard.zalsa();
     let (max_iteration, depends_on_self) =
         collect_all_cycle_heads(zalsa, &mut cycle_heads, database_key_index, iteration);
 
-    let outer_cycle = outer_cycle(
-        zalsa,
-        claim_guard.zalsa_local(),
-        &cycle_heads,
-        database_key_index,
-    );
+    let outer_cycle = outer_cycle(claim_guard.zalsas(), &cycle_heads, database_key_index);
 
     // Did the new result we got depend on our own provisional value, in a cycle?
     // If not, return because this query is not a cycle head.
@@ -596,11 +591,11 @@ impl<C: Configuration> Drop for PoisonProvisionalIfPanicking<'_, C> {
 ///
 /// That is, any query that's currently blocked on the result computed by this query (claiming it results in a cycle).
 fn outer_cycle(
-    zalsa: &Zalsa,
-    zalsa_local: &ZalsaLocal,
+    zalsas: Zalsas<'_>,
     cycle_heads: &CycleHeads,
     current_key: DatabaseKeyIndex,
 ) -> Option<DatabaseKeyIndex> {
+    let (zalsa, zalsa_local) = zalsas.into_tuple();
     // First, look for the outer most cycle head on the same thread.
     // Using the outer most over the inner most should reduce the need
     // for transitive transfers.
