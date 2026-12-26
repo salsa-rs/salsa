@@ -19,8 +19,9 @@ pub struct StorageHandle<Db> {
     /// This could be stored in Zalsa but it makes things marginally cleaner to keep it separate.
     coordinate: CoordinateDrop,
 
-    /// We store references to `Db`
-    phantom: PhantomData<fn() -> Db>,
+    // Keep `Db` invariant. Cached downcasters in this storage require
+    // the exact concrete database type they were created for.
+    phantom: PhantomData<fn(Db) -> Db>,
 }
 
 impl<Db> Clone for StorageHandle<Db> {
