@@ -346,7 +346,7 @@ pub mod plumbing {
     pub use crate::SalsaValue;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::attach::{attach, attach_query, with_attached_database};
+    pub use crate::attach::{QueryDb, attach, attach_query, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
     pub use crate::database::{Database, current_revision};
     pub use crate::durability::Durability;
@@ -371,8 +371,8 @@ pub mod plumbing {
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
     pub use crate::views::DatabaseDownCaster;
     pub use crate::zalsa::{
-        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, register_jar,
-        transmute_data_ptr, views,
+        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas,
+        register_jar, transmute_data_ptr, views,
     };
     pub use crate::zalsa_local::ZalsaLocal;
 
@@ -404,28 +404,30 @@ pub mod plumbing {
         pub use crate::input::input_field::FieldIngredientImpl;
         pub use crate::input::setter::SetterImpl;
         pub use crate::input::singleton::{NotSingleton, Singleton};
-        pub use crate::input::{Configuration, HasBuilder, IngredientImpl, JarImpl, Value};
+        pub use crate::input::{
+            Configuration, HasBuilder, IngredientImpl, JarImpl, Value, ingredient, new_input,
+        };
     }
 
     pub mod interned {
         pub use crate::interned::{
             Configuration, DefaultRevisions, IngredientImpl, JarImpl, RevisionArray, Value,
-            history_len, needs_box,
+            history_len, intern, intern_id, needs_box,
         };
     }
 
     pub mod function {
         #[cfg(feature = "salsa_unstable")]
         pub use crate::function::Sieve;
-        pub use crate::function::{
-            Configuration, IngredientImpl, InternedArguments, InternedArgumentsConfiguration, Memo,
-        };
+        pub use crate::function::{Configuration, IngredientImpl, InternedArguments, Memo, fetch};
         pub use crate::function::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
         pub use crate::table::memo::MemoEntryType;
     }
 
     pub mod tracked_struct {
         pub use crate::tracked_struct::tracked_field::FieldIngredientImpl;
-        pub use crate::tracked_struct::{Configuration, IngredientImpl, JarImpl, Value};
+        pub use crate::tracked_struct::{
+            Configuration, IngredientImpl, JarImpl, Value, new_struct,
+        };
     }
 }

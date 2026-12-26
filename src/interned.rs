@@ -22,7 +22,7 @@ use crate::revision::AtomicRevision;
 use crate::sync::{Arc, Mutex, max_parallelism};
 use crate::table::Slot;
 use crate::table::memo::{MemoTable, MemoTableTypes};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
 
@@ -35,14 +35,16 @@ const DEFAULT_REVISIONS: usize = 1;
 
 /// Trait that defines the key properties of an interned struct.
 ///
-/// Implemented by the `#[salsa::interned]` macro when applied to
-/// a struct.
+/// Implemented for `#[salsa::interned]` structs and for `#[salsa::tracked]`
+/// functions that intern their arguments.
 ///
 /// # Safety
 ///
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
+/// `ingredient` must return the ingredient registered for `Self` in the
+/// supplied storage. Its key map retains pointers into that storage's table.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
     const DEBUG_NAME: &'static str;
@@ -61,6 +63,9 @@ pub unsafe trait Configuration: Sized + 'static {
 
     /// The end user struct
     type Struct<'db>: Copy + FromId + AsId;
+
+    /// Look up the ingredient for this interned struct or tracked function's arguments.
+    fn ingredient(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields<'_>) -> Option<usize> {
@@ -363,6 +368,28 @@ impl<C: Configuration> Jar for JarImpl<C> {
     }
 }
 
+/// Intern `key` using the ingredient and local state of the same database handle.
+#[inline]
+pub fn intern<'db, C: Configuration, Key>(zalsas: Zalsas<'db>, key: Key) -> C::Struct<'db>
+where
+    Key: Hash,
+    C::Fields<'db>: HashEqLike<Key>,
+    Key: Lookup<C::Fields<'db>>,
+{
+    FromId::from_id(intern_id::<C, _>(zalsas, key))
+}
+
+/// Return the existing ID for `key` or allocate one in the same database.
+#[inline]
+pub fn intern_id<'db, C: Configuration, Key>(zalsas: Zalsas<'db>, key: Key) -> crate::Id
+where
+    Key: Hash,
+    C::Fields<'db>: HashEqLike<Key>,
+    Key: Lookup<C::Fields<'db>>,
+{
+    C::ingredient(zalsas.zalsa()).intern_id(zalsas, key)
+}
+
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
@@ -405,54 +432,14 @@ where
         unsafe { std::mem::transmute::<&'db C::Fields<'static>, &'db C::Fields<'db>>(data) }
     }
 
-    /// Intern data to a unique reference.
-    ///
-    /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be the interner for `zalsa`, and `zalsa_local` must be
-    /// borrowed from the same database handle. The key map retains pointers
-    /// into that database's table.
-    pub unsafe fn intern<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> C::Struct<'db>
+    fn intern_id<'db, Key>(&'db self, zalsas: Zalsas<'db>, key: Key) -> crate::Id
     where
         Key: Hash,
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        // SAFETY: The caller guarantees that all three references belong together.
-        FromId::from_id(unsafe { self.intern_id(zalsa, zalsa_local, key) })
-    }
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
 
-    /// Intern data to a unique reference.
-    ///
-    /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    ///
-    /// # Safety
-    ///
-    /// `self` must be the interner for `zalsa`, and `zalsa_local` must be
-    /// borrowed from the same database handle. The key map retains pointers
-    /// into that database's table.
-    pub unsafe fn intern_id<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> crate::Id
-    where
-        Key: Hash,
-        // We'd want the following predicate, but this currently implies `'static` due to a rustc
-        // bug
-        // for<'db> C::Data<'db>: HashEqLike<Key>,
-        // so instead we go with this and transmute the lifetime in the `eq` closure
-        C::Fields<'db>: HashEqLike<Key>,
-        Key: Lookup<C::Fields<'db>>,
-    {
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
         if C::REVISIONS != IMMORTAL {
@@ -541,7 +528,7 @@ where
 
         // Check IMMORTAL explicitly so the compiler can eliminate the slot reuse path.
         if C::REVISIONS == IMMORTAL || !self.revision_queue.is_primed() {
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+            return self.intern_id_cold(zalsas, key, shard, shard_index, hash);
         }
 
         // Otherwise, try to reuse a stale slot.
@@ -550,7 +537,7 @@ where
         let Some((slot, value)) = (unsafe { self.find_reusable_slot(current_revision, shard) })
         else {
             // If we could not find a stale slot, we are forced to allocate a new one.
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+            return self.intern_id_cold(zalsas, key, shard, shard_index, hash);
         };
 
         // Record the durability of the current query on the interned value.
@@ -641,15 +628,11 @@ where
         slot.new_id
     }
 
-    /// The cold path for interning a value, allocating a new slot.
-    ///
-    /// Returns `true` if the current thread interned the value.
-    #[allow(clippy::too_many_arguments)]
+    /// Allocate a new slot for `key` and return its ID.
     fn intern_id_cold<'db, Key>(
         &'db self,
+        zalsas: Zalsas<'db>,
         key: Key,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
         shard: &mut IngredientShard,
         shard_index: usize,
         hash: u64,
@@ -659,6 +642,7 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let current_revision = zalsa.current_revision();
 
         // Record the durability of the current query on the interned value.
@@ -673,7 +657,7 @@ where
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) = zalsa_local.allocate(zalsa, self.ingredient_index, |id| Value::<C> {
+        let (id, value) = zalsas.allocate(self.ingredient_index, |id| Value::<C> {
             shard: shard_index as u16,
             lru: LruEntry {
                 link: LinkedListLink::new(),
@@ -1950,7 +1934,7 @@ mod persistence {
 mod _static_assertions {
     use std::mem;
 
-    use super::{Configuration, DefaultRevisions, LruEntry, Value};
+    use super::{Configuration, DefaultRevisions, IngredientImpl, LruEntry, Value, Zalsa};
     use crate::{Id, plumbing};
 
     const _: [(); mem::size_of::<LruEntry>()] = [(); mem::size_of::<[usize; 4]>()];
@@ -1961,14 +1945,18 @@ mod _static_assertions {
 
     // SAFETY: The fields are `[u8; 1]` for every database lifetime.
     unsafe impl Configuration for DummyConfiguration {
-        type Revisions = DefaultRevisions;
         const LOCATION: crate::ingredient::Location =
             crate::ingredient::Location { file: "", line: 0 };
         const DEBUG_NAME: &'static str = "";
         const PERSIST: bool = false;
 
+        type Revisions = DefaultRevisions;
         type Fields<'db> = [u8; 1];
         type Struct<'db> = Id;
+
+        fn ingredient(_: &Zalsa) -> &IngredientImpl<Self> {
+            unreachable!("layout checks never intern values")
+        }
 
         fn serialize<S>(_: &Self::Fields<'_>, _: S) -> Result<S::Ok, S::Error>
         where
@@ -2002,11 +1990,13 @@ mod tests {
     #[test]
     #[cfg(not(feature = "shuttle"))]
     fn final_generation_stays_in_key_map_but_out_of_lru() {
-        use crate::zalsa::{ErasedJar, HasJar};
+        use crate::storage::HasStorage;
+        use crate::zalsa::{HasJar, ZalsaDatabase};
 
         struct Name;
 
         // SAFETY: The fields are an owned u32 for every database lifetime.
+        // `names` looks up the interner in the supplied storage.
         unsafe impl Configuration for Name {
             const LOCATION: crate::ingredient::Location = crate::ingredient::Location {
                 file: file!(),
@@ -2015,9 +2005,14 @@ mod tests {
             const DEBUG_NAME: &'static str = "Name";
             const PERSIST: bool = false;
             const REVISIONS: NonZeroUsize = NonZeroUsize::MIN;
+
             type Revisions = RevisionArray<1, false>;
             type Fields<'db> = u32;
             type Struct<'db> = Id;
+
+            fn ingredient(db: &Zalsa) -> &IngredientImpl<Self> {
+                names(db)
+            }
         }
 
         impl HasJar for Name {
@@ -2030,38 +2025,39 @@ mod tests {
                 .assert_type()
         }
 
-        let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![ErasedJar::erase::<Name>()]);
-        let local = ZalsaLocal::new();
-        let query = DatabaseKeyIndex::new(names(&db).ingredient_index(), Id::from_bits(1));
-        let intern = |db: &Zalsa, key: u32, durability: Durability| {
+        let mut db = crate::DatabaseImpl::new();
+        *db.storage_mut() = crate::Storage::builder().ingredient::<Name>().build();
+        let query = DatabaseKeyIndex::new(names(db.zalsa()).ingredient_index(), Id::from_bits(1));
+        let intern = |db: &crate::DatabaseImpl, key: u32, durability: Durability| {
+            let zalsas = db.zalsas();
+            let (zalsa, local) = zalsas.into_tuple();
             let _frame = local.push_query(query);
             if durability == Durability::LOW {
-                local.report_untracked_read(db.current_revision());
+                local.report_untracked_read(zalsa.current_revision());
             }
-            // SAFETY: The ingredient and local state belong to this database.
-            unsafe { names(db).intern_id(db, &local, key) }
+            super::intern_id::<Name, _>(zalsas, key)
         };
 
         // Choose two keys in the same shard so they can reuse a slot.
-        let shard = |key: u32| names(&db).shard(FxBuildHasher.hash_one(key));
+        let shard = |key: u32| names(db.zalsa()).shard(FxBuildHasher.hash_one(key));
         let shard_index = shard(0);
         let other = (1..).find(|&key| shard(key) == shard_index).unwrap();
 
         // Start one reuse short of exhaustion.
         let first = intern(&db, 0, Durability::LOW);
         {
-            let _guard = names(&db).shards[shard_index].lock();
-            let value = db.table().get::<Value<Name>>(first);
+            let _guard = names(db.zalsa()).shards[shard_index].lock();
+            let value = db.zalsa().table().get::<Value<Name>>(first);
             // SAFETY: We hold the shard lock, and no other query has used the slot.
             unsafe { *value.lru.id.get() = first.with_generation(u32::MAX - 1) };
         }
 
-        db.new_revision();
+        db.zalsa_mut().into_inner().new_revision();
         let last = intern(&db, other, Durability::LOW);
         assert_eq!(last, first.with_generation(u32::MAX));
-        assert!(names(&db).shards[shard_index].lock().lru.is_empty());
+        assert!(names(db.zalsa()).shards[shard_index].lock().lru.is_empty());
 
-        db.new_revision();
+        db.zalsa_mut().into_inner().new_revision();
         assert_ne!(intern(&db, 0, Durability::LOW).index(), first.index());
         assert_eq!(intern(&db, other, Durability::LOW), last);
 

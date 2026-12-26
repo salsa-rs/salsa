@@ -12,12 +12,13 @@ use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId, FromIdWithDb};
 use crate::ingredient::Ingredient;
+use crate::ingredient_cache::IngredientCache;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, Jar, ZalsaLocal};
+use crate::plumbing::{self, Jar};
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{Durability, Id, Revision, Runtime};
 
@@ -61,6 +62,10 @@ pub trait Configuration: Any {
 
     #[cfg(not(feature = "persistence"))]
     type Durabilities: Send + Sync + fmt::Debug + IndexMut<usize, Output = Durability>;
+
+    fn cache() -> &'static IngredientCache<IngredientImpl<Self>>
+    where
+        Self: Sized;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields) -> Option<usize> {
@@ -120,6 +125,22 @@ pub struct IngredientImpl<C: Configuration> {
     _phantom: std::marker::PhantomData<C::Struct>,
 }
 
+#[inline]
+pub fn ingredient<C: Configuration>(zalsa: &Zalsa) -> &IngredientImpl<C> {
+    // SAFETY: JarImpl<C> registers IngredientImpl<C> at offset zero.
+    unsafe { C::cache().get_or_create::<JarImpl<C>, 0>(zalsa) }
+}
+
+#[inline]
+pub fn new_input<C: Configuration>(
+    zalsas: Zalsas<'_>,
+    fields: C::Fields,
+    revisions: C::Revisions,
+    durabilities: C::Durabilities,
+) -> C::Struct {
+    ingredient::<C>(zalsas.zalsa()).new_input(zalsas, fields, revisions, durabilities)
+}
+
 impl<C: Configuration> IngredientImpl<C> {
     pub fn new(index: IngredientIndex) -> Self {
         Self {
@@ -142,17 +163,17 @@ impl<C: Configuration> IngredientImpl<C> {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
-    pub fn new_input(
+    #[inline]
+    fn new_input(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        zalsas: Zalsas<'_>,
         fields: C::Fields,
         revisions: C::Revisions,
         durabilities: C::Durabilities,
     ) -> C::Struct {
         let id = self.singleton.with_scope(|| {
-            zalsa_local
-                .allocate(zalsa, self.ingredient_index, |_| Value::<C> {
+            zalsas
+                .allocate(self.ingredient_index, |_| Value::<C> {
                     fields,
                     revisions,
                     durabilities,
@@ -161,7 +182,7 @@ impl<C: Configuration> IngredientImpl<C> {
                 .0
         });
 
-        FromIdWithDb::from_id(id, zalsa)
+        FromIdWithDb::from_id(id, zalsas.zalsa())
     }
 
     /// Change the value of the field `field_index` to a new value.
@@ -224,12 +245,8 @@ impl<C: Configuration> IngredientImpl<C> {
     /// Access field of an input.
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
-    pub fn field<'db>(
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        id: C::Struct,
-        field_index: usize,
-    ) -> &'db C::Fields {
+    pub fn field<'db>(zalsas: Zalsas<'db>, id: C::Struct, field_index: usize) -> &'db C::Fields {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let id = id.as_id();
         let (ingredient_index, value) = zalsa.table().get_with_ingredient_index::<Value<C>>(id);
         let field_ingredient_index = ingredient_index.successor(field_index);

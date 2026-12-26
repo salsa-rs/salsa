@@ -92,7 +92,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// Queries which report untracked reads will be re-executed in the next
     /// revision.
     fn report_untracked_read(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
+        let (zalsa, zalsa_local) = self.zalsas().into_tuple();
         zalsa_local.report_untracked_read(zalsa.current_revision())
     }
 
@@ -122,8 +122,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// `salsa_event` is emitted when this method is called, so that should be
     /// used instead.
     fn unwind_if_revision_cancelled(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
+        self.zalsas().unwind_if_revision_cancelled();
     }
 
     /// Execute `op` with the database in thread-local storage for debug print-outs.

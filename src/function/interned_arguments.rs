@@ -9,11 +9,6 @@ use crate::table::memo::MemoTableWithTypes;
 use crate::zalsa::Zalsa;
 use crate::{DatabaseKeyIndex, Id};
 
-/// Access the argument interner created by a tracked function's jar.
-pub trait InternedArgumentsConfiguration: interned::Configuration {
-    fn interner(zalsa: &Zalsa) -> &interned::IngredientImpl<Self>;
-}
-
 /// Key for a tracked function whose inputs need interning. Each function
 /// has its own configuration type, so two queries with identical input
 /// types still have distinct key types and distinct memo tables.
@@ -42,7 +37,10 @@ impl<C> FromId for InternedArguments<'_, C> {
     }
 }
 
-impl<C: InternedArgumentsConfiguration> SalsaStructInDb for InternedArguments<'_, C> {
+impl<'db, C> SalsaStructInDb for InternedArguments<'db, C>
+where
+    C: interned::Configuration<Struct<'db> = Self>,
+{
     type MemoIngredientMap = MemoIngredientSingletonIndex;
     const LEAF_TYPE_IDS: &'static [TypeId] = &[TypeId::of::<InternedArguments<'static, C>>()];
 
@@ -51,7 +49,7 @@ impl<C: InternedArgumentsConfiguration> SalsaStructInDb for InternedArguments<'_
     }
 
     fn entries(zalsa: &Zalsa) -> impl Iterator<Item = DatabaseKeyIndex> + '_ {
-        C::interner(zalsa).entries(zalsa).map(|entry| entry.key())
+        C::ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
     }
 
     #[inline]

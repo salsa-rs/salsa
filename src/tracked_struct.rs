@@ -21,7 +21,7 @@ use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{Durability, Event, EventKind, Id, Revision};
 
@@ -38,6 +38,8 @@ pub mod tracked_field;
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
+///
+/// `ingredient_for` must resolve the registered ingredient in the supplied storage.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
 
@@ -71,6 +73,8 @@ pub unsafe trait Configuration: Sized + 'static {
     type Revisions: Send + Sync + Index<usize, Output = AtomicRevision>;
 
     type Struct<'db>: Copy + FromId + AsId;
+
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     fn untracked_fields(fields: &Self::Fields<'_>) -> impl Hash;
 
@@ -490,6 +494,14 @@ where
 #[cfg_attr(feature = "persistence", serde(transparent))]
 pub struct Disambiguator(u32);
 
+#[inline]
+pub fn new_struct<'db, C: Configuration>(
+    zalsas: Zalsas<'db>,
+    fields: C::Fields<'db>,
+) -> C::Struct<'db> {
+    C::ingredient_for(zalsas.zalsa()).new_struct(zalsas, fields)
+}
+
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
@@ -510,12 +522,12 @@ where
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
-    pub fn new_struct<'db>(
+    fn new_struct<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let identity_hash = IdentityHash {
             ingredient_index: self.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
@@ -542,7 +554,7 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+        let id = self.allocate(zalsas, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
             key = self.database_key_index(id)
@@ -553,11 +565,11 @@ where
 
     fn allocate<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         current_deps: &Stamp,
         fields: C::Fields<'db>,
     ) -> Id {
+        let zalsa = zalsas.zalsa();
         let current_revision = zalsa.current_revision();
 
         // SAFETY: Guaranteed by `Configuration` and retained only in this tracked value.
@@ -617,7 +629,7 @@ where
             fields,
             memos: MemoTable::default(),
         };
-        let (id, _) = zalsa_local.allocate::<Value<C>>(zalsa, self.ingredient_index, value);
+        let (id, _) = zalsas.allocate::<Value<C>>(self.ingredient_index, value);
 
         id
     }
@@ -865,11 +877,11 @@ where
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
     pub fn tracked_field<'db>(
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         s: C::Struct<'db>,
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let id = AsId::as_id(&s);
         let (ingredient_index, value) = Self::read_lock(zalsa, id);
         let field_ingredient_index = ingredient_index.successor(relative_tracked_index);
@@ -1009,7 +1021,7 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,

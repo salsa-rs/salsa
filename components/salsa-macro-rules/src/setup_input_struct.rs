@@ -85,6 +85,8 @@ macro_rules! setup_input_struct {
             use $zalsa::input as $zalsa_struct;
 
             type $Configuration = $Struct;
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
 
             impl $zalsa::HasJar for $Struct {
                 type Jar = $zalsa_struct::JarImpl<$Configuration>;
@@ -113,6 +115,11 @@ macro_rules! setup_input_struct {
 
                 type Revisions = [$zalsa::Revision; $N];
                 type Durabilities = [$zalsa::Durability; $N];
+
+                #[inline]
+                fn cache() -> &'static $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<Self>> {
+                    &$CACHE
+                }
 
                 $(
                     fn heap_size(value: &Self::Fields) -> Option<usize> {
@@ -149,18 +156,7 @@ macro_rules! setup_input_struct {
 
             impl $Configuration {
                 pub fn ingredient(db: &dyn $zalsa::Database) -> &$zalsa_struct::IngredientImpl<Self> {
-                    Self::ingredient_(db.zalsa())
-                }
-
-                fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
-                    // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
-                    // `IngredientImpl<$Configuration>`.
-                    unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
-                    }
+                    $zalsa_struct::ingredient::<Self>(db.zalsa())
                 }
             }
 
@@ -198,7 +194,7 @@ macro_rules! setup_input_struct {
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
                     let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
-                    <$Configuration>::ingredient_(zalsa).entries(zalsa).map(|entry| entry.key())
+                    $zalsa_struct::ingredient::<$Configuration>(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 
                 #[inline]
@@ -258,10 +254,8 @@ macro_rules! setup_input_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let (zalsa, zalsa_local) = db.zalsas();
                         let fields = $zalsa_struct::IngredientImpl::<$Configuration>::field(
-                            zalsa,
-                            zalsa_local,
+                            db.zalsas(),
                             self,
                             $field_index,
                         );
@@ -296,7 +290,7 @@ macro_rules! setup_input_struct {
                         $Db: ?Sized + salsa::Database,
                     {
                         let zalsa = db.zalsa();
-                        $Configuration::ingredient_(zalsa).get_singleton_input(zalsa)
+                        $zalsa_struct::ingredient::<$Configuration>(zalsa).get_singleton_input(zalsa)
                     }
 
                     #[track_caller]
@@ -318,7 +312,7 @@ macro_rules! setup_input_struct {
                 {
                     $zalsa::with_attached_database(|db| {
                         let zalsa = db.zalsa();
-                        let fields = $Configuration::ingredient_(zalsa).leak_fields(zalsa, this);
+                        let fields = $zalsa_struct::ingredient::<$Configuration>(zalsa).leak_fields(zalsa, this);
                         let mut f = f.debug_struct(stringify!($Struct));
                         let f = f.field("[salsa id]", &$zalsa::AsId::as_id(&this));
                         $(
@@ -347,11 +341,10 @@ macro_rules! setup_input_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + ::salsa::Database
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    let current_revision = zalsa.current_revision();
-                    let ingredient = $Configuration::ingredient_(zalsa);
+                    let zalsas = db.zalsas();
+                    let current_revision = zalsas.zalsa().current_revision();
                     let (fields, revision, durabilities) = builder::builder_into_inner(self, current_revision);
-                    ingredient.new_input(zalsa, zalsa_local, fields, revision, durabilities)
+                    $zalsa_struct::new_input::<$Configuration>(zalsas, fields, revision, durabilities)
                 }
             }
 

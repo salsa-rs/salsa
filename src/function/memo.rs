@@ -554,6 +554,10 @@ mod _memory_usage {
         type Output<'db> = NonZeroUsize;
         type Eviction = crate::function::eviction::NoopEviction;
 
+        fn ingredient_for(_: &Zalsa) -> &crate::function::IngredientImpl<Self> {
+            unreachable!()
+        }
+
         fn register_downcaster(_: &Self::DbView) -> crate::views::DatabaseDownCaster<Self::DbView> {
             unreachable!()
         }
