@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.29.0...salsa-macro-rules-v0.29.1) - 2026-12-26
+
+### Fixed
+
+- keep mutable database storage inside Salsa ([#1532](https://github.com/salsa-rs/salsa/pull/1532))
+
+### Other
+
+- derive the current revision from the database during memo lookup ([#1554](https://github.com/salsa-rs/salsa/pull/1554))
+
 ## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.7...salsa-macro-rules-v0.29.0) - 2026-12-16
 
 ### Added

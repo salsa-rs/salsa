@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.1](https://github.com/salsa-rs/salsa/compare/salsa-v0.29.0...salsa-v0.29.1) - 2026-12-26
+
+### Fixed
+
+- keep StorageHandle invariant in the database type ([#1574](https://github.com/salsa-rs/salsa/pull/1574))
+- keep mutable database storage inside Salsa ([#1532](https://github.com/salsa-rs/salsa/pull/1532))
+- inspect tracked entries without blocking updates ([#1555](https://github.com/salsa-rs/salsa/pull/1555))
+- make IngredientCache invariant in the ingredient type ([#1549](https://github.com/salsa-rs/salsa/pull/1549))
+
+### Other
+
+- avoid monomorphizing deleted memo storage for each query ([#1561](https://github.com/salsa-rs/salsa/pull/1561))
+- derive the current revision from the database during memo lookup ([#1554](https://github.com/salsa-rs/salsa/pull/1554))
+- replace function pointer transmutes in the slot vtable ([#1552](https://github.com/salsa-rs/salsa/pull/1552))
+- reuse entries when updating the interner LRU ([#1551](https://github.com/salsa-rs/salsa/pull/1551))
+- use Any for checked ingredient downcasts ([#1550](https://github.com/salsa-rs/salsa/pull/1550))
+- return the query value alongside the refreshed memo ([#1548](https://github.com/salsa-rs/salsa/pull/1548))
+- take ownership of memos on insertion ([#1547](https://github.com/salsa-rs/salsa/pull/1547))
+- speed up the query edge retention test under Miri ([#1544](https://github.com/salsa-rs/salsa/pull/1544))
+
 ## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.7...salsa-v0.29.0) - 2026-12-16
 
 ### Added
