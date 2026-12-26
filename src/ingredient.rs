@@ -6,7 +6,7 @@ use crate::function::{FunctionIngredientRef, VerifyResult};
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::table::Table;
 use crate::table::memo::MemoTableTypes;
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_ptr};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Id, Revision};
 
@@ -247,23 +247,6 @@ impl dyn Ingredient {
                 std::any::type_name::<T>()
             )
         })
-    }
-
-    /// Downcast an ingredient without checking its type.
-    ///
-    /// # Safety
-    ///
-    /// The contained value must be of type `T`.
-    pub unsafe fn assert_type_unchecked<T: Any>(&self) -> &T {
-        debug_assert_eq!(
-            self.type_id(),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: Guaranteed by caller.
-        unsafe { transmute_data_ptr(self) }
     }
 
     /// Downcast an ingredient, panicking if the registered type differs.

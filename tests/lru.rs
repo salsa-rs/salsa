@@ -243,6 +243,11 @@ fn lru_capacity_uses_the_local_jar_index() {
     );
     read::set_lru_capacity(&mut a, 2);
     read::set_lru_capacity(&mut b, 3);
+
+    // The argument interner lives at a different index in each database too.
+    assert_eq!(read(&a, 20, 22), 42);
+    assert_eq!(read(&b, 20, 22), 42);
+    assert_eq!(read(&a, 20, 22), 42);
 }
 
 #[cfg(feature = "accumulator")]

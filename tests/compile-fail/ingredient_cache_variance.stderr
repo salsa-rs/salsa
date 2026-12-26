@@ -4,5 +4,5 @@ error[E0308]: mismatched types
 14 |     cache
    |     ^^^^^ one type is more general than the other
    |
-   = note: expected reference `&IngredientCache<TestIngredient<fn(&T)>>`
-              found reference `&IngredientCache<TestIngredient<for<'a> fn(&'a T)>>`
+   = note: expected reference `&IngredientCache<TestIngredient<fn(&T)>, ()>`
+              found reference `&IngredientCache<TestIngredient<for<'a> fn(&'a T)>, ()>`
