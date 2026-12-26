@@ -211,7 +211,7 @@ macro_rules! setup_tracked_fn {
                     unsafe {
                         $FN_CACHE.get_or_create::<$fn_name, 0>(zalsa)
                     }
-                    .get_or_init(|| <Self as $zalsa::function::Configuration>::register_downcaster(db))
+                    .get_or_init(db)
                 }
 
                 $zalsa::macro_if! { $needs_interner =>
@@ -252,11 +252,6 @@ macro_rules! setup_tracked_fn {
                 type Eviction = $Eviction;
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
-
-                #[inline]
-                fn register_downcaster(db: &Self::DbView) -> $zalsa::DatabaseDownCaster<Self::DbView> {
-                    *<dyn $Db as $Db>::zalsa_register_downcaster(db)
-                }
 
                 $($values_equal)+
 

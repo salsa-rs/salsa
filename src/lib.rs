@@ -282,7 +282,6 @@ mod sync;
 mod table;
 mod tracing;
 mod tracked_struct;
-mod views;
 mod zalsa;
 mod zalsa_local;
 
@@ -348,7 +347,7 @@ pub mod plumbing {
     pub use crate::accumulator::Accumulator;
     pub use crate::attach::{attach, attach_query, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
-    pub use crate::database::{Database, current_revision};
+    pub use crate::database::{Database, DatabaseDownCaster, DatabaseView, current_revision};
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
     pub use crate::ingredient::{Ingredient, Jar, Location};
@@ -369,10 +368,9 @@ pub mod plumbing {
     pub use crate::storage::{HasStorage, Storage};
     pub use crate::table::memo::MemoTableWithTypes;
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
-    pub use crate::views::DatabaseDownCaster;
     pub use crate::zalsa::{
         ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, register_jar,
-        transmute_data_ptr, views,
+        transmute_data_ptr,
     };
     pub use crate::zalsa_local::ZalsaLocal;
 

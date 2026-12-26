@@ -2030,7 +2030,7 @@ mod tests {
                 .assert_type()
         }
 
-        let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![ErasedJar::erase::<Name>()]);
+        let mut db = Zalsa::new(None, vec![ErasedJar::erase::<Name>()]);
         let local = ZalsaLocal::new();
         let query = DatabaseKeyIndex::new(names(&db).ingredient_index(), Id::from_bits(1));
         let intern = |db: &Zalsa, key: u32, durability: Durability| {
