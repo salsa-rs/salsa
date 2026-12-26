@@ -363,8 +363,19 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
-    pub(crate) fn set_release_mode(&mut self, mode: ReleaseMode) {
-        self.mode = mode;
+    pub(super) fn start_execution(&mut self) {
+        if matches!(self.mode, ReleaseMode::SelfOnly) {
+            // Validation borrowed a transferred lock. Before executing the
+            // query body, make this thread the owner of its whole subtree.
+            self.zalsa
+                .runtime()
+                .reclaim_for_execution(self.database_key_index());
+            self.mode = ReleaseMode::Default;
+        }
+    }
+
+    pub(super) fn transfer_to(&mut self, owner: DatabaseKeyIndex) {
+        self.mode = ReleaseMode::TransferTo(owner);
     }
 
     #[inline]
@@ -392,6 +403,13 @@ impl<'me> ClaimGuard<'me> {
             self.database_key_index(),
             result
         );
+        // A panic during validation can leave the old transfer in place
+        // even when there are no waiters. Execution already detached it.
+        if matches!(self.mode, ReleaseMode::SelfOnly) {
+            self.zalsa
+                .runtime()
+                .undo_transfer_lock(self.database_key_index());
+        }
         self.release(state, result);
     }
 
@@ -400,7 +418,6 @@ impl<'me> ClaimGuard<'me> {
         let SyncState {
             anyone_waiting,
             is_transfer_target,
-            claimed_twice,
             ..
         } = state;
 
@@ -410,10 +427,6 @@ impl<'me> ClaimGuard<'me> {
 
         let runtime = self.zalsa.runtime();
         let database_key_index = self.database_key_index();
-
-        if claimed_twice {
-            runtime.undo_transfer_lock(database_key_index);
-        }
 
         runtime.unblock_queries_blocked_on(database_key_index, wait_result);
 
@@ -551,7 +564,7 @@ impl std::fmt::Debug for SyncTable {
 
 /// Controls how the lock is released when the `ClaimGuard` is dropped.
 #[derive(Copy, Clone, Debug, Default)]
-pub(crate) enum ReleaseMode {
+enum ReleaseMode {
     /// The default release mode.
     ///
     /// Releases the query for which this claim guard holds the lock and any queries that have
