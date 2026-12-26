@@ -71,8 +71,8 @@ pub(crate) enum BlockResult<'me> {
 }
 
 pub(crate) enum BlockTransferredResult<'me> {
-    /// The current thread is the owner of the transferred query
-    /// and it can claim it if it wants to.
+    /// The current thread owns the lock or the owner depends on it.
+    /// A caller that allows reentrancy can claim the query in either case.
     ImTheOwner,
 
     /// The query is owned/running on another thread.
@@ -380,6 +380,14 @@ impl Runtime {
         self.dependency_graph
             .lock()
             .unblock_runtimes_blocked_on(database_key, wait_result);
+    }
+
+    /// Restore waits on the transferred owner while the caller still holds
+    /// the reentrantly claimed query's sync-table lock.
+    pub(crate) fn release_reentrant_claim(&self, database_key: DatabaseKeyIndex) {
+        self.dependency_graph
+            .lock()
+            .release_reentrant_claim(database_key);
     }
 
     /// Unblocks all transferred queries that are owned by `database_key` recursively.

@@ -61,11 +61,12 @@ pub(crate) struct SyncState {
     /// to this query, but have since then been transferred to another query (in a later iteration).
     is_transfer_target: bool,
 
-    /// Whether this query has been claimed by the query that currently owns it.
+    /// Whether a thread has reentrantly claimed this transferred query.
     ///
-    /// If `a` has been transferred to `b` and the stack for t1 is `b -> a`, then `a` can be claimed
-    /// and `claimed_twice` is set to `true`. However, t2 won't be able to claim `a` because
-    /// it doesn't own `b`.
+    /// Suppose `a` transferred to `b` and T_B is waiting for T_D. If T_D fetches
+    /// `a`, waiting on T_B would deadlock. `block_transferred` lets T_D claim
+    /// `a` instead. During validation, `id` names T_D even though the lock
+    /// tree still records `a -> b`.
     claimed_twice: bool,
 }
 
@@ -434,6 +435,14 @@ impl<'me> ClaimGuard<'me> {
         if state.get().claimed_twice {
             state.get_mut().claimed_twice = false;
             state.get_mut().id = SyncOwner::Transferred;
+
+            // Readers may have blocked on this thread during validation.
+            // Restore their waits before releasing the sync-table lock.
+            if state.get().anyone_waiting {
+                self.zalsa
+                    .runtime()
+                    .release_reentrant_claim(self.database_key_index());
+            }
         } else {
             self.release(state.remove().0, WaitResult::Completed);
         }
@@ -592,15 +601,11 @@ const _: [(); std::mem::size_of::<ClaimGuard<'static>>()] = [(); std::mem::size_
 const _: [(); std::mem::size_of::<CachePadded<SyncShard>>()] =
     [(); std::mem::size_of::<CachePadded<Mutex<HashTable<SyncState>>>>()];
 
-/// Controls whether this thread can claim a query that transferred its ownership to a query
-/// this thread currently holds the lock for.
-///
-/// For example: if query `a` transferred its ownership to query `b`, and this thread holds
-/// the lock for `b`, then this thread can also claim `a` — but only when using [`Self::Allow`].
+/// Controls whether this thread can reclaim a transferred query.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Reentrancy {
-    /// Allow `try_claim` to reclaim a query's that transferred its ownership to a query
-    /// hold by this thread.
+    /// If `a` transferred to `b`, allow the thread executing `b` to reclaim
+    /// `a`. This also applies to any thread it waits on, directly or indirectly.
     Allow,
 
     /// Only allow claiming queries that haven't been claimed by any thread.

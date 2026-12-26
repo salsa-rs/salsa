@@ -364,6 +364,31 @@ impl DependencyGraph {
         None
     }
 
+    /// Only readers of `a` see the temporary owner during validation. With
+    /// `x -> a -> b`, readers of `x` still follow the lock tree to `b`.
+    pub(super) fn release_reentrant_claim(&mut self, query: DatabaseKeyIndex) {
+        let Some(waiters) = self.query_dependents.get(&query) else {
+            return;
+        };
+        let Some(owner) = self.thread_id_of_transferred_query(query, None) else {
+            // The owner released the lock while we were validating the memo.
+            self.unblock_runtimes_blocked_on(query, WaitResult::Completed);
+            return;
+        };
+
+        // If B waits on D and D validates A for B, a concurrent reader C
+        // waits on D. Restore C -> B before D can transfer its lock to B.
+        // Waking C here could let it finish before B transfers its locks to C.
+        for &waiter in waiters {
+            let edge = self.edges.get_mut(&waiter).unwrap();
+            if edge.blocked_on_id != owner {
+                tracing::trace!("Restore wait on {query:?} by {waiter:?} to {owner:?}");
+                edge.blocked_on_id = owner;
+                debug_assert!(!self.edges.depends_on(owner, waiter));
+            }
+        }
+    }
+
     /// Finds the one query in the dependents of the `source_query` (the one that is transferred to a new owner)
     /// on which the `new_owner_id` thread blocks on and unblocks it, to ensure progress.
     fn unblock_transfer_target(&mut self, source_query: DatabaseKeyIndex, new_owner_id: ThreadId) {
