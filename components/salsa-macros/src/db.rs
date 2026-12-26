@@ -1,4 +1,5 @@
 use proc_macro2::TokenStream;
+use syn::ext::IdentExt;
 use syn::parse::Nothing;
 
 use crate::hygiene::Hygiene;
@@ -40,12 +41,7 @@ impl DbMacro {
                     #input
                 })
             }
-            syn::Item::Trait(mut input) => {
-                self.add_salsa_view_method(&mut input)?;
-                Ok(quote! {
-                    #input
-                })
-            }
+            syn::Item::Trait(input) => Ok(self.db_trait(input)),
             syn::Item::Impl(mut input) => {
                 self.add_salsa_view_method_impl(&mut input)?;
                 Ok(quote! {
@@ -117,20 +113,48 @@ impl DbMacro {
         })
     }
 
-    fn add_salsa_view_method(&self, input: &mut syn::ItemTrait) -> syn::Result<()> {
-        let trait_name = &input.ident;
-        input.items.push(parse_quote! {
-            #[doc(hidden)]
-            fn zalsa_register_downcaster(&self) -> &salsa::plumbing::DatabaseDownCaster<dyn #trait_name>;
-        });
-
-        let comment = format!(" downcast `Self` to a [`dyn {trait_name}`]");
+    fn db_trait(&self, mut input: syn::ItemTrait) -> TokenStream {
+        let name = &input.ident;
+        let vis = &input.vis;
+        let helper = self.hygiene.ident(format!("__SalsaAs{}", name.unraw()));
+        let db = self.hygiene.ident("Db");
+        input.supertraits.push(parse_quote!(#helper));
+        let comment = format!(" downcast `Self` to a [`dyn {name}`]");
         input.items.push(parse_quote! {
             #[doc = #comment]
             #[doc(hidden)]
-            fn downcast(&self) -> &dyn #trait_name where Self: Sized;
+            fn downcast(&self) -> &dyn #name where Self: Sized;
         });
-        Ok(())
+
+        // The supertrait dispatches to the concrete database even when all
+        // the caller has is a trait object. The blanket impl prevents a
+        // database from supplying a cast for some other concrete type.
+        quote! {
+            #input
+
+            #[doc(hidden)]
+            #vis trait #helper {
+                fn database_downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<dyn #name>;
+            }
+
+            impl<#db: #name> #helper for #db {
+                fn database_downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<dyn #name> {
+                    |ptr| ptr.cast::<#db>()
+                }
+            }
+
+            // SAFETY: Dispatch through the supertrait selects the blanket
+            // impl for the concrete database, which restores its pointer
+            // type before coercing it to this view.
+            unsafe impl ::salsa::plumbing::DatabaseView for dyn #name {
+                fn downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<Self> {
+                    // A later attribute could remove the supertrait. Require a
+                    // real upcast here. A reference could coerce via `Deref`.
+                    let _: *const dyn #helper = self as *const Self;
+                    #helper::database_downcaster(self)
+                }
+            }
+        }
     }
 
     fn add_salsa_view_method_impl(&self, input: &mut syn::ItemImpl) -> syn::Result<()> {
@@ -141,16 +165,6 @@ impl DbMacro {
             ));
         };
 
-        input.items.push(parse_quote! {
-            #[cold]
-            #[inline(never)]
-            #[doc(hidden)]
-            fn zalsa_register_downcaster(&self) -> &salsa::plumbing::DatabaseDownCaster<dyn #TraitPath> {
-                // SAFETY: The coercion preserves the database pointer and attaches
-                // the vtable for this implementation of the view trait.
-                unsafe { ::salsa::plumbing::views(self).add::<Self, dyn #TraitPath>(|db| db) }
-            }
-        });
         input.items.push(parse_quote! {
             #[doc(hidden)]
             #[inline(always)]
