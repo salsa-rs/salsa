@@ -253,11 +253,6 @@ macro_rules! setup_tracked_fn {
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
 
-                #[inline]
-                fn register_downcaster(db: &Self::DbView) -> &$zalsa::DatabaseDownCaster<Self::DbView> {
-                    <dyn $Db as $Db>::zalsa_register_downcaster(db)
-                }
-
                 $($values_equal)+
 
                 $(
