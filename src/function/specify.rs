@@ -3,11 +3,10 @@ use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
 use crate::function::memo::Memo;
 use crate::function::{Configuration, IngredientImpl};
-use crate::sync::atomic::AtomicBool;
 use crate::table::memo::MemoSlot;
 use crate::tracked_struct::TrackedStructInDb;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
-use crate::zalsa_local::{OriginAndExtra, QueryOriginRef, QueryRevisions};
+use crate::zalsa_local::{MemoState, OriginAndExtra, QueryOriginRef, QueryRevisions};
 use crate::{DatabaseKeyIndex, Id};
 
 impl<C> IngredientImpl<C>
@@ -95,7 +94,6 @@ where
                 }
             }
 
-            let is_provisional = !cycle_heads.is_empty();
             let mut completed_query = CompletedQuery {
                 revisions: QueryRevisions {
                     changed_at: current_deps.changed_at,
@@ -103,11 +101,11 @@ where
                     origin_and_extra: OriginAndExtra::assigned(active_query_key),
                     #[cfg(feature = "accumulator")]
                     accumulated_inputs: Default::default(),
-                    verified_final: AtomicBool::new(!is_provisional),
+                    state: MemoState::Final.into(),
                 },
                 stale_tracked_structs: Vec::new(),
             };
-            if is_provisional {
+            if !cycle_heads.is_empty() {
                 // Assigned memos aren't cycle heads, so only their inherited head stamps matter.
                 completed_query
                     .revisions
@@ -126,7 +124,7 @@ where
                 );
                 old_memo
                     .header
-                    .diff_outputs(zalsa, database_key_index, &completed_query);
+                    .diff_outputs(zalsa, database_key_index, &completed_query, |_| {});
             }
 
             let memo = Memo::new(Some(value), revision, completed_query.revisions);

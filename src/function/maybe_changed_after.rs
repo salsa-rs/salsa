@@ -6,7 +6,7 @@ use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult, PeekResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
 use crate::table::memo::MemoSlot;
-use std::sync::atomic::Ordering;
+use crate::zalsa_local::MemoState;
 
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, ZalsaDatabase};
@@ -439,6 +439,9 @@ impl MemoHeader {
         if !self.may_be_provisional() {
             return true;
         }
+        if self.revisions.is_abandoned() {
+            return false;
+        }
 
         let cycle_heads = self.cycle_heads();
 
@@ -690,7 +693,9 @@ fn validate_provisional(
         };
 
         match provisional_status {
-            ProvisionalStatus::Provisional { .. } | ProvisionalStatus::Poisoned { .. } => {
+            ProvisionalStatus::Abandoned
+            | ProvisionalStatus::Provisional { .. }
+            | ProvisionalStatus::Poisoned { .. } => {
                 return false;
             }
             ProvisionalStatus::Final {
@@ -713,13 +718,16 @@ fn validate_provisional(
                 if iteration != cycle_head.iteration.load() {
                     return false;
                 }
+
+                // Reject if this head entry came from an earlier attempt that was abandoned
+                // before a fresh attempt finalized at the same revision and iteration.
+                if cycle_head.is_abandoned() {
+                    return false;
+                }
             }
         }
     }
-    // Relaxed is sufficient here because there are no other writes we need to ensure have
-    // happened before marking this memo as verified-final.
-    memo_revisions.verified_final.store(true, Ordering::Relaxed);
-    true
+    memo_revisions.state.finalize() == MemoState::Final
 }
 
 /// If this is a provisional memo, validate that it was cached in the same iteration of the
@@ -793,6 +801,7 @@ fn validate_same_iteration(
                 iteration,
                 verified_at,
             } => verified_at == memo_verified_at && iteration == head.iteration.load(),
+            ProvisionalStatus::Abandoned => false,
             ProvisionalStatus::Poisoned {
                 iteration,
                 verified_at,

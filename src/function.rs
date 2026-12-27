@@ -1,11 +1,13 @@
+#[cfg(feature = "persistence")]
+use crate::zalsa_local::QueryRevisions;
 pub(crate) use maybe_changed_after::VerifyResult;
 pub(crate) use memo::ErasedMemo;
 pub(crate) use sync::{ClaimGuard, PeekResult, Reentrancy, SyncGuard, SyncOwner, SyncTable};
 
+use crate::zalsa_local::MemoState;
 use std::any::Any;
 use std::fmt;
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
 
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::database::{DatabaseDownCaster, DatabaseView, RawDatabase};
@@ -195,6 +197,18 @@ impl<'db> FunctionIngredientRef<'db> {
         self.ingredient.memo(zalsa, input)
     }
 
+    #[cfg(feature = "persistence")]
+    /// # Safety
+    /// The caller must hold exclusive storage access throughout the traversal.
+    pub(crate) unsafe fn visit_output_owners(
+        &self,
+        zalsa: &Zalsa,
+        visit: &mut dyn FnMut(Id, &QueryRevisions, bool),
+    ) {
+        // SAFETY: The caller holds exclusive storage access.
+        unsafe { self.ingredient.visit_output_owners(zalsa, visit) };
+    }
+
     pub(crate) fn memo_entry_type(&self) -> MemoEntryType {
         self.ingredient.memo_entry_type()
     }
@@ -219,6 +233,14 @@ impl<'db> FunctionIngredientRef<'db> {
 }
 
 pub(crate) trait FunctionIngredient: Send + Sync {
+    #[cfg(feature = "persistence")]
+    /// # Safety
+    /// The caller must hold exclusive storage access throughout the traversal.
+    unsafe fn visit_output_owners(
+        &self,
+        zalsa: &Zalsa,
+        visit: &mut dyn FnMut(Id, &QueryRevisions, bool),
+    );
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
 
     fn memo_entry_type(&self) -> MemoEntryType;
@@ -442,6 +464,26 @@ impl<C> FunctionIngredient for IngredientImpl<C>
 where
     C: Configuration,
 {
+    #[cfg(feature = "persistence")]
+    unsafe fn visit_output_owners(
+        &self,
+        zalsa: &Zalsa,
+        visit: &mut dyn FnMut(Id, &QueryRevisions, bool),
+    ) {
+        for entry in C::SalsaStruct::entries(zalsa) {
+            // SAFETY: Exclusive access pins all slots; looking them up this way avoids
+            // read-locking unrelated tracked structs merely to serialize the database.
+            if let Some(memo) = unsafe { self.memo_unchecked(zalsa, entry.key_index()) }
+                && !memo.header().revisions.tracked_struct_ids().is_empty()
+            {
+                let revisions = &memo.header().revisions;
+                let interrupted = revisions.is_abandoned()
+                    || (!memo.has_value() && revisions.may_be_provisional());
+                visit(entry.key_index(), revisions, interrupted);
+            }
+        }
+    }
+
     fn memo_entry_type(&self) -> MemoEntryType {
         MemoEntryType::of::<Memo<C>>()
     }
@@ -468,6 +510,9 @@ where
         let memo =
             self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
 
+        if memo.header.revisions.is_abandoned() {
+            return Some(ProvisionalStatus::Abandoned);
+        }
         if memo.value.is_none() && memo.header.may_be_provisional() {
             return Some(ProvisionalStatus::Poisoned {
                 iteration: memo.header.revisions.iteration(),
@@ -559,6 +604,7 @@ where
         _zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
         _stale_output_key: crate::Id,
+        _on_remove: &dyn Fn(),
     ) {
         // This function is invoked when a query Q specifies the value for `stale_output_key` in rev 1,
         // but not in rev 2. We don't do anything in this case, we just leave the (now stale) memo.
@@ -618,6 +664,10 @@ where
 
         // We only serialize the query if there are any memos associated with it.
         for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
+            #[cfg(feature = "persistence")]
+            if !zalsa.snapshot_includes(entry.key_index()) {
+                continue;
+            }
             let memo_ingredient_index = self.memo_ingredient_indices.get(entry.ingredient_index());
 
             let memo =
@@ -761,17 +811,17 @@ impl memo::MemoHeader {
         let iteration = self.revisions.iteration();
         let verified_at = self.verified_at.load();
 
-        if self.revisions.verified_final.load(Ordering::Relaxed) {
-            ProvisionalStatus::Final {
+        match self.revisions.state.load() {
+            MemoState::Final => ProvisionalStatus::Final {
                 iteration,
                 verified_at,
-            }
-        } else {
-            ProvisionalStatus::Provisional {
+            },
+            MemoState::Provisional => ProvisionalStatus::Provisional {
                 iteration,
                 verified_at,
                 cycle_heads: self.cycle_heads(),
-            }
+            },
+            MemoState::Abandoned => ProvisionalStatus::Abandoned,
         }
     }
 
@@ -785,7 +835,7 @@ impl memo::MemoHeader {
     }
 
     fn finalize_cycle_head(&self) {
-        self.revisions.verified_final.store(true, Ordering::Release);
+        self.revisions.state.finalize();
     }
 
     fn cycle_converged(&self) -> bool {
@@ -837,6 +887,7 @@ mod persistence {
             let Self { ingredient, zalsa } = self;
 
             let count = <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa)
+                .filter(|entry| zalsa.snapshot_includes(entry.key_index()))
                 .filter(|entry| {
                     let memo_ingredient_index = ingredient
                         .memo_ingredient_indices
@@ -857,7 +908,9 @@ mod persistence {
             let mut visited_edges = FxHashSet::default();
             let mut flattened_edges = FxIndexSet::default();
 
-            for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
+            for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa)
+                .filter(|entry| zalsa.snapshot_includes(entry.key_index()))
+            {
                 let memo_ingredient_index = ingredient
                     .memo_ingredient_indices
                     .get(entry.ingredient_index());

@@ -87,9 +87,17 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// Invoked when the value `stale_output` was output by `executor` in a previous
     /// revision, but was NOT output in the current revision.
     ///
-    /// This hook is used to clear out the stale value so others cannot read it.
-    fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex, stale_output_key: Id) {
-        let _ = (zalsa, executor, stale_output_key);
+    /// A tracked struct calls `on_remove` after it takes the slot's write lock and
+    /// before discarding nested memos. An interrupted producer can then distinguish
+    /// ids already removed from those still owned by its previous execution.
+    fn remove_stale_output(
+        &self,
+        zalsa: &Zalsa,
+        executor: DatabaseKeyIndex,
+        stale_output_key: Id,
+        on_remove: &dyn Fn(),
+    ) {
+        let _ = (zalsa, executor, stale_output_key, on_remove);
         unreachable!("only tracked struct ingredients can have stale outputs")
     }
 
@@ -110,8 +118,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// The backing memory for those values can only be freed once an `&mut`-reference to the
     /// database is created.
     ///
-    /// **Important:** to actually receive resets, the ingredient must set
-    /// [`IngredientRequiresReset::RESET_ON_NEW_REVISION`] to true.
+    /// Salsa invokes this hook only if [`Self::requires_reset_for_new_revision`] returns true.
     fn reset_for_new_revision(&mut self, table: &mut Table) {
         _ = table;
         panic!(

@@ -22,11 +22,12 @@ use crate::active_query::{
 };
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
+use crate::hash::FxIndexSet;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
-use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use crate::sync::atomic::{AtomicU8, Ordering};
 use crate::table::{PageIndex, Slot, Table};
-use crate::tracked_struct::{Identity, IdentityMap};
+use crate::tracked_struct::{Identity, IdentityMap, IdentityMode};
 use crate::zalsa::{IngredientIndex, Zalsa};
 use crate::{Cancelled, Database, Id, Revision};
 
@@ -110,6 +111,10 @@ pub struct ZalsaLocal {
     /// during unwinding.
     query_stack: RefCell<QueryStack>,
 
+    /// Output mutations captured when an active or popped frame unwinds before
+    /// its owning claim publishes. Normal completions never touch this map.
+    unpublished_outputs: RefCell<FxHashMap<DatabaseKeyIndex, OutputChanges>>,
+
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
@@ -121,6 +126,12 @@ pub struct ZalsaLocal {
     /// Tracks whether this handle is unwinding due to [`Cancelled::StackInversion`] so drop
     /// guards release locks as retryable cancellations rather than propagating panics.
     unwind_state: Cell<LocalUnwind>,
+}
+
+#[derive(Default)]
+pub(crate) struct OutputChanges {
+    pub(crate) tracked: FxHashMap<Identity, Option<Id>>,
+    pub(crate) specified: FxIndexSet<QueryEdge>,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -167,6 +178,7 @@ impl ZalsaLocal {
         ZalsaLocal {
             id: LocalId::next(),
             query_stack: RefCell::new(QueryStack::default()),
+            unpublished_outputs: RefCell::default(),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
             contention: Cell::new(Contention::Wait),
@@ -372,6 +384,89 @@ impl ZalsaLocal {
             .unwrap_or(false)
     }
 
+    #[cold]
+    fn record_unwound_active_query(&self, active_query: &ActiveQuery) {
+        if active_query.tracked_struct_ids().mode == IdentityMode::CycleInitializer {
+            return;
+        }
+        let mut tracked = active_query
+            .tracked_struct_ids()
+            .iter_active_ids()
+            .peekable();
+        let mut outputs = active_query
+            .input_outputs()
+            .iter()
+            .copied()
+            .filter(|edge| edge.kind() == QueryEdgeKind::Output)
+            .peekable();
+        if tracked.peek().is_none() && outputs.peek().is_none() {
+            return;
+        }
+        let mut map = self.unpublished_outputs.borrow_mut();
+        let changes = map.entry(active_query.database_key_index).or_default();
+        for (identity, id) in tracked {
+            changes.tracked.insert(identity, Some(id));
+        }
+        changes.specified.extend(outputs);
+    }
+
+    #[cold]
+    fn record_unwound_edges(&self, owner: DatabaseKeyIndex, edges: &[QueryEdge]) {
+        let mut outputs = edges
+            .iter()
+            .copied()
+            .filter(|edge| edge.kind() == QueryEdgeKind::Output)
+            .peekable();
+        if outputs.peek().is_none() {
+            return;
+        }
+        self.unpublished_outputs
+            .borrow_mut()
+            .entry(owner)
+            .or_default()
+            .specified
+            .extend(outputs);
+    }
+
+    #[cold]
+    pub(crate) fn record_unwound_completed_query(
+        &self,
+        owner: DatabaseKeyIndex,
+        completed: &CompletedQuery,
+        deferred: &[(Identity, Id)],
+        removed_stale: &[Identity],
+    ) {
+        let active_tracked = completed.revisions.tracked_struct_ids();
+        let stale_tracked = &completed.stale_tracked_structs;
+        let mut outputs = completed.revisions.origin().outputs().peekable();
+        if active_tracked.is_empty()
+            && stale_tracked.is_empty()
+            && deferred.is_empty()
+            && removed_stale.is_empty()
+            && outputs.peek().is_none()
+        {
+            return;
+        }
+        let mut map = self.unpublished_outputs.borrow_mut();
+        let changes = map.entry(owner).or_default();
+        for &(identity, id) in active_tracked
+            .iter()
+            .chain(stale_tracked.iter())
+            .chain(deferred.iter())
+        {
+            changes.tracked.insert(identity, Some(id));
+        }
+        for &identity in removed_stale {
+            changes.tracked.insert(identity, None);
+        }
+        changes.specified.extend(outputs.map(QueryEdge::output));
+    }
+
+    #[cold]
+    pub(crate) fn take_output_changes(&self, owner: DatabaseKeyIndex) -> Option<OutputChanges> {
+        self.unpublished_outputs.borrow_mut().remove(&owner)
+    }
+
     /// Runs `f` on the active query, if there is one.
     ///
     /// # Panics
@@ -547,6 +642,52 @@ impl ZalsaLocal {
 // - neither can `query_stack` as we require the closures accessing it to be `UnwindSafe`
 impl std::panic::RefUnwindSafe for ZalsaLocal {}
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum MemoState {
+    Provisional,
+    Final,
+    Abandoned,
+}
+
+#[derive(Debug)]
+pub(crate) struct AtomicMemoState(AtomicU8);
+
+impl From<MemoState> for AtomicMemoState {
+    fn from(state: MemoState) -> Self {
+        Self(AtomicU8::new(state as u8))
+    }
+}
+
+impl AtomicMemoState {
+    #[inline]
+    pub(crate) fn is_final_relaxed(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == MemoState::Final as u8
+    }
+
+    pub(crate) fn load(&self) -> MemoState {
+        match self.0.load(Ordering::Acquire) {
+            x if x == MemoState::Provisional as u8 => MemoState::Provisional,
+            x if x == MemoState::Final as u8 => MemoState::Final,
+            x if x == MemoState::Abandoned as u8 => MemoState::Abandoned,
+            _ => unreachable!(),
+        }
+    }
+
+    pub(crate) fn finalize(&self) -> MemoState {
+        match self.0.compare_exchange(
+            MemoState::Provisional as u8,
+            MemoState::Final as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => MemoState::Final,
+            Err(x) if x == MemoState::Abandoned as u8 => MemoState::Abandoned,
+            Err(_) => MemoState::Final,
+        }
+    }
+}
+
 /// Summarizes "all the inputs that a query used" and "all the outputs it has written to".
 #[derive(Debug)]
 // #[derive(Clone)] cloning this is expensive, so we don't derive
@@ -573,7 +714,7 @@ pub(crate) struct QueryRevisions {
     /// Note that this field could be in `QueryRevisionsExtra` as it is only
     /// relevant for queries that participate in a cycle, but we get it for
     /// free anyways due to padding.
-    pub(super) verified_final: AtomicBool,
+    pub(super) state: AtomicMemoState,
 }
 
 impl QueryRevisions {
@@ -616,7 +757,7 @@ impl QueryRevisions {
         let QueryRevisions {
             changed_at: _,
             durability: _,
-            verified_final: _,
+            state: _,
             origin_and_extra,
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
@@ -820,7 +961,7 @@ impl QueryRevisions {
             ),
             #[cfg(feature = "accumulator")]
             accumulated_inputs: Default::default(),
-            verified_final: AtomicBool::new(true),
+            state: MemoState::Final.into(),
         }
     }
 
@@ -834,7 +975,7 @@ impl QueryRevisions {
         extra.cycle_heads.insert(query, iteration);
         extra.iteration = iteration.into();
         extra.cycle_converged = false;
-        *self.verified_final.get_mut() = false;
+        self.state = MemoState::Provisional.into();
         self
     }
 
@@ -858,13 +999,12 @@ impl QueryRevisions {
     }
 
     /// True if this may be a provisional cycle-iteration result.
+    ///
+    /// Once a memo transitions to [`MemoState::Final`], none of its cycle heads
+    /// can be abandoned, so a relaxed state check suffices on hot cache hits.
     #[inline]
     pub(crate) fn may_be_provisional(&self) -> bool {
-        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
-        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
-        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
-        // we might go validate it again unnecessarily.
-        !self.verified_final.load(Ordering::Relaxed)
+        !self.state.is_final_relaxed()
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
@@ -875,11 +1015,38 @@ impl QueryRevisions {
         }
     }
 
-    /// Sets the `CycleHeads` for this query.
+    /// Marks the result provisional until its cycle heads converge.
     pub(crate) fn set_cycle_heads(&mut self, cycle_heads: CycleHeads, iteration: IterationStamp) {
         let extra = self.origin_and_extra.get_or_insert_extra();
         extra.cycle_heads = cycle_heads;
         extra.iteration = iteration.into();
+        self.state = MemoState::Provisional.into();
+    }
+
+    pub(crate) fn retain_tracked_ids(&mut self, stale_ids: Vec<(Identity, Id)>) {
+        if !stale_ids.is_empty() {
+            self.origin_and_extra
+                .get_or_insert_extra()
+                .tracked_struct_ids
+                .extend(stale_ids);
+        }
+    }
+
+    pub(crate) fn abandon(&self, key: DatabaseKeyIndex) {
+        if !self.cycle_heads().is_empty() {
+            self.cycle_heads().abandon_attempt(key);
+            let prev = self.state.0.compare_exchange(
+                MemoState::Provisional as u8,
+                MemoState::Abandoned as u8,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
+            debug_assert_ne!(prev, Err(MemoState::Final as u8));
+        }
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.state.load() == MemoState::Abandoned || self.cycle_heads().has_abandoned_attempt()
     }
 
     pub(crate) const fn cycle_converged(&self) -> bool {
@@ -2048,6 +2215,23 @@ impl<'me> ActiveQueryGuard<'me> {
         })
     }
 
+    /// An initializer can run on a waiter without the producer's claim. It cannot own structs.
+    pub(crate) fn mark_cycle_initializer(&self) {
+        self.with_frame_mut(|frame| {
+            frame.tracked_struct_ids_mut().mode = IdentityMode::CycleInitializer
+        });
+    }
+
+    /// A repeated cycle attempt can reach the same identity through a different initial value.
+    pub(crate) fn recheck_tracked_fields(&self, previous: Option<&QueryRevisions>) {
+        let specified = previous
+            .into_iter()
+            .flat_map(|revisions| revisions.origin().outputs())
+            .map(DatabaseKeyIndex::key_index)
+            .collect();
+        self.with_frame_mut(|frame| frame.tracked_struct_ids_mut().prepare_replay(&specified));
+    }
+
     /// Append the given `outputs` to the query's output list.
     pub(crate) fn seed_iteration(&self, previous: &QueryRevisions) {
         let durability = previous.durability;
@@ -2076,11 +2260,16 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
 
+    #[cfg(feature = "accumulator")]
+    pub(crate) fn zalsa_local(&self) -> &'me ZalsaLocal {
+        self.local_state
+    }
+
     pub(crate) fn detach(self) -> DetachedQuery<'me> {
         let input_outputs = self.with_frame_mut(ActiveQuery::detach_input_outputs);
         DetachedQuery {
-            guard: self,
-            input_outputs,
+            guard: Some(self),
+            input_outputs: Some(input_outputs),
         }
     }
 
@@ -2128,25 +2317,40 @@ impl<'me> ActiveQueryGuard<'me> {
 }
 
 pub(crate) struct DetachedQuery<'me> {
-    guard: ActiveQueryGuard<'me>,
-    input_outputs: DetachedInputOutputs,
+    guard: Option<ActiveQueryGuard<'me>>,
+    input_outputs: Option<DetachedInputOutputs>,
 }
 
 impl DetachedQuery<'_> {
     pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
-        self.input_outputs.input_outputs()
+        self.input_outputs
+            .as_ref()
+            .expect("detached query not popped")
+            .input_outputs()
     }
 
     pub(crate) fn pop_completion(
-        self,
+        mut self,
         iteration: IterationStamp,
         force_extra: bool,
     ) -> QueryCompletion {
-        let Self {
-            guard,
-            input_outputs,
-        } = self;
+        let guard = self.guard.take().expect("detached query not popped");
+        let input_outputs = self
+            .input_outputs
+            .take()
+            .expect("detached query not popped");
         guard.pop_detached_completion(iteration, input_outputs, force_extra)
+    }
+}
+
+impl Drop for DetachedQuery<'_> {
+    fn drop(&mut self) {
+        if let (Some(guard), Some(input_outputs)) = (self.guard.take(), self.input_outputs.take()) {
+            guard
+                .local_state
+                .record_unwound_edges(guard.database_key_index, input_outputs.input_outputs());
+            drop(guard);
+        }
     }
 }
 
@@ -2155,18 +2359,17 @@ impl Drop for ActiveQueryGuard<'_> {
         // Drop user values after releasing the stack borrow.
         #[cfg(feature = "accumulator")]
         let mut discarded = AccumulatedMap::default();
-        self.local_state
-            .query_stack
-            .borrow_mut()
-            .pop_active_query(
-                self.database_key_index,
-                #[cfg(debug_assertions)]
-                self.push_len,
-            )
-            .clear(
-                #[cfg(feature = "accumulator")]
-                &mut discarded,
-            );
+        let mut stack = self.local_state.query_stack.borrow_mut();
+        let active_query = stack.pop_active_query(
+            self.database_key_index,
+            #[cfg(debug_assertions)]
+            self.push_len,
+        );
+        self.local_state.record_unwound_active_query(active_query);
+        active_query.clear(
+            #[cfg(feature = "accumulator")]
+            &mut discarded,
+        );
     }
 }
 
@@ -2174,9 +2377,10 @@ impl Drop for ActiveQueryGuard<'_> {
 pub(crate) mod persistence {
     #[cfg(test)]
     use super::QueryOriginRef;
-    use super::{OriginAndExtra, QueryEdge, QueryEdges, QueryRevisions, QueryRevisionsExtra};
     use crate::DatabaseKeyIndex;
-    use crate::sync::atomic::{AtomicBool, Ordering};
+    use crate::zalsa_local::{
+        MemoState, OriginAndExtra, QueryEdge, QueryEdges, QueryRevisions, QueryRevisionsExtra,
+    };
     use crate::{Durability, Revision};
 
     impl OriginAndExtra {
@@ -2288,8 +2492,7 @@ pub(crate) mod persistence {
         durability: Durability,
         #[serde(rename = "origin")]
         origin: PersistentQueryOrigin,
-        #[serde(with = "verified_final")]
-        verified_final: AtomicBool,
+        verified_final: bool,
         extra: Option<&'a super::QueryRevisionsExtraInner>,
     }
 
@@ -2301,7 +2504,7 @@ pub(crate) mod persistence {
             let QueryRevisions {
                 changed_at,
                 durability,
-                ref verified_final,
+                ref state,
                 #[cfg(feature = "accumulator")]
                     accumulated_inputs: _, // TODO: Support serializing accumulators
                 ref origin_and_extra,
@@ -2312,7 +2515,7 @@ pub(crate) mod persistence {
                 durability,
                 extra: origin_and_extra.extra(),
                 origin: serialized_origin,
-                verified_final: AtomicBool::new(verified_final.load(Ordering::Relaxed)),
+                verified_final: state.load() == MemoState::Final,
             }
         }
     }
@@ -2328,8 +2531,7 @@ pub(crate) mod persistence {
                 durability: Durability,
                 #[serde(rename = "origin")]
                 origin: PersistentQueryOrigin,
-                #[serde(with = "verified_final")]
-                verified_final: AtomicBool,
+                verified_final: bool,
                 extra: QueryRevisionsExtra,
             }
 
@@ -2344,27 +2546,12 @@ pub(crate) mod persistence {
                 ),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
-                verified_final: revisions.verified_final,
+                state: if revisions.verified_final {
+                    MemoState::Final.into()
+                } else {
+                    MemoState::Provisional.into()
+                },
             })
-        }
-    }
-
-    // A workaround the fact that `shuttle` atomic types do not implement `serde::{Serialize, Deserialize}`.
-    pub(super) mod verified_final {
-        use crate::sync::atomic::{AtomicBool, Ordering};
-
-        pub fn serialize<S>(value: &AtomicBool, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            serde::Serialize::serialize(&value.load(Ordering::Relaxed), serializer)
-        }
-
-        pub fn deserialize<'de, D>(deserializer: D) -> Result<AtomicBool, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            serde::Deserialize::deserialize(deserializer).map(AtomicBool::new)
         }
     }
 }

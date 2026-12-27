@@ -11,9 +11,10 @@ use crate::accumulator::{
 use crate::hash::{FxIndexSet, hash};
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
-use crate::sync::atomic::AtomicBool;
 use crate::tracked_struct::IdentityMap;
-use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
+use crate::zalsa_local::{
+    MemoState, OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra,
+};
 use crate::{
     Id,
     cycle::{CycleHeads, IterationStamp},
@@ -188,6 +189,10 @@ impl ActiveQuery {
         }
     }
 
+    pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
+        &self.input_outputs.edges
+    }
+
     pub(crate) fn tracked_struct_ids(&self) -> &IdentityMap {
         &self.tracked_struct_ids
     }
@@ -236,7 +241,11 @@ impl ActiveQuery {
 
         #[cfg(feature = "accumulator")]
         let accumulated_inputs = AtomicInputAccumulatedValues::new(accumulated_inputs);
-        let verified_final = cycle_heads.is_empty();
+        let state = if cycle_heads.is_empty() {
+            MemoState::Final
+        } else {
+            MemoState::Provisional
+        };
         let (active_tracked_structs, stale_tracked_structs) = tracked_struct_ids.drain();
 
         let extra = QueryRevisionsExtra::new(
@@ -254,7 +263,7 @@ impl ActiveQuery {
             extra,
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
-            verified_final,
+            state,
             stale_tracked_structs,
         }
     }
@@ -549,7 +558,7 @@ pub(crate) struct QueryCompletion {
     extra: QueryRevisionsExtra,
     #[cfg(feature = "accumulator")]
     accumulated_inputs: AtomicInputAccumulatedValues,
-    verified_final: bool,
+    state: MemoState,
     stale_tracked_structs: Vec<(Identity, Id)>,
 }
 
@@ -575,7 +584,7 @@ impl QueryCompletion {
                 origin_and_extra,
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: self.accumulated_inputs,
-                verified_final: AtomicBool::new(self.verified_final),
+                state: self.state.into(),
             },
             stale_tracked_structs: self.stale_tracked_structs,
         }

@@ -72,6 +72,9 @@ pub unsafe trait Configuration: Sized + 'static {
 
     type Struct<'db>: Copy + FromId + AsId;
 
+    /// Compares a replay's proposed fields with an already published, read-locked value.
+    fn fields_equal<'db>(old: &Self::Fields<'db>, new: &Self::Fields<'db>) -> bool;
+
     fn untracked_fields(fields: &Self::Fields<'_>) -> impl Hash;
 
     /// Create a new value revision array where each element is set to `current_revision`.
@@ -275,6 +278,15 @@ pub struct IdentityHash {
 #[derive(Default, Debug)]
 pub(crate) struct IdentityMap {
     table: FxHashMap<Identity, TrackedEntry>,
+    pub(crate) mode: IdentityMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IdentityMode {
+    #[default]
+    Query,
+    Replay,
+    CycleInitializer,
 }
 
 impl IdentityMap {
@@ -288,6 +300,15 @@ impl IdentityMap {
                     ..Default::default()
                 },
             );
+        }
+    }
+
+    pub(crate) fn prepare_replay(&mut self, specified: &FxHashSet<Id>) {
+        self.mode = IdentityMode::Replay;
+        if !specified.is_empty() {
+            for entry in self.table.values_mut() {
+                entry.previously_specified = entry.id.is_some_and(|id| specified.contains(&id));
+            }
         }
     }
 
@@ -343,6 +364,7 @@ impl IdentityMap {
     #[expect(clippy::type_complexity)]
     #[inline]
     pub(crate) fn drain(&mut self) -> (ThinVec<(Identity, Id)>, Vec<(Identity, Id)>) {
+        self.mode = IdentityMode::Query;
         if self.table.is_empty() {
             return (ThinVec::new(), Vec::new());
         }
@@ -373,11 +395,23 @@ impl IdentityMap {
         (active, stale)
     }
 
+    /// Yields active tracked struct identities that already have an allocated ID.
+    pub(crate) fn iter_active_ids(&self) -> impl Iterator<Item = (Identity, Id)> + '_ {
+        self.table.iter().filter_map(|(&identity, entry)| {
+            entry
+                .active
+                .then_some(entry.id)
+                .flatten()
+                .map(|id| (identity, id))
+        })
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.table.is_empty()
     }
 
     pub(crate) fn clear(&mut self) {
+        self.mode = IdentityMode::Query;
         self.table.clear()
     }
 }
@@ -389,8 +423,9 @@ impl IdentityMap {
 struct TrackedStructEntry {
     identity: Identity,
     existing_id: Option<Id>,
-    #[cfg(debug_assertions)]
+    previously_specified: bool,
     query_key: DatabaseKeyIndex,
+    mode: IdentityMode,
 }
 
 impl TrackedStructEntry {
@@ -399,12 +434,14 @@ impl TrackedStructEntry {
     fn reserve(zalsa_local: &ZalsaLocal, key: IdentityHash) -> (Stamp, Self) {
         zalsa_local
             .with_tracked_struct_ids(|ids, _query_key| {
+                assert!(ids.mode != IdentityMode::CycleInitializer, "cycle initializers cannot directly create tracked structs; call another tracked query instead");
                 let (identity, existing_id) = ids.identify(key);
                 Self {
                     identity,
                     existing_id,
-                    #[cfg(debug_assertions)]
                     query_key: _query_key,
+                    previously_specified: ids.mode == IdentityMode::Replay && ids.table[&identity].previously_specified,
+                    mode: ids.mode,
                 }
             })
             .expect("cannot create a tracked struct disambiguator outside of a tracked function")
@@ -441,6 +478,9 @@ struct TrackedEntry {
     /// Whether the query reserved this identity or kept it from an earlier
     /// iteration. Only active entries with an ID become outputs.
     active: bool,
+
+    /// A same-revision retry may skip the assignment or change its value.
+    previously_specified: bool,
 }
 
 // ANCHOR: ValueStruct
@@ -529,6 +569,24 @@ where
                 id = self.database_key_index(id)
             );
 
+            if entry.mode == IdentityMode::Replay {
+                let slot = Self::data_raw(zalsa.table(), id);
+                // SAFETY: The revision borrow pins read-locked fields. A replacement gets
+                // its own slot so existing references stay valid until the revision ends.
+                if unsafe { (*slot).updated_at.load() } == Some(zalsa.current_revision())
+                    // Assignments and queries that read them are cached on this ID. Even equal
+                    // struct fields cannot establish whether the retry will repeat the assignment.
+                    && (entry.previously_specified
+                        // SAFETY: The current revision's read lock keeps the fields alive.
+                        || !C::fields_equal(unsafe { (&*slot).fields() }, &fields))
+                {
+                    let replacement = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+                    let owner = entry.query_key;
+                    entry.insert(zalsa_local, replacement);
+                    zalsa.defer_stale_output(owner, self.database_key_index(id));
+                    return FromId::from_id(replacement);
+                }
+            }
             fields = match self.update(zalsa, id, &current_deps, fields) {
                 Ok(updated_id) if updated_id != id => {
                     entry.insert(zalsa_local, updated_id);
@@ -792,7 +850,7 @@ where
     /// Using this method on an entity id that MAY be used in the current revision will lead to
     /// unspecified results (but not UB). See [`InternedIngredient::delete_index`] for more
     /// discussion and important considerations.
-    pub(crate) fn delete_entity(&self, zalsa: &Zalsa, id: Id) {
+    pub(crate) fn delete_entity(&self, zalsa: &Zalsa, id: Id, on_remove: &dyn Fn()) {
         zalsa.event(&|| {
             Event::new(crate::EventKind::DidDiscard {
                 key: self.database_key_index(id),
@@ -814,6 +872,7 @@ where
             Some(_) => (),
         }
 
+        on_remove();
         // SAFETY: We have acquired the write lock by swapping `None` into `updated_at`
         let memo_table = unsafe { &mut (*data).memos };
 
@@ -1014,12 +1073,13 @@ where
         zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
         stale_output_key: crate::Id,
+        on_remove: &dyn Fn(),
     ) {
         // This method is called when, in prior revisions,
         // `executor` creates a tracked struct `salsa_output_key`,
         // but it did not in the current revision.
         // In that case, we can delete `stale_output_key` and any data associated with it.
-        self.delete_entity(zalsa, stale_output_key)
+        self.delete_entity(zalsa, stale_output_key, on_remove)
     }
 
     fn debug_name(&self) -> &'static str {
@@ -1058,10 +1118,12 @@ where
         C::PERSIST
     }
 
+    #[cfg(feature = "persistence")]
     fn should_serialize(&self, zalsa: &Zalsa) -> bool {
-        // Serialization has exclusive database access, so any value that is not
-        // write-locked is live, even if it has not been verified in this revision.
-        C::PERSIST && self.entries(zalsa).next().is_some()
+        C::PERSIST
+            && self
+                .entries(zalsa)
+                .any(|entry| zalsa.snapshot_includes(entry.key().key_index()))
     }
 
     #[cfg(feature = "persistence")]
@@ -1073,7 +1135,12 @@ where
         f(&persistence::SerializeIngredient(|| {
             // SAFETY: The caller keeps storage exclusive until the callback returns.
             // Each slot is initialized and cannot change during serialization.
-            Self::live_slots(zalsa).map(|(id, slot, _)| (id, unsafe { &*slot }))
+            Self::live_slots(zalsa)
+                .filter(|(id, _, _)| zalsa.snapshot_includes(*id))
+                .map(|(id, slot, _)| {
+                    // SAFETY: Exclusive storage access keeps all selected slots initialized.
+                    (id, unsafe { &*slot })
+                })
         }))
     }
 

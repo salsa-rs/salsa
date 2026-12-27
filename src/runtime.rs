@@ -370,6 +370,12 @@ impl Runtime {
         })
     }
 
+    /// Keeps a cycle lookup valid while its caller publishes a provisional memo.
+    pub(crate) fn cycle_guard(&self, local: LocalId, owner: LocalId) -> Option<impl Drop + '_> {
+        let graph = self.dependency_graph.lock();
+        (local == owner || graph.depends_on(owner, local)).then_some(graph)
+    }
+
     /// A temporary claim can outlive the head's wait. A waiter registered during
     /// validation must retry if the claim changes hands or loses its owner.
     pub(crate) fn finish_reclaim(&self, key: DatabaseKeyIndex, local: LocalId) {

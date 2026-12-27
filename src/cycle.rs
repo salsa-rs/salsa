@@ -47,6 +47,8 @@
 use std::iter::FusedIterator;
 use thin_vec::{ThinVec, thin_vec};
 
+use std::sync::Arc;
+
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
 use crate::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -90,6 +92,10 @@ pub struct CycleHead {
     #[cfg_attr(feature = "persistence", serde(skip))]
     pub(crate) iteration: AtomicIterationStamp,
 
+    /// Shared by all reads of this attempt, even after the memo slot is replaced.
+    #[cfg_attr(feature = "persistence", serde(skip))]
+    abandoned: Arc<AtomicBool>,
+
     /// Marks a cycle head as removed within its `CycleHeads` container.
     ///
     /// Cycle heads are marked as removed when the memo from the last iteration (a provisional memo)
@@ -102,12 +108,17 @@ pub struct CycleHead {
 }
 
 impl CycleHead {
-    pub const fn new(database_key_index: DatabaseKeyIndex, iteration: IterationStamp) -> Self {
+    pub fn new(database_key_index: DatabaseKeyIndex, iteration: IterationStamp) -> Self {
         Self {
             database_key_index,
             iteration: AtomicIterationStamp(AtomicU16::new(iteration.0)),
+            abandoned: Arc::default(),
             removed: AtomicBool::new(false),
         }
+    }
+
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::Acquire)
     }
 }
 
@@ -116,6 +127,7 @@ impl Clone for CycleHead {
         Self {
             database_key_index: self.database_key_index,
             iteration: self.iteration.load().into(),
+            abandoned: self.abandoned.clone(),
             removed: self.removed.load(Ordering::Acquire).into(),
         }
     }
@@ -248,6 +260,16 @@ impl CycleHeads {
             .is_ok_and(|i| !self.0[i].removed.load(Ordering::Acquire))
     }
 
+    pub(crate) fn abandon_attempt(&self, key: DatabaseKeyIndex) {
+        if let Ok(i) = self.slot(key) {
+            self.0[i].abandoned.store(true, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn has_abandoned_attempt(&self) -> bool {
+        self.iter().any(CycleHead::is_abandoned)
+    }
+
     /// Pairs each live head in `self` with the live head of the same key in `other`, if any.
     pub(crate) fn left_join<'a>(
         &'a self,
@@ -333,42 +355,42 @@ impl CycleHeads {
             self.0.reserve(other.0.len());
         }
 
-        self.extend_sorted(
-            other
-                .iter()
-                .map(|h| (h.database_key_index, h.iteration.load())),
-        );
+        self.extend_sorted(other.iter().cloned());
     }
 
-    pub(crate) fn extend_missing(&mut self, missing: FxIndexMap<DatabaseKeyIndex, IterationStamp>) {
+    pub(crate) fn extend_missing(&mut self, missing: FxIndexMap<DatabaseKeyIndex, CycleHead>) {
         if missing.is_empty() {
             return;
         }
         self.extend_sorted(
-            missing.sorted_unstable_by(|a, _, b, _| Self::sort_key(*a).cmp(&Self::sort_key(*b))),
+            missing
+                .sorted_unstable_by(|a, _, b, _| Self::sort_key(*a).cmp(&Self::sort_key(*b)))
+                .map(|(_, head)| head),
         );
     }
 
     /// Extends the set with heads in strictly increasing key order.
     #[cold]
-    fn extend_sorted(&mut self, heads: impl Iterator<Item = (DatabaseKeyIndex, IterationStamp)>) {
+    fn extend_sorted(&mut self, heads: impl Iterator<Item = CycleHead>) {
         if self.is_empty() {
-            self.0
-                .extend(heads.map(|(key, stamp)| CycleHead::new(key, stamp)));
+            self.0.extend(heads);
             return;
         }
 
         let mut i = 0;
-        for (key, stamp) in heads {
-            let wanted = Self::sort_key(key);
+        for head in heads {
+            let wanted = Self::sort_key(head.database_key_index);
             while i < self.0.len() && Self::sort_key(self.0[i].database_key_index) < wanted {
                 i += 1;
             }
             if i < self.0.len() && Self::sort_key(self.0[i].database_key_index) == wanted {
-                Self::merge_stamp(&mut self.0[i], stamp);
+                if head.is_abandoned() || self.0[i].is_abandoned() {
+                    crate::Cancelled::StackInversion.throw();
+                }
+                Self::merge_stamp(&mut self.0[i], head.iteration.load());
             } else {
                 // If repeated shifts become costly, append new heads and sort the affected suffix once.
-                self.0.insert(i, CycleHead::new(key, stamp));
+                self.0.insert(i, head);
             }
             i += 1;
         }
@@ -555,6 +577,8 @@ pub enum ProvisionalStatus<'db> {
         verified_at: Revision,
         cycle_heads: &'db CycleHeads,
     },
+    /// An interrupted cycle attempt whose outputs remain available for the next execution.
+    Abandoned,
     /// A provisional memo whose value was cleared while unwinding from a panic.
     Poisoned {
         iteration: IterationStamp,
@@ -564,19 +588,4 @@ pub enum ProvisionalStatus<'db> {
         iteration: IterationStamp,
         verified_at: Revision,
     },
-}
-
-impl<'db> ProvisionalStatus<'db> {
-    pub(crate) fn cycle_heads(&self) -> &'db CycleHeads {
-        match self {
-            ProvisionalStatus::Provisional { cycle_heads, .. } => cycle_heads,
-            ProvisionalStatus::Poisoned { .. } | ProvisionalStatus::Final { .. } => {
-                empty_cycle_heads()
-            }
-        }
-    }
-
-    pub(crate) const fn is_provisional(&self) -> bool {
-        matches!(self, ProvisionalStatus::Provisional { .. })
-    }
 }
