@@ -57,7 +57,7 @@ pub unsafe trait Configuration: Any {
     const PERSIST: bool;
 
     /// The database that this function is associated with.
-    type DbView: ?Sized + DatabaseView;
+    type DbView: ?Sized + crate::Database + DatabaseView;
 
     /// The handle used to look up this function's memo table.
     /// This is the single Salsa struct argument or [`InternedArguments`]

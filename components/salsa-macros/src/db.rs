@@ -134,11 +134,11 @@ impl DbMacro {
 
             #[doc(hidden)]
             #vis trait #helper {
-                fn database_downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<dyn #name>;
+                fn database_downcaster(&self) -> salsa::plumbing::DatabaseDownCaster<dyn #name>;
             }
 
-            impl<#db: #name> #helper for #db {
-                fn database_downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<dyn #name> {
+            impl<#db: #name + 'static> #helper for #db {
+                fn database_downcaster(&self) -> salsa::plumbing::DatabaseDownCaster<dyn #name> {
                     |ptr| ptr.cast::<#db>()
                 }
             }
@@ -146,8 +146,8 @@ impl DbMacro {
             // SAFETY: Dispatch through the supertrait selects the blanket
             // impl for the concrete database, which restores its pointer
             // type before coercing it to this view.
-            unsafe impl ::salsa::plumbing::DatabaseView for dyn #name {
-                fn downcaster(&self) -> ::salsa::plumbing::DatabaseDownCaster<Self> {
+            unsafe impl salsa::plumbing::DatabaseView for dyn #name {
+                fn downcaster(&self) -> salsa::plumbing::DatabaseDownCaster<Self> {
                     // A later attribute could remove the supertrait. Require a
                     // real upcast here. A reference could coerce via `Deref`.
                     let _: *const dyn #helper = self as *const Self;

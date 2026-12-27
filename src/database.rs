@@ -145,12 +145,15 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     }
 }
 
-/// Operations on a database view that require the concrete database type.
+/// Obtain a `dyn Database` view from a reference or an erased pointer.
 pub trait AsDynDatabase {
-    /// Upcast to `dyn Database` even through an unsized generic parameter.
+    /// Upcast this reference to `&dyn Database`.
+    ///
+    /// Generic code with `T: Database + ?Sized` cannot coerce `&T` to `&dyn Database` directly.
     fn as_dyn_database(&self) -> &dyn Database;
 
-    /// Returns the cast that restores `dyn Database` metadata for this concrete type.
+    /// Return a function that restores the `dyn Database` vtable to an erased
+    /// pointer to a database of the same concrete type as `self`.
     #[doc(hidden)]
     fn database_downcaster(&self) -> DatabaseDownCaster<dyn Database>;
 }
@@ -176,7 +179,7 @@ pub type DatabaseDownCaster<Db> = fn(NonNull<()>) -> NonNull<Db>;
 /// The returned function must turn a pointer to any database of the same
 /// concrete type as `self` into a pointer to that database as `Self`,
 /// preserving its address and provenance.
-pub unsafe trait DatabaseView: Database {
+pub unsafe trait DatabaseView {
     fn downcaster(&self) -> DatabaseDownCaster<Self>;
 }
 
