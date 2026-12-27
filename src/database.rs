@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::ptr::NonNull;
 
-use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, ZalsaDatabase};
 use crate::zalsa_local::CancellationToken;
 use crate::{Durability, Revision};
@@ -135,14 +134,6 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
         crate::attach::attach(self, || op(self))
     }
 
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    fn zalsa_register_downcaster(&self) -> &DatabaseDownCaster<dyn Database> {
-        self.zalsa().views().downcaster_for::<dyn Database>()
-        // The no-op downcaster is special cased in view caster construction.
-    }
-
     #[doc(hidden)]
     #[inline(always)]
     fn downcast(&self) -> &dyn Database
@@ -154,17 +145,49 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     }
 }
 
-/// Upcast to a `dyn Database`.
-///
-/// Only required because upcasting does not work for unsized generic parameters.
+/// Obtain a `dyn Database` view from a reference or an erased pointer.
 pub trait AsDynDatabase {
+    /// Upcast this reference to `&dyn Database`.
+    ///
+    /// Generic code with `T: Database + ?Sized` cannot coerce `&T` to `&dyn Database` directly.
     fn as_dyn_database(&self) -> &dyn Database;
+
+    /// Return a function that restores the `dyn Database` vtable to an erased
+    /// pointer to a database of the same concrete type as `self`.
+    #[doc(hidden)]
+    fn database_downcaster(&self) -> DatabaseDownCaster<dyn Database>;
 }
 
 impl<T: Database> AsDynDatabase for T {
     #[inline(always)]
     fn as_dyn_database(&self) -> &dyn Database {
         self
+    }
+
+    fn database_downcaster(&self) -> DatabaseDownCaster<dyn Database> {
+        |ptr| ptr.cast::<T>()
+    }
+}
+
+/// Restores the metadata for a database view to an erased database pointer.
+pub type DatabaseDownCaster<Db> = fn(NonNull<()>) -> NonNull<Db>;
+
+/// A trait object that can recover its view of a database.
+///
+/// # Safety
+///
+/// The returned function must turn a pointer to any database of the same
+/// concrete type as `self` into a pointer to that database as `Self`,
+/// preserving its address and provenance.
+pub unsafe trait DatabaseView {
+    fn downcaster(&self) -> DatabaseDownCaster<Self>;
+}
+
+// SAFETY: The blanket implementation for every concrete database uses
+// the compiler's coercion from that type to `dyn Database`.
+unsafe impl DatabaseView for dyn Database {
+    fn downcaster(&self) -> DatabaseDownCaster<Self> {
+        self.database_downcaster()
     }
 }
 

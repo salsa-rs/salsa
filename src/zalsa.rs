@@ -10,9 +10,8 @@ use crate::ingredient::{Ingredient, Jar};
 use crate::runtime::Runtime;
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes};
 use crate::table::{Slot, Table};
-use crate::views::Views;
 use crate::zalsa_local::ZalsaLocal;
-use crate::{Database, Durability, Id, Revision};
+use crate::{Durability, Id, Revision};
 
 /// Internal plumbing trait.
 ///
@@ -49,9 +48,6 @@ pub unsafe trait ZalsaDatabase: Any {
     fn zalsa_local(&self) -> &ZalsaLocal;
 }
 
-pub fn views<Db: ?Sized + Database>(db: &Db) -> &Views {
-    db.zalsa().views()
-}
 /// Nonce type representing the underlying database storage.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[cfg(not(feature = "inventory"))]
@@ -138,8 +134,6 @@ type JarMap = HashMap<TypeId, (IngredientIndex, u32), BuildHasherDefault<TypeIdH
 ///
 /// **NOT SEMVER STABLE.**
 pub struct Zalsa {
-    views_of: Views,
-
     #[cfg(not(feature = "inventory"))]
     nonce: crate::nonce::Nonce<StorageNonce>,
 
@@ -182,12 +176,11 @@ pub struct Zalsa {
 impl RefUnwindSafe for Zalsa {}
 
 impl Zalsa {
-    pub(crate) fn new<Db: Database>(
+    pub(crate) fn new(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
         jars: Vec<ErasedJar>,
     ) -> Self {
         let mut zalsa = Self {
-            views_of: Views::new::<Db>(),
             jar_map: HashMap::default(),
             #[cfg(feature = "inventory")]
             shared_ingredient_count: 0,
@@ -385,11 +378,6 @@ impl Zalsa {
 
 /// Semver unstable APIs used by the macro expansions
 impl Zalsa {
-    /// **NOT SEMVER STABLE**
-    pub fn views(&self) -> &Views {
-        &self.views_of
-    }
-
     /// **NOT SEMVER STABLE**
     #[inline]
     pub fn lookup_page_type_id(&self, id: Id) -> TypeId {
@@ -666,7 +654,7 @@ fn shared_layout_requires_matching_ingredient_types() {
     #[salsa::accumulator]
     struct Second;
 
-    let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+    let mut db = Zalsa::new(None, vec![]);
     assert!(db.matches_shared_layout());
 
     // A custom jar can return another ingredient type at the same index.
