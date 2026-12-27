@@ -245,13 +245,21 @@ impl Zalsa {
         zalsa
     }
 
+    /// Returns whether `index` can be cached for reuse across databases.
+    ///
+    /// The index must be in bounds and this database must match the shared layout
+    /// defined by the first database. This requires the same jar ranges and the
+    /// same concrete ingredient type at each index.
     #[cfg(feature = "inventory")]
     #[inline]
     pub(crate) fn can_share_ingredient_index(&self, index: u32) -> bool {
         index < self.shared_ingredient_count
     }
 
-    /// Return the ingredient only if this index can be shared across databases.
+    /// Returns this database's ingredient for a shared `index`.
+    ///
+    /// Returns `None` if `index` is out of bounds or this database does not use
+    /// the [shared layout](Self::can_share_ingredient_index).
     #[cfg(feature = "inventory")]
     #[inline]
     pub(crate) fn shared_ingredient(&self, index: u32) -> Option<&dyn Ingredient> {
@@ -314,6 +322,7 @@ impl Zalsa {
             .expect("ingredient index outside the database")
     }
 
+    /// Returns this database's ingredient at `index`, or `None` if it is out of bounds.
     #[inline]
     pub(crate) fn ingredient_at(&self, index: u32) -> Option<&dyn Ingredient> {
         self.ingredients_vec.get(index as usize).map(Box::as_ref)
@@ -398,6 +407,14 @@ impl Zalsa {
         self.jar_range::<J>().0
     }
 
+    /// Converts a zero-based `offset` within jar `J` to an ingredient index in this database.
+    ///
+    /// If `J` starts at index 3 and contains two ingredients, offsets 0 and 1
+    /// resolve to indices 3 and 4.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `J` is not registered or `offset` is outside the jar.
     #[inline]
     pub(crate) fn ingredient_index_for_jar<J: Jar>(&self, offset: u32) -> IngredientIndex {
         let (first, count) = self.jar_range::<J>();
