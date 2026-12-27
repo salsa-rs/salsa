@@ -53,7 +53,7 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         let (cached, cache_was_empty) = {
             let packed = self.nonce_and_index.load(Ordering::Acquire);
             let nonce = (packed >> 32) as u32;
-            let cached = if nonce == zalsa.nonce().into_u32().get() {
+            let cached = if nonce == zalsa.storage_id.0.get() {
                 zalsa.ingredient_at(packed as u32)
             } else {
                 None
@@ -95,7 +95,7 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         // Once a database has populated the cache, no other database can replace it.
         #[cfg(not(feature = "inventory"))]
         if cache_was_empty {
-            let nonce = u64::from(zalsa.nonce().into_u32().get());
+            let nonce = u64::from(zalsa.storage_id.0.get());
             let packed = (nonce << 32) | u64::from(index);
             _ = self.nonce_and_index.compare_exchange(
                 0,

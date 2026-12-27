@@ -285,7 +285,6 @@ mod tracked_struct;
 mod zalsa;
 mod zalsa_local;
 
-#[cfg(not(feature = "inventory"))]
 mod nonce;
 
 #[cfg(feature = "macros")]
@@ -307,6 +306,7 @@ pub use self::event::{Event, EventKind};
 pub use self::id::Id;
 pub use self::input::setter::Setter;
 pub use self::key::DatabaseKeyIndex;
+pub use self::nonce::StorageId;
 pub use self::return_mode::SalsaAsDeref;
 pub use self::return_mode::SalsaAsRef;
 pub use self::revision::Revision;

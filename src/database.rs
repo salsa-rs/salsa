@@ -35,6 +35,11 @@ impl<'db, Db: Database + ?Sized> From<&'db mut Db> for RawDatabase<'db> {
 /// The trait implemented by all Salsa databases.
 /// You can create your own subtraits of this trait using the `#[salsa::db]`(`crate::db`) procedural macro.
 pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
+    /// Identifies the storage shared by this database and its clones.
+    fn storage_id(&self) -> crate::StorageId {
+        self.zalsa().storage_id
+    }
+
     /// Enforces the configured eviction policies for all tracked functions.
     ///
     /// Like [`Self::trigger_lru_eviction`], this cancels running queries and
