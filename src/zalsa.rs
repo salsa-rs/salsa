@@ -394,15 +394,18 @@ impl Zalsa {
     #[doc(hidden)]
     #[inline]
     pub fn lookup_jar_by_type<J: Jar>(&self) -> IngredientIndex {
-        self.jar_range(TypeId::of::<J>(), std::any::type_name::<J>())
-            .0
+        self.jar_range::<J>().0
     }
 
-    pub(crate) fn jar_range(&self, jar: TypeId, name: &'static str) -> (IngredientIndex, u32) {
-        *self
-            .jar_map
-            .get(&jar)
-            .unwrap_or_else(|| panic!("ingredient `{name}` was not registered"))
+    #[inline]
+    pub(crate) fn jar_range<J: Jar>(&self) -> (IngredientIndex, u32) {
+        fn inner(jars: &JarMap, jar: TypeId, name: &'static str) -> (IngredientIndex, u32) {
+            *jars
+                .get(&jar)
+                .unwrap_or_else(|| panic!("ingredient `{name}` was not registered"))
+        }
+
+        inner(&self.jar_map, TypeId::of::<J>(), std::any::type_name::<J>())
     }
 
     fn insert_jar(&mut self, jar: ErasedJar) {

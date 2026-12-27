@@ -63,7 +63,7 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
 
         if let Some(ingredient) = cached {
             debug_assert!(ingredient.type_id() == std::any::TypeId::of::<I>());
-            // SAFETY: resolve checks the type before publishing an index. A hit
+            // SAFETY: `Self::resolve` checks the type before caching an index. A hit
             // refers to that storage or an identical sequence of ingredient types.
             // Registered ingredients cannot change type and the cache is invariant in I.
             return unsafe { &*std::ptr::from_ref(ingredient).cast::<I>() };
@@ -83,8 +83,7 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         zalsa: &'db Zalsa,
         #[cfg(not(feature = "inventory"))] cache_was_empty: bool,
     ) -> &'db I {
-        let (first, count) =
-            zalsa.jar_range(std::any::TypeId::of::<J>(), std::any::type_name::<J>());
+        let (first, count) = zalsa.jar_range::<J>();
         assert!(OFFSET < count, "ingredient offset outside the jar");
         let index = first.as_u32() + OFFSET;
         let ingredient = zalsa
