@@ -126,8 +126,10 @@ macro_rules! setup_tracked_fn {
                 const KIND: $zalsa::JarKind = <$fn_name as $zalsa::HasJar>::KIND;
             }
 
-            static $FN_CACHE: $zalsa::IngredientCache<$zalsa::function::IngredientImpl<$Configuration>> =
-                $zalsa::IngredientCache::new();
+            static $FN_CACHE: $zalsa::IngredientCache<
+                $zalsa::function::IngredientImpl<$Configuration>,
+                $fn_name,
+            > = $zalsa::IngredientCache::new();
 
             // `f(db, file)` stores its memo on `file`. For `f(db, file, offset)`,
             // the memo lives on the interned `(file, offset)` pair.
@@ -142,8 +144,11 @@ macro_rules! setup_tracked_fn {
 
                     type $SalsaStruct<$db_lt> = $zalsa::function::InternedArguments<$db_lt, $Configuration>;
 
-                    static $INTERN_CACHE: $zalsa::IngredientCache<$zalsa::interned::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
+                    static $INTERN_CACHE: $zalsa::IngredientCache<
+                        $zalsa::interned::IngredientImpl<$Configuration>,
+                        $fn_name,
+                        1,
+                    > = $zalsa::IngredientCache::new();
 
                     impl $zalsa::function::InternedArgumentsConfiguration for $Configuration {
                         fn interner(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
@@ -206,12 +211,8 @@ macro_rules! setup_tracked_fn {
 
                 #[inline]
                 fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
-                    // SAFETY: The ingredient at offset 0 in `$fn_name` has type
-                    // `function::IngredientImpl<$Configuration>`.
-                    unsafe {
-                        $FN_CACHE.get_or_create::<$fn_name, 0>(zalsa)
-                    }
-                    .get_or_init(|| <Self as $zalsa::function::Configuration>::register_downcaster(db))
+                    $FN_CACHE.get(zalsa)
+                        .get_or_init(|| <Self as $zalsa::function::Configuration>::register_downcaster(db))
                 }
 
                 $zalsa::macro_if! { $needs_interner =>
@@ -219,11 +220,7 @@ macro_rules! setup_tracked_fn {
                     fn intern_ingredient_<'z>(
                         zalsa: &'z $zalsa::Zalsa
                     ) -> &'z $zalsa::interned::IngredientImpl<$Configuration> {
-                        // SAFETY: When an interner is needed, the ingredient at offset 1 in
-                        // `$fn_name` has type `interned::IngredientImpl<$Configuration>`.
-                        unsafe {
-                            $INTERN_CACHE.get_or_create::<$fn_name, 1>(zalsa)
-                        }
+                        $INTERN_CACHE.get(zalsa)
                     }
                 }
             }

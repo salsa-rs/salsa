@@ -101,11 +101,6 @@ impl IngredientIndex {
         IngredientIndex(self.0 + 1 + index as u32)
     }
 
-    #[inline(always)]
-    pub(crate) fn at_offset(self, offset: usize) -> Self {
-        IngredientIndex(self.0 + offset as u32)
-    }
-
     /// Returns a new `IngredientIndex` with the tag bit set to the provided value.
     pub(crate) const fn with_tag(mut self, tag: bool) -> IngredientIndex {
         self.0 &= Self::MAX_INDEX;
@@ -136,6 +131,9 @@ impl MemoIngredientIndex {
     }
 }
 
+// Each jar owns a contiguous range in `ingredients_vec`.
+type JarMap = HashMap<TypeId, (IngredientIndex, u32), BuildHasherDefault<TypeIdHasher>>;
+
 /// The "plumbing interface" to the Salsa database. Stores all the ingredients and other data.
 ///
 /// **NOT SEMVER STABLE.**
@@ -150,8 +148,13 @@ pub struct Zalsa {
     /// as input.
     memo_ingredient_indices: Vec<Vec<IngredientIndex>>,
 
-    /// Map from the type-id of an `impl Jar` to the index of its first ingredient.
-    jar_map: HashMap<TypeId, IngredientIndex, BuildHasherDefault<TypeIdHasher>>,
+    /// Map each jar to its first ingredient index and ingredient count.
+    jar_map: JarMap,
+
+    // Zero disables shared indices. Otherwise this is the length of the
+    // finished ingredient vector, which cannot shrink after registration.
+    #[cfg(feature = "inventory")]
+    shared_ingredient_count: u32,
 
     /// A map from the `IngredientIndex` to the `TypeId` of its ID struct.
     ///
@@ -186,6 +189,8 @@ impl Zalsa {
         let mut zalsa = Self {
             views_of: Views::new::<Db>(),
             jar_map: HashMap::default(),
+            #[cfg(feature = "inventory")]
+            shared_ingredient_count: 0,
             ingredient_to_id_struct_type_id_map: Default::default(),
             ingredients_vec: Vec::new(),
             ingredients_requiring_reset: Vec::new(),
@@ -232,7 +237,47 @@ impl Zalsa {
             zalsa.ingredients_vec[key].initialize_memo_types(types);
         }
 
+        #[cfg(feature = "inventory")]
+        if zalsa.matches_shared_layout() {
+            zalsa.shared_ingredient_count = u32::try_from(zalsa.ingredients_vec.len()).unwrap();
+        }
+
         zalsa
+    }
+
+    /// Returns whether `index` can be cached for reuse across databases.
+    ///
+    /// The index must be in bounds and this database must match the shared layout
+    /// defined by the first database. This requires the same jar ranges and the
+    /// same concrete ingredient type at each index.
+    #[cfg(feature = "inventory")]
+    #[inline]
+    pub(crate) fn can_share_ingredient_index(&self, index: u32) -> bool {
+        index < self.shared_ingredient_count
+    }
+
+    /// Returns this database's ingredient for a shared `index`.
+    ///
+    /// Returns `None` if `index` is out of bounds or this database does not use
+    /// the [shared layout](Self::can_share_ingredient_index).
+    #[cfg(feature = "inventory")]
+    #[inline]
+    pub(crate) fn shared_ingredient(&self, index: u32) -> Option<&dyn Ingredient> {
+        if !self.can_share_ingredient_index(index) {
+            return None;
+        }
+        // SAFETY: shared_ingredient_count is at most ingredients_vec.len().
+        Some(unsafe { self.ingredients_vec.get_unchecked(index as usize) }.as_ref())
+    }
+
+    #[cfg(feature = "inventory")]
+    fn matches_shared_layout(&self) -> bool {
+        // The first database defines the shared layout after duplicate jars have been removed.
+        // Jar boundaries alone do not guarantee that each slot has the same type.
+        static LAYOUT: std::sync::OnceLock<(JarMap, Box<[TypeId]>)> = std::sync::OnceLock::new();
+        let types = || self.ingredients().map(|ingredient| ingredient.type_id());
+        let (jars, slots) = LAYOUT.get_or_init(|| (self.jar_map.clone(), types().collect()));
+        self.jar_map == *jars && types().eq(slots.iter().copied())
     }
 
     #[cfg(not(feature = "inventory"))]
@@ -273,22 +318,14 @@ impl Zalsa {
     /// Returns the ingredient at the given index, or panics if it is out-of-bounds.
     #[inline]
     pub fn lookup_ingredient(&self, index: IngredientIndex) -> &dyn Ingredient {
-        self.ingredients_vec[index.as_u32() as usize].as_ref()
+        self.ingredient_at(index.as_u32())
+            .expect("ingredient index outside the database")
     }
 
-    /// Returns the ingredient at the given index.
-    ///
-    /// # Safety
-    ///
-    /// The index must be in-bounds.
+    /// Returns this database's ingredient at `index`, or `None` if it is out of bounds.
     #[inline]
-    pub unsafe fn lookup_ingredient_unchecked(&self, index: IngredientIndex) -> &dyn Ingredient {
-        // SAFETY: Guaranteed by caller.
-        unsafe {
-            self.ingredients_vec
-                .get_unchecked(index.as_u32() as usize)
-                .as_ref()
-        }
+    pub(crate) fn ingredient_at(&self, index: u32) -> Option<&dyn Ingredient> {
+        self.ingredients_vec.get(index as usize).map(Box::as_ref)
     }
 
     pub(crate) fn ingredient_index_for_memo(
@@ -367,26 +404,34 @@ impl Zalsa {
     #[doc(hidden)]
     #[inline]
     pub fn lookup_jar_by_type<J: Jar>(&self) -> IngredientIndex {
-        let jar_type_id = TypeId::of::<J>();
-
-        *self.jar_map.get(&jar_type_id).unwrap_or_else(|| {
-            panic!(
-                "ingredient `{}` was not registered",
-                std::any::type_name::<J>()
-            )
-        })
+        self.jar_range::<J>().0
     }
 
-    /// Type-erased jar lookup used by shared ingredient cache initialization.
-    pub(crate) fn lookup_jar_by_type_id(
-        &self,
-        jar_type_id: TypeId,
-        jar_type_name: &'static str,
-    ) -> IngredientIndex {
-        *self
-            .jar_map
-            .get(&jar_type_id)
-            .unwrap_or_else(|| panic!("ingredient `{jar_type_name}` was not registered"))
+    /// Converts a zero-based `offset` within jar `J` to an ingredient index in this database.
+    ///
+    /// If `J` starts at index 3 and contains two ingredients, offsets 0 and 1
+    /// resolve to indices 3 and 4.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `J` is not registered or `offset` is outside the jar.
+    #[inline]
+    pub(crate) fn ingredient_index_for_jar<J: Jar>(&self, offset: u32) -> IngredientIndex {
+        let (first, count) = self.jar_range::<J>();
+        assert!(offset < count, "ingredient offset outside the jar");
+        // `insert_jar` checks that the entire range fits in an ingredient index.
+        IngredientIndex(first.as_u32() + offset)
+    }
+
+    #[inline]
+    fn jar_range<J: Jar>(&self) -> (IngredientIndex, u32) {
+        fn inner(jars: &JarMap, jar: TypeId, name: &'static str) -> (IngredientIndex, u32) {
+            *jars
+                .get(&jar)
+                .unwrap_or_else(|| panic!("ingredient `{name}` was not registered"))
+        }
+
+        inner(&self.jar_map, TypeId::of::<J>(), std::any::type_name::<J>())
     }
 
     fn insert_jar(&mut self, jar: ErasedJar) {
@@ -399,6 +444,12 @@ impl Zalsa {
         }
 
         let ingredients = (jar.create_ingredients)(self, index);
+        assert_eq!(self.ingredients_vec.len(), index.as_u32() as usize);
+        let count = u32::try_from(ingredients.len()).expect("too many ingredients in jar");
+        assert!(
+            count <= IngredientIndex::MAX_INDEX + 1 - index.as_u32(),
+            "too many ingredients"
+        );
         for ingredient in ingredients {
             let expected_index = ingredient.ingredient_index();
             if ingredient.requires_reset_for_new_revision() {
@@ -418,7 +469,7 @@ impl Zalsa {
             );
         }
 
-        self.jar_map.insert(jar_type_id, index);
+        self.jar_map.insert(jar_type_id, (index, count));
 
         self.ingredient_to_id_struct_type_id_map
             .insert(index, (jar.id_struct_type_id)());
@@ -599,14 +650,27 @@ macro_rules! register_jar {
 #[cfg(not(feature = "inventory"))]
 pub use crate::register_jar;
 
-/// Given a wide pointer `T`, extracts the data pointer (typed as `U`).
-///
-/// # Safety
-///
-/// `U` must be correct type for the data pointer.
-pub unsafe fn transmute_data_ptr<T: ?Sized, U>(t: &T) -> &U {
-    let t: *const T = t;
-    let u: *const U = t as *const U;
-    // SAFETY: the caller must guarantee that `T` is a wide pointer for `U`
-    unsafe { &*u }
+#[cfg(all(
+    feature = "inventory",
+    feature = "macros",
+    feature = "accumulator",
+    not(feature = "shuttle")
+))]
+#[test]
+fn shared_layout_requires_matching_ingredient_types() {
+    use crate as salsa;
+    use crate::accumulator::{IngredientImpl, JarImpl};
+
+    #[salsa::accumulator]
+    struct First;
+    #[salsa::accumulator]
+    struct Second;
+
+    let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+    assert!(db.matches_shared_layout());
+
+    // A custom jar can return another ingredient type at the same index.
+    let index = db.lookup_jar_by_type::<JarImpl<First>>();
+    db.ingredients_vec[index.as_u32() as usize] = Box::new(IngredientImpl::<Second>::new(index));
+    assert!(!db.matches_shared_layout());
 }

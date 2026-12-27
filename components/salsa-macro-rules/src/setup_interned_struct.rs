@@ -202,14 +202,12 @@ macro_rules! setup_interned_struct {
 
             impl $Configuration {
                 pub fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
+                    static CACHE: $zalsa::IngredientCache<
+                        $zalsa_struct::IngredientImpl<$Configuration>,
+                        $zalsa_struct::JarImpl<$Configuration>,
+                    > = $zalsa::IngredientCache::new();
 
-                    // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
-                    // `IngredientImpl<$Configuration>`.
-                    unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
-                    }
+                    CACHE.get(zalsa)
                 }
             }
 
