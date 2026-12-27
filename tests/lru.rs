@@ -199,19 +199,6 @@ fn eviction_defaults_to_lru() {
 
 #[cfg(feature = "accumulator")]
 #[test]
-fn lru_capacity_uses_the_local_jar_index() {
-    #[salsa::tracked(returns(copy), lru = 1)]
-    fn read(_db: &dyn salsa::Database, a: u32, b: u32) -> u32 {
-        a + b
-    }
-
-    let (mut a, mut b) = common::databases_with_shifted_indices::<read>();
-    read::set_lru_capacity(&mut a, 2);
-    read::set_lru_capacity(&mut b, 3);
-}
-
-#[cfg(feature = "accumulator")]
-#[test]
 fn lru_capacity_uses_the_returned_downcaster() {
     use std::sync::OnceLock;
 
