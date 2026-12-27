@@ -18,7 +18,7 @@ use crate::accumulator::{
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
 use crate::active_query::{
-    ActiveQuery, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
+    ActiveQuery, ChildFrame, CompletedQuery, DetachedInputOutputs, QueryCompletion, QueryStack,
 };
 use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle_heads};
 use crate::durability::Durability;
@@ -353,6 +353,13 @@ impl ZalsaLocal {
             drop(stack);
             panic!("can only use `specify` inside a tracked function");
         };
+        if query.is_child_scope() {
+            drop(stack);
+            panic!(
+                "cannot call `specify` directly inside a `QueryScope` subtask; \
+                 call it in a child tracked function or on the parent thread"
+            );
+        }
         if !query.tracked_struct_ids().is_active(input_key) {
             drop(stack);
             panic!("can only use `specify` on salsa structs created during the current tracked fn");
@@ -554,10 +561,82 @@ impl ZalsaLocal {
         f: impl UnwindSafe + FnOnce(&mut IdentityMap, DatabaseKeyIndex) -> R,
     ) -> Option<(Stamp, R)> {
         self.with_active_query_mut(|query| {
+            assert!(
+                !query.is_child_scope(),
+                "cannot create tracked structs directly inside a `QueryScope` subtask; \
+                 create them in a child tracked function or on the parent thread"
+            );
             let key = query.database_key_index;
             let value = f(query.tracked_struct_ids_mut(), key);
             (query.stamp(), value)
         })
+    }
+
+    pub(crate) fn push_child_scope(
+        &self,
+        parent_key: DatabaseKeyIndex,
+        parent_stamp: Stamp,
+    ) -> usize {
+        let mut stack = self.query_stack.borrow_mut();
+        stack.push_child_scope(parent_key, parent_stamp);
+        #[cfg(debug_assertions)]
+        {
+            stack.len()
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            0
+        }
+    }
+
+    pub(crate) fn pop_child_scope(
+        &self,
+        parent_key: DatabaseKeyIndex,
+        #[cfg(debug_assertions)] push_len: usize,
+        #[cfg(not(debug_assertions))] _push_len: usize,
+    ) -> ChildFrame {
+        let mut stack = self.query_stack.borrow_mut();
+        stack.pop_child_scope(
+            parent_key,
+            #[cfg(debug_assertions)]
+            push_len,
+        )
+    }
+
+    pub(crate) fn abort_child_scope(
+        &self,
+        parent_key: DatabaseKeyIndex,
+        #[cfg(debug_assertions)] push_len: usize,
+        #[cfg(not(debug_assertions))] _push_len: usize,
+    ) {
+        #[cfg(feature = "accumulator")]
+        let mut discarded = AccumulatedMap::default();
+        {
+            let mut stack = self.query_stack.borrow_mut();
+            let active_query = stack.pop_active_query(
+                parent_key,
+                #[cfg(debug_assertions)]
+                push_len,
+            );
+            active_query.clear(
+                #[cfg(feature = "accumulator")]
+                &mut discarded,
+            );
+        }
+        #[cfg(feature = "accumulator")]
+        drop(discarded);
+    }
+
+    pub(crate) fn merge_child_frame(&self, parent_key: DatabaseKeyIndex, child: ChildFrame) {
+        let mut stack = self.query_stack.borrow_mut();
+        let active = stack
+            .last_mut()
+            .expect("cannot merge `ChildDependencies` outside of an active query");
+        assert_eq!(
+            active.database_key_index, parent_key,
+            "cannot merge `ChildDependencies` into a different active query"
+        );
+        active.merge_child(child);
     }
 
     #[inline]

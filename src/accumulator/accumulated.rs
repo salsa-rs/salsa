@@ -11,6 +11,8 @@ pub(crate) struct Accumulated<A: Accumulator> {
 pub(crate) trait AnyAccumulated: Any + Send + Sync {
     fn as_dyn_any(&self) -> &dyn Any;
     fn as_dyn_any_mut(&mut self) -> &mut dyn Any;
+    fn into_any(self: Box<Self>) -> Box<dyn Any>;
+    fn extend_from(&mut self, other: Box<dyn AnyAccumulated>);
 }
 
 impl<A: Accumulator> Accumulated<A> {
@@ -41,6 +43,15 @@ where
 
     fn as_dyn_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+
+    fn extend_from(&mut self, other: Box<dyn AnyAccumulated>) {
+        let other = other.into_any().downcast::<Accumulated<A>>().unwrap();
+        self.values.extend(other.values);
     }
 }
 

@@ -27,6 +27,7 @@ mod inversion_memo;
 mod lru_eviction_cancels_cycle;
 mod memo_table_first_insert;
 mod memo_table_promotion;
+mod query_scope;
 
 #[cfg(not(feature = "shuttle"))]
 pub(crate) mod sync {

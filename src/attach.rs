@@ -324,6 +324,19 @@ pub fn with_suspended_database_for_prewarm(op: impl FnOnce()) {
     ATTACHED.with(|a| a.suspend(Suspension::Prewarm, op))
 }
 
+pub(crate) fn suspend_for_scope<R>(db: &dyn Database, op: impl FnOnce() -> R) -> R {
+    ATTACHED.with(|a| {
+        if let Some(current) = a.database.get() {
+            assert_eq!(
+                current.local,
+                NonNull::from(db.zalsa_local()),
+                "`with_query_scope` must be called with the currently attached database handle"
+            );
+        }
+        a.suspend(Suspension::Prewarm, op)
+    })
+}
+
 pub(crate) fn yield_to_scheduler(
     id: LocalId,
     op: impl FnOnce() -> crate::YieldOutcome,

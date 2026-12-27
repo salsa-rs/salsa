@@ -21,10 +21,20 @@ use crate::{
 };
 use crate::{durability::Durability, tracked_struct::Identity};
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum QueryMode {
+    /// Normal executing tracked query; may create tracked structs and specify outputs.
+    Query,
+    /// Read-only scoped subtask frame; merges recorded reads and accumulators into its parent.
+    ChildScope,
+}
+
 #[derive(Debug)]
 pub(crate) struct ActiveQuery {
     /// What query is executing
     pub(crate) database_key_index: DatabaseKeyIndex,
+
+    mode: QueryMode,
 
     /// Minimum durability of inputs observed so far.
     durability: Durability,
@@ -193,6 +203,35 @@ impl ActiveQuery {
         &self.input_outputs.edges
     }
 
+    pub(crate) fn is_child_scope(&self) -> bool {
+        self.mode == QueryMode::ChildScope
+    }
+
+    pub(crate) fn merge_child(&mut self, child: ChildFrame) {
+        let ChildFrame {
+            durability,
+            changed_at,
+            input_outputs,
+            untracked_read,
+            #[cfg(feature = "accumulator")]
+            accumulated,
+            #[cfg(feature = "accumulator")]
+            accumulated_inputs,
+            cycle_heads,
+        } = child;
+        self.durability = self.durability.min(durability);
+        self.changed_at = self.changed_at.max(changed_at);
+        self.untracked_read |= untracked_read;
+        self.input_outputs.extend(input_outputs);
+        self.cycle_heads.extend(&cycle_heads);
+        #[cfg(feature = "accumulator")]
+        {
+            if !accumulated.is_empty() {
+                self.accumulated.extend_from(accumulated);
+            }
+            self.accumulated_inputs |= accumulated_inputs;
+        }
+    }
     pub(crate) fn tracked_struct_ids(&self) -> &IdentityMap {
         &self.tracked_struct_ids
     }
@@ -206,6 +245,7 @@ impl ActiveQuery {
     fn new(database_key_index: DatabaseKeyIndex) -> Self {
         ActiveQuery {
             database_key_index,
+            mode: QueryMode::Query,
             durability: Durability::MAX,
             changed_at: Revision::start(),
             input_outputs: QueryEdgeSet::default(),
@@ -227,6 +267,7 @@ impl ActiveQuery {
     ) -> QueryCompletion {
         let &mut Self {
             database_key_index: _,
+            mode: _,
             durability,
             changed_at,
             input_outputs: _,
@@ -271,6 +312,7 @@ impl ActiveQuery {
     pub(crate) fn clear(&mut self, #[cfg(feature = "accumulator")] discarded: &mut AccumulatedMap) {
         let Self {
             database_key_index: _,
+            mode,
             durability: _,
             changed_at: _,
             input_outputs,
@@ -282,6 +324,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
         } = self;
+        *mode = QueryMode::Query;
         input_outputs.clear();
         tracked_struct_ids.clear();
         *cycle_heads = Default::default();
@@ -292,6 +335,7 @@ impl ActiveQuery {
     fn reset_for(&mut self, new_database_key_index: DatabaseKeyIndex) {
         let Self {
             database_key_index,
+            mode,
             durability,
             changed_at,
             input_outputs,
@@ -304,6 +348,7 @@ impl ActiveQuery {
             accumulated_inputs,
         } = self;
         *database_key_index = new_database_key_index;
+        *mode = QueryMode::Query;
         *durability = Durability::MAX;
         *changed_at = Revision::start();
         *untracked_read = false;
@@ -536,6 +581,40 @@ impl QueryStack {
         completion
     }
 
+    pub(crate) fn push_child_scope(&mut self, parent_key: DatabaseKeyIndex, parent_stamp: Stamp) {
+        self.push_new_query(parent_key);
+        let frame = self.last_mut().expect("just pushed");
+        frame.mode = QueryMode::ChildScope;
+        frame.durability = parent_stamp.durability;
+        frame.changed_at = parent_stamp.changed_at;
+    }
+
+    pub(crate) fn pop_child_scope(
+        &mut self,
+        parent_key: DatabaseKeyIndex,
+        #[cfg(debug_assertions)] push_len: usize,
+    ) -> ChildFrame {
+        let active_query = self.pop_active_query(
+            parent_key,
+            #[cfg(debug_assertions)]
+            push_len,
+        );
+        debug_assert!(active_query.is_child_scope());
+        debug_assert!(active_query.tracked_struct_ids.is_empty());
+        active_query.mode = QueryMode::Query;
+        ChildFrame {
+            durability: active_query.durability,
+            changed_at: active_query.changed_at,
+            input_outputs: active_query.input_outputs.drain().collect(),
+            untracked_read: active_query.untracked_read,
+            #[cfg(feature = "accumulator")]
+            accumulated: std::mem::take(&mut active_query.accumulated),
+            #[cfg(feature = "accumulator")]
+            accumulated_inputs: std::mem::take(&mut active_query.accumulated_inputs),
+            cycle_heads: std::mem::take(&mut active_query.cycle_heads),
+        }
+    }
+
     pub(crate) fn pop_active_query(
         &mut self,
         key: DatabaseKeyIndex,
@@ -610,6 +689,19 @@ fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     } else {
         edges.clear();
     }
+}
+
+/// Dependencies and accumulated outputs captured by a scoped child subtask.
+pub(crate) struct ChildFrame {
+    durability: Durability,
+    changed_at: Revision,
+    input_outputs: Box<[QueryEdge]>,
+    untracked_read: bool,
+    #[cfg(feature = "accumulator")]
+    accumulated: AccumulatedMap,
+    #[cfg(feature = "accumulator")]
+    accumulated_inputs: InputAccumulatedValues,
+    cycle_heads: CycleHeads,
 }
 
 /// The state of a completed query.
