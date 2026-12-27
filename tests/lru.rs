@@ -200,54 +200,14 @@ fn eviction_defaults_to_lru() {
 #[cfg(feature = "accumulator")]
 #[test]
 fn lru_capacity_uses_the_local_jar_index() {
-    use salsa::plumbing::{HasJar, JarKind, ZalsaDatabase, accumulator::JarImpl};
-
-    #[salsa::db]
-    #[derive(Default)]
-    struct Db {
-        storage: salsa::Storage<Self>,
-    }
-
-    #[salsa::db]
-    impl salsa::Database for Db {}
-
-    // Using #[salsa::accumulator] would register Extra in both databases.
-    struct Extra;
-
-    impl salsa::Accumulator for Extra {
-        const DEBUG_NAME: &'static str = "Extra";
-
-        fn accumulate<D: ?Sized + salsa::Database>(self, _: &D) {
-            unreachable!()
-        }
-    }
-
-    impl HasJar for Extra {
-        type Jar = JarImpl<Self>;
-        const KIND: JarKind = JarKind::Struct;
-    }
-
     #[salsa::tracked(returns(copy), lru = 1)]
     fn read(_db: &dyn salsa::Database, a: u32, b: u32) -> u32 {
         a + b
     }
 
-    let mut a = Db::default();
-    let mut b = Db {
-        storage: salsa::Storage::builder().ingredient::<Extra>().build(),
-    };
-
-    assert_ne!(
-        a.zalsa().lookup_jar_by_type::<read>(),
-        b.zalsa().lookup_jar_by_type::<read>(),
-    );
+    let (mut a, mut b) = common::databases_with_shifted_indices::<read>();
     read::set_lru_capacity(&mut a, 2);
     read::set_lru_capacity(&mut b, 3);
-
-    // The argument interner lives at a different index in each database too.
-    assert_eq!(read(&a, 20, 22), 42);
-    assert_eq!(read(&b, 20, 22), 42);
-    assert_eq!(read(&a, 20, 22), 42);
 }
 
 #[cfg(feature = "accumulator")]

@@ -117,30 +117,18 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
 #[cfg(all(
     test,
     feature = "inventory",
+    feature = "macros",
     feature = "accumulator",
     not(feature = "shuttle")
 ))]
 mod tests {
     use super::*;
-    use crate::accumulator::{Accumulator, IngredientImpl, JarImpl};
-    use crate::zalsa::{ErasedJar, HasJar, JarKind};
+    use crate as salsa;
+    use crate::accumulator::{IngredientImpl, JarImpl};
+    use crate::zalsa::ErasedJar;
 
+    #[salsa::accumulator]
     struct Item;
-
-    impl Accumulator for Item {
-        const DEBUG_NAME: &'static str = "Item";
-
-        fn accumulate<D: ?Sized + crate::Database>(self, _: &D) {
-            unreachable!()
-        }
-    }
-
-    impl HasJar for Item {
-        type Jar = JarImpl<Self>;
-        const KIND: JarKind = JarKind::Struct;
-    }
-
-    crate::zalsa::register_jar! { ErasedJar::erase::<Item>() }
 
     #[test]
     fn duplicate_registrations_share_cached_indices() {
@@ -155,5 +143,29 @@ mod tests {
         assert!(b.shared_ingredient(index).is_some());
         assert!(std::ptr::eq(cache.get(&b), item));
         assert!(!std::ptr::eq(cache.get(&a), item));
+    }
+
+    #[test]
+    #[should_panic(expected = "is not of type")]
+    fn wrong_ingredient_type() {
+        #[salsa::accumulator]
+        struct Other;
+
+        let db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+        IngredientCache::<IngredientImpl<Other>, JarImpl<Item>>::new().get(&db);
+    }
+
+    #[test]
+    #[should_panic(expected = "ingredient offset outside the jar")]
+    fn offset_past_the_end_of_the_jar() {
+        let db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+        IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, 1>::new().get(&db);
+    }
+
+    #[test]
+    #[should_panic(expected = "ingredient offset outside the jar")]
+    fn offset_cannot_wrap_around() {
+        let db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+        IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, { u32::MAX }>::new().get(&db);
     }
 }

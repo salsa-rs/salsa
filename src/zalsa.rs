@@ -621,3 +621,28 @@ macro_rules! register_jar {
 
 #[cfg(not(feature = "inventory"))]
 pub use crate::register_jar;
+
+#[cfg(all(
+    feature = "inventory",
+    feature = "macros",
+    feature = "accumulator",
+    not(feature = "shuttle")
+))]
+#[test]
+fn shared_layout_requires_matching_ingredient_types() {
+    use crate as salsa;
+    use crate::accumulator::{IngredientImpl, JarImpl};
+
+    #[salsa::accumulator]
+    struct First;
+    #[salsa::accumulator]
+    struct Second;
+
+    let mut db = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+    assert!(db.matches_shared_layout());
+
+    // A custom jar can return another ingredient type at the same index.
+    let index = db.lookup_jar_by_type::<JarImpl<First>>();
+    db.ingredients_vec[index.as_u32() as usize] = Box::new(IngredientImpl::<Second>::new(index));
+    assert!(!db.matches_shared_layout());
+}
