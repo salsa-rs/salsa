@@ -22,6 +22,8 @@ pub(crate) fn max_parallelism() -> usize {
 
 #[cfg(feature = "shuttle")]
 pub mod shim {
+    // The native and Shuttle backends share one manifest. Native builds use parking_lot.
+    use parking_lot as _;
     pub use shuttle::sync::*;
     pub use shuttle::{thread, thread_local};
 
@@ -35,11 +37,11 @@ pub mod shim {
         }
 
         pub fn lock(&self) -> MutexGuard<'_, T> {
-            self.0.lock().unwrap()
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         pub fn get_mut(&mut self) -> &mut T {
-            self.0.get_mut().unwrap()
+            self.0.get_mut().unwrap_or_else(|e| e.into_inner())
         }
     }
 
@@ -50,7 +52,7 @@ pub mod shim {
     impl Condvar {
         // We cannot match parking-lot identically because shuttle's version takes ownership of the `MutexGuard`.
         pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-            self.0.wait(guard).unwrap()
+            self.0.wait(guard).unwrap_or_else(|e| e.into_inner())
         }
 
         pub fn notify_one(&self) {

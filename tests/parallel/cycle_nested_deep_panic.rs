@@ -1,12 +1,9 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! Tests that salsa doesn't get stuck after a panic in a nested cycle function.
 
 use crate::sync::thread;
 use crate::{Knobs, KnobsDatabase};
 use std::fmt;
-use std::panic::catch_unwind;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -66,25 +63,25 @@ fn run() {
 
     let t1 = thread::spawn(move || {
         let _span = tracing::debug_span!("t1", thread_id = ?thread::current().id()).entered();
-        catch_unwind(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             db_t1.wait_for(1);
             query_a(&db_t1)
-        })
+        }))
     });
     let t2 = thread::spawn(move || {
         let _span = tracing::debug_span!("t2", thread_id = ?thread::current().id()).entered();
-        catch_unwind(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             db_t2.wait_for(1);
 
             query_b(&db_t2)
-        })
+        }))
     });
     let t3 = thread::spawn(move || {
         let _span = tracing::debug_span!("t3", thread_id = ?thread::current().id()).entered();
-        catch_unwind(|| {
+        catch_unwind(AssertUnwindSafe(|| {
             db_t3.signal(2);
             query_d(&db_t3)
-        })
+        }))
     });
 
     let r_t1 = t1.join().unwrap();
@@ -96,15 +93,20 @@ fn run() {
     assert_is_set_cycle_error(r_t3);
 
     // Pulling the cycle again at a later point should still result in a panic.
-    assert_is_set_cycle_error(catch_unwind(|| query_d(&db_t4)));
+    assert_is_set_cycle_error(catch_unwind(AssertUnwindSafe(|| query_d(&db_t4))));
 }
 
 #[test_log::test]
 fn the_test() {
-    let count = if cfg!(miri) { 1 } else { 200 };
+    #[cfg(feature = "shuttle")]
+    crate::sync::check(run);
+    #[cfg(not(feature = "shuttle"))]
+    {
+        let count = if cfg!(miri) { 1 } else { 200 };
 
-    for _ in 0..count {
-        run()
+        for _ in 0..count {
+            run()
+        }
     }
 }
 
