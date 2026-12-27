@@ -2025,6 +2025,9 @@ mod tests {
             const KIND: JarKind = JarKind::Struct;
         }
 
+        // Keep the same ingredient layout as the other unit tests.
+        crate::zalsa::register_jar! { ErasedJar::erase::<Name>() }
+
         fn names(db: &Zalsa) -> &IngredientImpl<Name> {
             db.lookup_ingredient(db.lookup_jar_by_type::<JarImpl<Name>>())
                 .assert_type()

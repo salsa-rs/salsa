@@ -113,3 +113,47 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         ingredient
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "inventory",
+    feature = "accumulator",
+    not(feature = "shuttle")
+))]
+mod tests {
+    use super::*;
+    use crate::accumulator::{Accumulator, IngredientImpl, JarImpl};
+    use crate::zalsa::{ErasedJar, HasJar, JarKind};
+
+    struct Item;
+
+    impl Accumulator for Item {
+        const DEBUG_NAME: &'static str = "Item";
+
+        fn accumulate<D: ?Sized + crate::Database>(self, _: &D) {
+            unreachable!()
+        }
+    }
+
+    impl HasJar for Item {
+        type Jar = JarImpl<Self>;
+        const KIND: JarKind = JarKind::Struct;
+    }
+
+    crate::zalsa::register_jar! { ErasedJar::erase::<Item>() }
+
+    #[test]
+    fn duplicate_registrations_share_cached_indices() {
+        let a = Zalsa::new::<crate::DatabaseImpl>(None, vec![]);
+        let b = Zalsa::new::<crate::DatabaseImpl>(None, vec![ErasedJar::erase::<Item>()]);
+        let cache = IngredientCache::<IngredientImpl<Item>, JarImpl<Item>>::new();
+
+        let item = cache.get(&b);
+        let index = cache.index.load(Ordering::Relaxed);
+        assert_eq!(index, item.index().as_u32());
+        assert!(a.shared_ingredient(index).is_some());
+        assert!(b.shared_ingredient(index).is_some());
+        assert!(std::ptr::eq(cache.get(&b), item));
+        assert!(!std::ptr::eq(cache.get(&a), item));
+    }
+}

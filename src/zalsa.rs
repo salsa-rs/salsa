@@ -201,9 +201,6 @@ impl Zalsa {
             nonce: NONCE.nonce(),
         };
 
-        #[cfg(feature = "inventory")]
-        let inventory_only = jars.is_empty();
-
         // Collect and initialize all registered ingredients.
         #[cfg(feature = "inventory")]
         let mut jars = inventory::iter::<ErasedJar>()
@@ -241,7 +238,7 @@ impl Zalsa {
         }
 
         #[cfg(feature = "inventory")]
-        if inventory_only && zalsa.matches_inventory_layout() {
+        if zalsa.matches_shared_layout() {
             zalsa.shared_ingredient_count = u32::try_from(zalsa.ingredients_vec.len()).unwrap();
         }
 
@@ -266,7 +263,8 @@ impl Zalsa {
     }
 
     #[cfg(feature = "inventory")]
-    fn matches_inventory_layout(&self) -> bool {
+    fn matches_shared_layout(&self) -> bool {
+        // The first database defines the shared layout after duplicate jars have been removed.
         // Jar boundaries alone do not guarantee that each slot has the same type.
         static LAYOUT: std::sync::OnceLock<(JarMap, Box<[TypeId]>)> = std::sync::OnceLock::new();
         let types = || self.ingredients().map(|ingredient| ingredient.type_id());
