@@ -55,3 +55,24 @@ fn validation_restores_the_child_view_for_each_database_type() {
     assert_eq!(parent(&a), Some(42));
     assert_eq!(parent(&b), None);
 }
+
+#[cfg(feature = "accumulator")]
+#[test]
+fn accumulation_restores_the_view_for_each_database_type() {
+    use salsa::Accumulator;
+
+    #[salsa::accumulator]
+    #[derive(Debug, PartialEq)]
+    struct Seen(Option<u32>);
+
+    #[salsa::tracked(returns(copy))]
+    fn record(db: &dyn Db) {
+        Seen(child(db)).accumulate(db);
+    }
+
+    let a = OtherDatabase::default();
+    let b = DatabaseImpl::default();
+
+    assert_eq!(record::accumulated::<Seen>(&a), [&Seen(Some(0))]);
+    assert_eq!(record::accumulated::<Seen>(&b), [&Seen(None)]);
+}
