@@ -204,11 +204,6 @@ macro_rules! setup_tracked_fn {
             }
 
             impl $Configuration {
-                fn fn_ingredient(db: &dyn $Db) -> &$zalsa::function::IngredientImpl<$Configuration> {
-                    let zalsa = db.zalsa();
-                    Self::fn_ingredient_(db, zalsa)
-                }
-
                 #[inline]
                 fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
                     $FN_CACHE.get(zalsa).get_or_init(db)
@@ -350,19 +345,20 @@ macro_rules! setup_tracked_fn {
                         $($input_id: $interned_input_ty,)*
                     ) -> Vec<&$db_lt A> {
                         use ::salsa::plumbing as $zalsa;
-                        let key = $zalsa::macro_if! {
-                            if $needs_interner {{
-                                let (zalsa, zalsa_local) = $db.zalsas();
-                                let interner = $Configuration::intern_ingredient_(zalsa);
-                                let inputs = ($($input_id),*);
-                                // SAFETY: The interner and both storage references come from the same database.
-                                unsafe { interner.intern_id(zalsa, zalsa_local, inputs) }
-                            }} else {
-                                $zalsa::AsId::as_id(&($($input_id),*))
-                            }
-                        };
+                        $zalsa::attach_query($db, |zalsa, _zalsa_local| {
+                            let key = $zalsa::macro_if! {
+                                if $needs_interner {{
+                                    let interner = $Configuration::intern_ingredient_(zalsa);
+                                    let inputs = ($($input_id),*);
+                                    // SAFETY: The interner and both storage references come from the same database.
+                                    unsafe { interner.intern_id(zalsa, _zalsa_local, inputs) }
+                                }} else {
+                                    $zalsa::AsId::as_id(&($($input_id),*))
+                                }
+                            };
 
-                        $Configuration::fn_ingredient($db).accumulated_by::<A>($db, key)
+                            $Configuration::fn_ingredient_($db, zalsa).accumulated_by::<A>($db, key)
+                        })
                     }
                 }
 
@@ -372,12 +368,10 @@ macro_rules! setup_tracked_fn {
                         $($input_id: $interned_input_ty,)*
                         value: $output_ty,
                     ) {
-                        let key = $zalsa::AsId::as_id(&($($input_id),*));
-                        $Configuration::fn_ingredient($db).specify_and_record(
-                            $db,
-                            key,
-                            value,
-                        )
+                        $zalsa::attach_query($db, |zalsa, _| {
+                            let key = $zalsa::AsId::as_id(&($($input_id),*));
+                            $Configuration::fn_ingredient_($db, zalsa).specify_and_record($db, key, value)
+                        })
                     }
                 }
 

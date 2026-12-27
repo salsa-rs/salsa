@@ -310,7 +310,7 @@ macro_rules! setup_interned_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let zalsa = db.zalsa();
+                        let (zalsa, _) = db.zalsas();
                         let fields = $zalsa_struct::IngredientImpl::<$Configuration>::fields(zalsa, self);
                         $zalsa::return_mode_expression!(
                             $field_option,

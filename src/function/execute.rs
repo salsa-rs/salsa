@@ -4,7 +4,7 @@ use crate::active_query::CompletedQuery;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
-use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
+use crate::function::{ClaimGuard, Configuration, IngredientImpl, PeekResult};
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
@@ -480,9 +480,8 @@ fn try_complete_query<'db>(
     // If not, return because this query is not a cycle head.
     if !depends_on_self {
         let Some(outer_cycle) = outer_cycle else {
-            panic!(
-                "cycle participant with non-empty cycle heads and that doesn't depend on itself must have an outer cycle responsible to finalize the query later (query: {database_key_index:?}, cycle heads: {cycle_heads:?})."
-            );
+            // The wait edge that made this a cycle was withdrawn during execution.
+            claim_guard.zalsa_local().unwind_stack_inversion();
         };
 
         return QueryExecutionOutcome::Participant {
@@ -628,10 +627,10 @@ fn outer_cycle(
             matches!(
                 function.sync_table().peek_claim(
                     zalsa,
+                    zalsa_local,
                     head.database_key_index.key_index(),
-                    Reentrancy::Deny,
                 ),
-                ClaimResult::Cycle { inner: false }
+                PeekResult::Cycle
             )
         })
         .map(|head| head.database_key_index)

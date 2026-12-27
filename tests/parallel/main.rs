@@ -2,6 +2,7 @@
 
 mod setup;
 mod signal;
+mod suspension;
 
 mod cancellation_in_fixpoint;
 mod cancellation_token_cycle_nested;
@@ -46,6 +47,22 @@ pub(crate) mod sync {
         let scheduler = shuttle::scheduler::PctScheduler::new(50, 2500);
         shuttle::Runner::new(scheduler, config).run(f);
     }
+}
+
+// A single-threaded history still needs a Shuttle runtime, but has only one schedule.
+fn check_once(f: fn()) {
+    #[cfg(feature = "shuttle")]
+    shuttle::check_random(f, 1);
+    #[cfg(not(feature = "shuttle"))]
+    f();
+}
+
+// Shuttle tasks share an OS thread. A different task's Salsa unwind can poison
+// a test mutex even when the task that updated its contents finished normally.
+fn lock<T>(mutex: &sync::Mutex<T>) -> sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub(crate) use setup::*;

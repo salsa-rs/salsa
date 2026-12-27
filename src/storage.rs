@@ -3,6 +3,7 @@ use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::panic::RefUnwindSafe;
 
+use crate::runtime::{YieldCallback, YieldOutcome, YieldWaker};
 use crate::sync::{Arc, Condvar, Mutex};
 use crate::zalsa::{ErasedJar, HasJar, Zalsa, ZalsaDatabase, ZalsaMut};
 use crate::zalsa_local::{self, ZalsaLocal};
@@ -44,15 +45,16 @@ impl<Db: Database> Default for StorageHandle<Db> {
 
 impl<Db: Database> StorageHandle<Db> {
     pub fn new(event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>) -> Self {
-        Self::with_jars(event_callback, Vec::new())
+        Self::with_options(event_callback, None, Vec::new())
     }
 
-    fn with_jars(
+    fn with_options(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
+        yield_callback: Option<YieldCallback>,
         jars: Vec<ErasedJar>,
     ) -> Self {
         Self {
-            zalsa_impl: Arc::new(Zalsa::new(event_callback, jars)),
+            zalsa_impl: Arc::new(Zalsa::new(event_callback, yield_callback, jars)),
             coordinate: CoordinateDrop(Arc::new(Coordinate {
                 clones: Mutex::new(1),
                 cvar: Default::default(),
@@ -173,10 +175,7 @@ impl<Db: Database> Storage<Db> {
     ///
     /// The `event_callback` function is invoked by the salsa runtime at various points during execution.
     pub fn new(event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>) -> Self {
-        Self {
-            handle: StorageHandle::new(event_callback),
-            zalsa_local: ZalsaLocal::new(),
-        }
+        StorageHandle::new(event_callback).into_storage()
     }
 
     /// Returns a builder for database storage.
@@ -215,6 +214,7 @@ impl<Db: Database> Storage<Db> {
     ///
     /// Needs to be paired with a call to `reset_cancellation_flag`.
     fn cancel_others(&mut self) -> &mut Zalsa {
+        crate::attach::assert_storage_writable(self.handle.zalsa_impl.storage_id);
         debug_assert!(
             self.zalsa_local
                 .try_with_query_stack(|stack| stack.is_empty())
@@ -254,6 +254,7 @@ impl<Db: Database> Storage<Db> {
 pub struct StorageBuilder<Db> {
     jars: Vec<ErasedJar>,
     event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
+    yield_callback: Option<YieldCallback>,
     _db: PhantomData<Db>,
 }
 
@@ -262,6 +263,7 @@ impl<Db> Default for StorageBuilder<Db> {
         Self {
             jars: Vec::new(),
             event_callback: None,
+            yield_callback: None,
             _db: PhantomData,
         }
     }
@@ -279,6 +281,35 @@ impl<Db: Database> StorageBuilder<Db> {
         self
     }
 
+    /// Set a cooperative yield callback invoked while a query waits for another query
+    /// executing concurrently.
+    ///
+    /// While waiting, Salsa releases its internal dependency-graph lock and detaches the
+    /// paused database handle from TLS before calling `callback`, allowing a scheduler to
+    /// execute another ready task on the current OS thread instead of parking it.
+    ///
+    /// Stolen tasks run inside `callback` must use a distinct database handle (cloned from
+    /// this storage) and should catch [`crate::Cancelled::StackInversion`] to re-queue the
+    /// task if it transitively depends on a paused outer query on the same OS thread.
+    /// A stolen task may read the database. Exclusive storage access panics while a handle to
+    /// the same storage is suspended. While the callback runs, nested waits park directly.
+    /// Only steal work that can finish without requiring this worker to drain another queue.
+    /// If the only task available inverted against this worker, defer it to another worker or
+    /// until the outer wait finishes. Immediately stealing that task again can spin.
+    ///
+    /// Before returning [`YieldOutcome::Idle`], store a clone of the [`YieldWaker`] under
+    /// the queue lock used to observe the empty queue. One slot per worker suffices. Replace
+    /// that worker's previous waker, since its previous query may already have finished.
+    /// When enqueuing ready work, drain and wake the registered workers. Registration is
+    /// optional if another worker guarantees progress.
+    pub fn yield_callback(
+        mut self,
+        callback: Box<dyn Fn(&YieldWaker) -> YieldOutcome + Send + Sync + 'static>,
+    ) -> Self {
+        self.yield_callback = Some(callback);
+        self
+    }
+
     /// Manually register an ingredient.
     ///
     /// Manual ingredient registration is necessary when the `inventory` feature is disabled.
@@ -289,16 +320,20 @@ impl<Db: Database> StorageBuilder<Db> {
 
     /// Construct the [`Storage`] using the provided builder options.
     pub fn build(self) -> Storage<Db> {
-        Storage {
-            handle: StorageHandle::with_jars(self.event_callback, self.jars),
-            zalsa_local: ZalsaLocal::new(),
-        }
+        StorageHandle::with_options(self.event_callback, self.yield_callback, self.jars)
+            .into_storage()
     }
 }
 
 // SAFETY: `HasStorage` guarantees that both accessors borrow the same storage
 // owned by `self`. `cancel_others` waits for exclusive access before returning.
 unsafe impl<T: HasStorage> ZalsaDatabase for T {
+    #[inline(always)]
+    fn zalsas_raw(&self) -> (&Zalsa, &ZalsaLocal) {
+        let storage = self.storage();
+        (&storage.handle.zalsa_impl, &storage.zalsa_local)
+    }
+
     #[inline(always)]
     fn zalsa(&self) -> &Zalsa {
         &self.storage().handle.zalsa_impl
@@ -316,10 +351,7 @@ unsafe impl<T: HasStorage> ZalsaDatabase for T {
 
 impl<Db: Database> Clone for Storage<Db> {
     fn clone(&self) -> Self {
-        Self {
-            handle: self.handle.clone(),
-            zalsa_local: ZalsaLocal::new(),
-        }
+        self.handle.clone().into_storage()
     }
 }
 

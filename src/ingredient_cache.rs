@@ -127,8 +127,8 @@ mod tests {
 
     #[test]
     fn duplicate_registrations_share_cached_indices() {
-        let a = Zalsa::new(None, vec![]);
-        let b = Zalsa::new(None, vec![ErasedJar::erase::<Item>()]);
+        let a = Zalsa::new(None, None, vec![]);
+        let b = Zalsa::new(None, None, vec![ErasedJar::erase::<Item>()]);
         let cache = IngredientCache::<IngredientImpl<Item>, JarImpl<Item>>::new();
 
         let item = cache.get(&b);
@@ -146,21 +146,21 @@ mod tests {
         #[salsa::accumulator]
         struct Other;
 
-        let db = Zalsa::new(None, vec![]);
+        let db = Zalsa::new(None, None, vec![]);
         IngredientCache::<IngredientImpl<Other>, JarImpl<Item>>::new().get(&db);
     }
 
     #[test]
     #[should_panic(expected = "ingredient offset outside the jar")]
     fn offset_past_the_end_of_the_jar() {
-        let db = Zalsa::new(None, vec![]);
+        let db = Zalsa::new(None, None, vec![]);
         IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, 1>::new().get(&db);
     }
 
     #[test]
     #[should_panic(expected = "ingredient offset outside the jar")]
     fn offset_cannot_wrap_around() {
-        let db = Zalsa::new(None, vec![]);
+        let db = Zalsa::new(None, None, vec![]);
         IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, { u32::MAX }>::new().get(&db);
     }
 }

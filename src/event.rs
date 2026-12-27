@@ -41,8 +41,9 @@ pub enum EventKind {
     /// given query (`database_key`), so we will block until they
     /// finish.
     ///
-    /// Executes after we have registered with the other thread but
-    /// before they have answered us.
+    /// Executes after registering the wait and releasing Salsa's locks. The owner may
+    /// finish concurrently. The waiting handle remains available for diagnostics.
+    /// Tracked functions invoked by the callback must use another handle to the same storage.
     WillBlockOn {
         /// The id of the thread we will block on.
         other_thread_id: ThreadId,
@@ -78,9 +79,8 @@ pub enum EventKind {
     /// the current revision has been cancelled.
     WillCheckCancellation,
 
-    /// Indicates that one [`Handle`](`crate::Handle`) has set the cancellation flag.
-    /// When other active handles execute salsa methods, they will observe this flag
-    /// and panic with a sentinel value of type [`Cancelled`](`crate::Cancelled`).
+    /// Indicates that a database handle has requested cancellation.
+    /// Other handles unwind with [`crate::Cancelled::PendingWrite`] when they observe the flag.
     DidSetCancellationFlag,
 
     /// Discovered that a query used to output a given output but no longer does.

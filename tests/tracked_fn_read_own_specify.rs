@@ -64,3 +64,20 @@ fn specify_twice_panics() {
     let input = MyInput::new(&db, 22);
     tracked_fn_specify_twice(&db, input);
 }
+
+#[salsa::tracked(returns(copy))]
+fn specify_after_suspension(db: &dyn LogDatabase, input: MyInput) -> u32 {
+    let t = MyTracked::new(db, input.field(db));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        salsa::with_suspended_database_for_prewarm(|| tracked_fn_extra::specify(db, t, 1111))
+    }));
+    assert!(result.is_err());
+    tracked_fn_extra::specify(db, t, 2222);
+    tracked_fn_extra(db, t)
+}
+
+#[test]
+fn suspended_handle_cannot_publish_into_the_outer_query() {
+    let db = common::LoggerDatabase::default();
+    assert_eq!(specify_after_suspension(&db, MyInput::new(&db, 1)), 2222);
+}

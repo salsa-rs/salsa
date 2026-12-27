@@ -1,13 +1,13 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::num::NonZeroU64;
 use std::panic::UnwindSafe;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
 
 use rustc_hash::FxHashMap;
 use thin_vec::ThinVec;
@@ -24,11 +24,75 @@ use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
-use crate::sync::atomic::AtomicBool;
+use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::table::{PageIndex, Slot, Table};
 use crate::tracked_struct::{Identity, IdentityMap};
 use crate::zalsa::{IngredientIndex, Zalsa};
-use crate::{Cancelled, Id, Revision};
+use crate::{Cancelled, Database, Id, Revision};
+
+/// Unique logical identifier for a [`ZalsaLocal`] database handle.
+///
+/// Used by [`crate::runtime::Runtime`] and `SyncTable` instead of OS `ThreadId` so that
+/// multiple database handles can coexist on the same OS thread (for example, when a
+/// work-stealing scheduler runs another task during a cooperative yield) without colliding
+/// or triggering false cycle detection.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct LocalId(NonZeroU64);
+
+impl LocalId {
+    fn next() -> Self {
+        static NEXT: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(1);
+        Self::allocate_from(&NEXT)
+    }
+
+    fn allocate_from(counter: &portable_atomic::AtomicU64) -> Self {
+        let id = counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+                next.checked_add(1)
+            })
+            .expect("LocalId counter exhausted");
+        Self(NonZeroU64::new(id).expect("LocalId counter overflow"))
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum LocalUnwind {
+    None,
+    Cancelled,
+    StackInversion,
+}
+
+#[derive(Copy, Clone)]
+pub(crate) enum Contention {
+    Wait,
+    Abandon,
+}
+
+/// Runs speculative work on `db` without waiting for another handle's queries.
+///
+/// Only this handle is affected. Clones start with the normal waiting policy.
+/// Nested scopes restore the previous policy on return or unwind.
+///
+/// # Panics
+///
+/// If a query would wait, including after transferring a cycle participant's lock,
+/// Salsa unwinds with [`Cancelled::StackInversion`] before invoking any wait or yield
+/// callback. Catch this with [`Cancelled::catch`] outside the speculative query
+/// and propagate other cancellations with [`Cancelled::resume`]. A tracked query
+/// must not cache a fallback that depends on whether another handle was busy.
+pub fn with_abandon_on_contention<R>(db: &dyn Database, op: impl FnOnce() -> R) -> R {
+    struct Restore<'a>(&'a Cell<Contention>, Contention);
+
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    let policy = &db.zalsa_local().contention;
+    let _restore = Restore(policy, policy.replace(Contention::Abandon));
+    op()
+}
 
 /// State that is specific to a single execution thread.
 ///
@@ -37,6 +101,9 @@ use crate::{Cancelled, Id, Revision};
 /// **Note also that all mutations to the database handle (and hence
 /// to the local-state) must be undone during unwinding.**
 pub struct ZalsaLocal {
+    /// Logical identifier unique to this database handle.
+    id: LocalId,
+
     /// Vector of active queries.
     ///
     /// Unwinding note: pushes onto this vector must be popped -- even
@@ -48,6 +115,12 @@ pub struct ZalsaLocal {
     most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
+
+    pub(crate) contention: Cell<Contention>,
+
+    /// Tracks whether this handle is unwinding due to [`Cancelled::StackInversion`] so drop
+    /// guards release locks as retryable cancellations rather than propagating panics.
+    unwind_state: Cell<LocalUnwind>,
 }
 
 /// A cancellation token that can be used to cancel a query computation for a specific local `Database`.
@@ -92,10 +165,18 @@ impl CancellationToken {
 impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
+            id: LocalId::next(),
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: UnsafeCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
+            contention: Cell::new(Contention::Wait),
+            unwind_state: Cell::new(LocalUnwind::None),
         }
+    }
+
+    #[inline]
+    pub(crate) fn id(&self) -> LocalId {
+        self.id
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
@@ -392,6 +473,43 @@ impl ZalsaLocal {
     #[inline]
     pub(crate) fn uncancel(&self) {
         self.cancelled.reset();
+        self.unwind_state.set(LocalUnwind::None);
+    }
+
+    #[inline]
+    pub(crate) fn is_unwinding_cancellation(&self) -> bool {
+        self.unwind_state.get() != LocalUnwind::None
+    }
+
+    #[inline]
+    pub(crate) fn clear_unwinding_cancellation(&self) {
+        self.unwind_state.set(LocalUnwind::None);
+    }
+
+    // Drop cannot inspect a panic payload. Classify it while the caller still owns the
+    // memo and claim, after any user destructors inside the operation have already run.
+    pub(crate) fn classify_unwind<R>(&self, op: impl FnOnce() -> R) -> R {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)) {
+            Ok(value) => value,
+            Err(payload) => self.resume_panic(payload),
+        }
+    }
+
+    #[cold]
+    pub(crate) fn resume_panic(&self, payload: Box<dyn std::any::Any + Send>) -> ! {
+        let reason = match payload.downcast_ref::<Cancelled>() {
+            Some(Cancelled::StackInversion) => LocalUnwind::StackInversion,
+            Some(Cancelled::PendingWrite | Cancelled::Local) => LocalUnwind::Cancelled,
+            Some(Cancelled::PropagatedPanic) | None => LocalUnwind::None,
+        };
+        self.unwind_state.set(reason);
+        std::panic::resume_unwind(payload)
+    }
+
+    #[cold]
+    pub(crate) fn unwind_stack_inversion(&self) -> ! {
+        self.unwind_state.set(LocalUnwind::StackInversion);
+        Cancelled::StackInversion.throw();
     }
 
     #[inline]
@@ -400,13 +518,21 @@ impl ZalsaLocal {
     }
 
     #[cold]
-    pub(crate) fn unwind_pending_write(&self) {
+    pub(crate) fn unwind_pending_write(&self) -> ! {
+        self.unwind_state.set(LocalUnwind::Cancelled);
         Cancelled::PendingWrite.throw();
     }
 
     #[cold]
-    pub(crate) fn unwind_cancelled(&self) {
+    pub(crate) fn unwind_cancelled(&self) -> ! {
+        self.unwind_state.set(LocalUnwind::Cancelled);
         Cancelled::Local.throw();
+    }
+
+    #[cold]
+    pub(crate) fn unwind_propagated_panic(&self) -> ! {
+        self.unwind_state.set(LocalUnwind::None);
+        Cancelled::PropagatedPanic.throw();
     }
 
     #[inline]
@@ -2257,6 +2383,18 @@ mod tests {
     };
     use super::{OriginAndExtra, PackedQueryEdge, QueryEdge, QueryOriginRef};
     use crate::{DatabaseKeyIndex, Id, IngredientIndex};
+
+    #[test]
+    fn exhausted_handle_ids_are_never_reissued() {
+        let counter = portable_atomic::AtomicU64::new(u64::MAX - 1);
+        assert_eq!(
+            super::LocalId::allocate_from(&counter).0.get(),
+            u64::MAX - 1
+        );
+        for _ in 0..2 {
+            assert!(std::panic::catch_unwind(|| super::LocalId::allocate_from(&counter)).is_err());
+        }
+    }
 
     #[test]
     #[cfg(not(feature = "shuttle"))]
