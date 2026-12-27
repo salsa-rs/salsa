@@ -83,16 +83,12 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         zalsa: &'db Zalsa,
         #[cfg(not(feature = "inventory"))] cache_was_empty: bool,
     ) -> &'db I {
-        let (first, count) = zalsa.jar_range::<J>();
-        assert!(OFFSET < count, "ingredient offset outside the jar");
-        let index = first.as_u32() + OFFSET;
-        let ingredient = zalsa
-            .ingredient_at(index)
-            .expect("ingredient index outside the database")
-            .assert_type::<I>();
+        let index = zalsa.ingredient_index_for_jar::<J>(OFFSET);
+        let ingredient = zalsa.lookup_ingredient(index).assert_type::<I>();
+        let index = index.as_u32();
 
         #[cfg(feature = "inventory")]
-        if index < zalsa.shared_ingredient_count() {
+        if zalsa.can_share_ingredient_index(index) {
             self.index.store(index, Ordering::Release);
         }
 

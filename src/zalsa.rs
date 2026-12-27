@@ -247,15 +247,15 @@ impl Zalsa {
 
     #[cfg(feature = "inventory")]
     #[inline]
-    pub(crate) fn shared_ingredient_count(&self) -> u32 {
-        self.shared_ingredient_count
+    pub(crate) fn can_share_ingredient_index(&self, index: u32) -> bool {
+        index < self.shared_ingredient_count
     }
 
     /// Return the ingredient only if this index can be shared across databases.
     #[cfg(feature = "inventory")]
     #[inline]
     pub(crate) fn shared_ingredient(&self, index: u32) -> Option<&dyn Ingredient> {
-        if index >= self.shared_ingredient_count {
+        if !self.can_share_ingredient_index(index) {
             return None;
         }
         // SAFETY: shared_ingredient_count is at most ingredients_vec.len().
@@ -310,7 +310,8 @@ impl Zalsa {
     /// Returns the ingredient at the given index, or panics if it is out-of-bounds.
     #[inline]
     pub fn lookup_ingredient(&self, index: IngredientIndex) -> &dyn Ingredient {
-        self.ingredients_vec[index.as_u32() as usize].as_ref()
+        self.ingredient_at(index.as_u32())
+            .expect("ingredient index outside the database")
     }
 
     #[inline]
@@ -398,7 +399,15 @@ impl Zalsa {
     }
 
     #[inline]
-    pub(crate) fn jar_range<J: Jar>(&self) -> (IngredientIndex, u32) {
+    pub(crate) fn ingredient_index_for_jar<J: Jar>(&self, offset: u32) -> IngredientIndex {
+        let (first, count) = self.jar_range::<J>();
+        assert!(offset < count, "ingredient offset outside the jar");
+        // `insert_jar` checks that the entire range fits in an ingredient index.
+        IngredientIndex(first.as_u32() + offset)
+    }
+
+    #[inline]
+    fn jar_range<J: Jar>(&self) -> (IngredientIndex, u32) {
         fn inner(jars: &JarMap, jar: TypeId, name: &'static str) -> (IngredientIndex, u32) {
             *jars
                 .get(&jar)
@@ -419,12 +428,11 @@ impl Zalsa {
 
         let ingredients = (jar.create_ingredients)(self, index);
         assert_eq!(self.ingredients_vec.len(), index.as_u32() as usize);
-        // Keep u32::MAX available as the empty cache sentinel.
         let count = u32::try_from(ingredients.len()).expect("too many ingredients in jar");
-        index
-            .as_u32()
-            .checked_add(count)
-            .expect("too many ingredients");
+        assert!(
+            count <= IngredientIndex::MAX_INDEX + 1 - index.as_u32(),
+            "too many ingredients"
+        );
         for ingredient in ingredients {
             let expected_index = ingredient.ingredient_index();
             if ingredient.requires_reset_for_new_revision() {
