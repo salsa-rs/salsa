@@ -240,7 +240,7 @@ macro_rules! setup_interned_struct {
             }
 
             impl< $($db_lt_arg)? > $zalsa::SalsaStructInDb for $Struct< $($db_lt_arg)? > {
-                type MemoIngredientMap = $zalsa::MemoIngredientSingletonIndex;
+                type MemoSlotLookup = $zalsa::SingleIngredientLookup<$zalsa_struct::Value<$Configuration>>;
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
@@ -261,11 +261,6 @@ macro_rules! setup_interned_struct {
                     } else {
                         $zalsa::None
                     }
-                }
-
-                #[inline]
-                fn memo_table(zalsa: &$zalsa::Zalsa, id: $zalsa::Id) -> $zalsa::MemoTableWithTypes<'_> {
-                    zalsa.memos::<$zalsa_struct::Value<$Configuration>>(id)
                 }
             }
 

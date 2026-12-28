@@ -9,7 +9,7 @@ use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Re
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
-use crate::zalsa::{MemoIngredientIndex, Zalsa, Zalsas};
+use crate::zalsa::{Zalsa, Zalsas};
 use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
@@ -43,7 +43,6 @@ where
         let zalsa = claim_guard.zalsa();
 
         let id = database_key_index.key_index();
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
 
         crate::tracing::info!("{:?}: executing query", database_key_index);
 
@@ -69,12 +68,7 @@ where
                 let _cancellation_guard =
                     DisableLocalCancellationGuard::new(claim_guard.zalsa_local());
 
-                self.execute_maybe_iterate(
-                    db,
-                    opt_old_memo,
-                    &mut claim_guard,
-                    memo_ingredient_index,
-                )
+                self.execute_maybe_iterate(db, opt_old_memo, &mut claim_guard)
             }
         };
 
@@ -108,7 +102,6 @@ where
                 zalsa.current_revision(),
                 completed_query.revisions,
             ),
-            memo_ingredient_index,
         );
 
         if claim_guard.complete() {
@@ -123,7 +116,6 @@ where
         db: &QueryDb<'db, C::DbView>,
         opt_old_memo: Option<&'db Memo<C>>,
         claim_guard: &mut ClaimGuard<'db>,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> (C::Output<'db>, CompletedQuery) {
         claim_guard.set_release_mode(ReleaseMode::Default);
 
@@ -164,8 +156,7 @@ where
             }
         }
 
-        let _poison_guard =
-            PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
+        let _poison_guard = PoisonProvisionalIfPanicking::new(self, zalsa, id);
 
         let active_query = claim_guard.zalsa_local().push_query(database_key_index);
         let (new_value, active_query) =
@@ -181,7 +172,6 @@ where
                 self.iterate(
                     db,
                     claim_guard,
-                    memo_ingredient_index,
                     iteration,
                     last_provisional_memo_opt,
                     (new_value, active_query),
@@ -203,7 +193,6 @@ where
         &'db self,
         db: &QueryDb<'db, C::DbView>,
         claim_guard: &mut ClaimGuard<'db>,
-        memo_ingredient_index: MemoIngredientIndex,
         mut iteration: IterationStamp,
         mut last_provisional_memo_opt: Option<&'db Memo<C>>,
         mut execution: (C::Output<'db>, ActiveQueryGuard<'db>),
@@ -257,14 +246,12 @@ where
                 // This is our first time around the loop; a provisional value must have been
                 // inserted into the memo table when the cycle was hit, so let's pull our
                 // initial provisional value from there.
-                let memo = self
-                    .get_memo_from_table_for(zalsa, id, memo_ingredient_index)
-                    .unwrap_or_else(|| {
-                        unreachable!(
-                            "{database_key_index:#?} is a cycle head, \
-                                        but no provisional memo found"
-                        )
-                    });
+                let memo = self.get_memo(zalsa, id).unwrap_or_else(|| {
+                    unreachable!(
+                        "{database_key_index:#?} is a cycle head, \
+                         but no provisional memo found"
+                    )
+                });
 
                 debug_assert!(memo.header.may_be_provisional());
                 memo
@@ -337,7 +324,6 @@ where
                 zalsa,
                 id,
                 Memo::new(Some(new_value), current_revision, completed_query.revisions),
-                memo_ingredient_index,
             );
 
             last_provisional_memo_opt = Some(new_memo);
@@ -550,21 +536,14 @@ struct PoisonProvisionalIfPanicking<'a, C: Configuration> {
     ingredient: &'a IngredientImpl<C>,
     zalsa: &'a Zalsa,
     id: Id,
-    memo_ingredient_index: MemoIngredientIndex,
 }
 
 impl<'a, C: Configuration> PoisonProvisionalIfPanicking<'a, C> {
-    fn new(
-        ingredient: &'a IngredientImpl<C>,
-        zalsa: &'a Zalsa,
-        id: Id,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> Self {
+    fn new(ingredient: &'a IngredientImpl<C>, zalsa: &'a Zalsa, id: Id) -> Self {
         Self {
             ingredient,
             zalsa,
             id,
-            memo_ingredient_index,
         }
     }
 }
@@ -578,8 +557,7 @@ impl<C: Configuration> Drop for PoisonProvisionalIfPanicking<'_, C> {
             );
 
             let memo = Memo::new(None, self.zalsa.current_revision(), revisions);
-            self.ingredient
-                .insert_memo(self.zalsa, self.id, memo, self.memo_ingredient_index);
+            self.ingredient.insert_memo(self.zalsa, self.id, memo);
         }
     }
 }

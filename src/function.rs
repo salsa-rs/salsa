@@ -14,12 +14,12 @@ use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
-use crate::memo_ingredient_indices::{IngredientIndices, NewMemoIngredientIndices};
-use crate::plumbing::{self, MemoIngredientMap};
+use crate::memo_ingredient_indices::{IngredientIndices, MemoSlotLookup};
+use crate::plumbing;
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
-use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa, ZalsaDatabase};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -258,7 +258,7 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 ///   It sets the value of the function imperatively, so that when later fetches occur, they'll return this value.
 /// * the `store` method, which can only be invoked with an `&mut` reference, and is to set input fields.
 // Put `eviction` first to avoid padding before highly aligned policies like SIEVE.
-// A memo hit reads the `OnceLock` state in `view_caster`, `index`, and `memo_ingredient_indices`.
+// A memo hit reads the `OnceLock` state in `view_caster`, `index`, and `memo_slot_lookup`.
 // With `sync_table` before `view_caster`, those reads fit on one cache line for
 // 64-byte-aligned ingredients on x86-64, even with a supertype's two-word memo index map.
 #[repr(C)]
@@ -281,12 +281,8 @@ pub struct IngredientImpl<C: Configuration> {
     /// Used to construct `DatabaseKeyIndex` values.
     index: IngredientIndex,
 
-    /// The index for the memo/sync tables
-    ///
-    /// This may be a [`crate::memo_ingredient_indices::MemoIngredientSingletonIndex`] or a
-    /// [`crate::memo_ingredient_indices::MemoIngredientIndices`], depending on whether the
-    /// tracked function's struct is a plain salsa struct or an enum `#[derive(Supertype)]`.
-    memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
+    /// Resolves this query's slot in its key's memo table.
+    memo_slot_lookup: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoSlotLookup,
 
     /// When `fetch` and friends execute, they return a reference to the
     /// value stored in the memo. Its lifetime is tied to the `&self`
@@ -302,10 +298,7 @@ pub struct IngredientImpl<C: Configuration> {
     deleted_entries: DeletedEntries<C>,
 }
 
-impl<C: Configuration> IngredientImpl<C>
-where
-    <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap: NewMemoIngredientIndices,
-{
+impl<C: Configuration> IngredientImpl<C> {
     /// Register a tracked function keyed directly by a Salsa struct.
     pub fn create_ingredients(
         zalsa: &mut Zalsa,
@@ -341,23 +334,18 @@ where
         capacity: usize,
         indices: IngredientIndices,
     ) -> Box<dyn Ingredient> {
-        let memos = NewMemoIngredientIndices::create(zalsa, indices, first_index);
+        let memos = MemoSlotLookup::new(zalsa, indices, first_index);
         Box::new(Self::new(first_index, memos, capacity))
     }
-}
 
-impl<C> IngredientImpl<C>
-where
-    C: Configuration,
-{
     fn new(
         index: IngredientIndex,
-        memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
+        memo_slot_lookup: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoSlotLookup,
         eviction_capacity: usize,
     ) -> Self {
         Self {
             index,
-            memo_ingredient_indices,
+            memo_slot_lookup,
             eviction: C::Eviction::new(eviction_capacity),
             deleted_entries: Default::default(),
             view_caster: OnceLock::new(),
@@ -410,14 +398,15 @@ where
         zalsa: &'db Zalsa,
         id: Id,
         mut memo: memo::Memo<C>,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<C> {
         if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
             tracked_struct_ids.shrink_to_fit();
         }
 
-        let memo_table = C::SalsaStruct::memo_table(zalsa, id);
-        let (memo, old_value) = memo_table.insert(memo_ingredient_index, Box::new(memo));
+        // The table and the queue that keeps displaced memos alive must belong
+        // to the same database. Only Salsa can implement the lookup.
+        let (table, index) = self.memo_slot_lookup.lookup(zalsa, id);
+        let (memo, old_value) = table.insert(index, Box::new(memo));
 
         if let Some(old_value) = old_value {
             // SAFETY: The table transfers ownership of the old boxed memo and
@@ -428,11 +417,6 @@ where
         // SAFETY: The table owns the memo until it is replaced. Clearing the displaced
         // memos in `self.deleted_entries` requires exclusive access to the ingredient.
         unsafe { memo.as_ref() }
-    }
-
-    #[inline]
-    fn memo_ingredient_index(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex {
-        self.memo_ingredient_indices.get_zalsa_id(zalsa, id)
     }
 
     /// # Safety
@@ -456,8 +440,7 @@ where
     }
 
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
-        let index = self.memo_ingredient_index(zalsa, input);
-        self.memo_slot(zalsa, input, index).get_erased()
+        self.memo_slot(zalsa, input).get_erased()
     }
 
     fn sync_table(&self) -> &SyncTable {
@@ -474,8 +457,7 @@ where
         zalsa: &'db Zalsa,
         input: Id,
     ) -> Option<ProvisionalStatus<'db>> {
-        let memo =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
+        let memo = self.get_memo(zalsa, input)?;
 
         if memo.value.is_none() && memo.header.may_be_provisional() {
             return Some(ProvisionalStatus::Poisoned {
@@ -557,9 +539,8 @@ where
         executor: DatabaseKeyIndex,
         output_key: crate::Id,
     ) {
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, output_key);
         let database_key_index = self.database_key_index(output_key);
-        let memo_slot = self.memo_slot(zalsa, output_key, memo_ingredient_index);
+        let memo_slot = self.memo_slot(zalsa, output_key);
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
@@ -583,7 +564,7 @@ where
             let (ingredient_index, memos) = table.ingredient_and_memos_mut(evict);
             Self::evict_value_from_memo_for(
                 memos,
-                self.memo_ingredient_indices.get(ingredient_index),
+                self.memo_slot_lookup.index_for_ingredient(ingredient_index),
             )
         });
 
@@ -627,10 +608,7 @@ where
 
         // We only serialize the query if there are any memos associated with it.
         for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
-            let memo_ingredient_index = self.memo_ingredient_indices.get(entry.ingredient_index());
-
-            let memo =
-                self.get_memo_from_table_for(zalsa, entry.key_index(), memo_ingredient_index);
+            let memo = self.get_memo(zalsa, entry.key_index());
 
             if memo.is_some_and(|memo| memo.should_serialize()) {
                 return true;
@@ -817,7 +795,8 @@ where
 mod persistence {
     use super::{Configuration, IngredientImpl, Memo};
     use crate::hash::{FxHashSet, FxIndexSet};
-    use crate::plumbing::{MemoIngredientMap, SalsaStructInDb};
+    use crate::memo_ingredient_indices::MemoSlotLookup;
+    use crate::salsa_struct::SalsaStructInDb;
     use crate::table::Table;
     use crate::zalsa::Zalsa;
     use crate::zalsa_local::persistence::PersistentQueryOrigin;
@@ -847,15 +826,7 @@ mod persistence {
 
             let count = <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa)
                 .filter(|entry| {
-                    let memo_ingredient_index = ingredient
-                        .memo_ingredient_indices
-                        .get(entry.ingredient_index());
-
-                    let memo = ingredient.get_memo_from_table_for(
-                        zalsa,
-                        entry.key_index(),
-                        memo_ingredient_index,
-                    );
+                    let memo = ingredient.get_memo(zalsa, entry.key_index());
 
                     memo.is_some_and(|memo| memo.should_serialize())
                 })
@@ -867,15 +838,7 @@ mod persistence {
             let mut flattened_edges = FxIndexSet::default();
 
             for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
-                let memo_ingredient_index = ingredient
-                    .memo_ingredient_indices
-                    .get(entry.ingredient_index());
-
-                let memo = ingredient.get_memo_from_table_for(
-                    zalsa,
-                    entry.key_index(),
-                    memo_ingredient_index,
-                );
+                let memo = ingredient.get_memo(zalsa, entry.key_index());
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
@@ -1019,12 +982,13 @@ mod persistence {
 
                 let id = Id::from_bits(id.parse::<u64>().map_err(de::Error::custom)?);
 
-                let memo_ingredient_index =
-                    ingredient.memo_ingredient_indices.get(ingredient_index);
+                let memo_ingredient_index = ingredient
+                    .memo_slot_lookup
+                    .index_for_ingredient(ingredient_index);
 
                 // SAFETY: Deserialization holds exclusive database access. The slot was restored
                 // before its memos, but its saved revision may differ from the current runtime.
-                let memo_table = unsafe { table.dyn_memos_unchecked(id) };
+                let (_, memo_table) = unsafe { table.dyn_memos_unchecked(id) };
 
                 let (_, previous) = memo_table.insert(memo_ingredient_index, Box::new(memo));
                 if let Some(previous) = previous {

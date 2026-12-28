@@ -52,7 +52,7 @@ where
         let zalsa = db.zalsa();
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
-        let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
+        let slot = self.memo_slot(zalsa, id);
 
         if let Some(result) = self.fetch_hot(zalsa, id, &slot) {
             return result;
@@ -235,7 +235,6 @@ where
                     zalsa,
                     id,
                     Memo::new(Some(initial_value), zalsa.current_revision(), revisions),
-                    slot.index(),
                 )
             }
         }

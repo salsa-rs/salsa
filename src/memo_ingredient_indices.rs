@@ -1,3 +1,7 @@
+use std::marker::PhantomData;
+
+use crate::table::Slot;
+use crate::table::memo::MemoTableWithTypes;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::{Id, IngredientIndex};
 
@@ -46,102 +50,96 @@ impl IngredientIndices {
     }
 }
 
-pub trait NewMemoIngredientIndices {
-    fn create(
-        zalsa: &mut Zalsa,
-        struct_indices: IngredientIndices,
-        ingredient: IngredientIndex,
-    ) -> Self;
+/// Resolves a query's memo slot in the database that owns the query.
+///
+/// This trait must stay private to Salsa. A key can select a lookup, but it
+/// must not be able to redirect a query to another database's memo table.
+pub trait MemoSlotLookup: Send + Sync {
+    fn new(zalsa: &mut Zalsa, keys: IngredientIndices, function: IngredientIndex) -> Self;
+
+    /// Returns this key's memo table and the query's index within it.
+    fn lookup<'db>(
+        &self,
+        zalsa: &'db Zalsa,
+        id: Id,
+    ) -> (MemoTableWithTypes<'db>, MemoIngredientIndex);
+
+    /// Returns the query's memo index when the owning ingredient is already known.
+    fn index_for_ingredient(&self, index: IngredientIndex) -> MemoIngredientIndex;
 }
 
-impl NewMemoIngredientIndices for MemoIngredientIndices {
-    fn create(
-        zalsa: &mut Zalsa,
-        struct_indices: IngredientIndices,
-        ingredient: IngredientIndex,
-    ) -> Self {
-        let Some(&last) = struct_indices.indices.last() else {
-            unreachable!("Attempting to construct struct memo mapping for non tracked function?")
+/// A concrete key has one slot type and a fixed memo index for this query.
+pub struct SingleIngredientLookup<T> {
+    index: MemoIngredientIndex,
+    marker: PhantomData<fn() -> T>,
+}
+
+impl<T: Slot> MemoSlotLookup for SingleIngredientLookup<T> {
+    fn new(zalsa: &mut Zalsa, indices: IngredientIndices, function: IngredientIndex) -> Self {
+        let &[key] = &*indices.indices else {
+            panic!("a concrete key must have exactly one ingredient")
         };
 
-        let mut indices = Vec::new();
-        indices.resize(
-            (last.as_u32() as usize) + 1,
-            MemoIngredientIndex::from_usize((u32::MAX - 1) as usize),
-        );
-
-        for &struct_ingredient in &struct_indices.indices {
-            let memo_ingredient_index =
-                zalsa.next_memo_ingredient_index(struct_ingredient, ingredient);
-            indices[struct_ingredient.as_u32() as usize] = memo_ingredient_index;
+        Self {
+            index: zalsa.next_memo_ingredient_index(key, function),
+            marker: PhantomData,
         }
+    }
 
-        MemoIngredientIndices {
-            indices: indices.into_boxed_slice(),
-        }
+    #[inline]
+    fn lookup<'db>(
+        &self,
+        zalsa: &'db Zalsa,
+        id: Id,
+    ) -> (MemoTableWithTypes<'db>, MemoIngredientIndex) {
+        (zalsa.memos::<T>(id), self.index)
+    }
+
+    #[inline]
+    fn index_for_ingredient(&self, _: IngredientIndex) -> MemoIngredientIndex {
+        self.index
     }
 }
 
-/// This type is to [`MemoIngredientIndex`] what [`IngredientIndices`] is to [`IngredientIndex`]:
-/// since enums can contain different ingredient indices, they can also have different memo indices,
-/// so we need to keep track of them.
+/// A supertype's concrete variants can store the same query at different memo indices.
 ///
-/// This acts a map from [`IngredientIndex`] to [`MemoIngredientIndex`] but implemented
-/// via a slice for fast lookups, trading memory for speed. With these changes, lookups are `O(1)`
-/// instead of `O(n)`.
-///
-/// A database tends to have few ingredients (i), less function ingredients and even less
-/// function ingredients targeting `#[derive(Supertype)]` enums (e).
-/// While this is bounded as `O(i * e)` memory usage, the average case is significantly smaller: a
-/// function ingredient targeting enums only stores a slice whose length corresponds to the largest
-/// ingredient index's _value_. For example, if we have the ingredient indices `[2, 6, 17]`, then we
-/// will allocate a slice whose length is `17 + 1`.
-///
-/// Assuming a heavy example scenario of 1000 ingredients (500 of which are function ingredients, 100
-/// of which are enum targeting functions) this would come out to a maximum possibly memory usage of
-/// 4bytes * 1000 * 100 ~= 0.38MB which is negligible.
-pub struct MemoIngredientIndices {
+/// Index by the owning ingredient for constant-time lookup. The slice only
+/// extends to the largest ingredient index among the variants.
+pub struct MultiIngredientLookup {
     indices: Box<[MemoIngredientIndex]>,
 }
 
-impl MemoIngredientMap for MemoIngredientIndices {
-    #[inline(always)]
-    fn get_zalsa_id(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex {
-        self.get(zalsa.ingredient_index(id))
-    }
-    #[inline(always)]
-    fn get(&self, index: IngredientIndex) -> MemoIngredientIndex {
-        self.indices[index.as_u32() as usize]
-    }
-}
-
-#[derive(Debug)]
-pub struct MemoIngredientSingletonIndex(MemoIngredientIndex);
-
-impl MemoIngredientMap for MemoIngredientSingletonIndex {
-    #[inline(always)]
-    fn get_zalsa_id(&self, _: &Zalsa, _: Id) -> MemoIngredientIndex {
-        self.0
-    }
-    #[inline(always)]
-    fn get(&self, _: IngredientIndex) -> MemoIngredientIndex {
-        self.0
-    }
-}
-
-impl NewMemoIngredientIndices for MemoIngredientSingletonIndex {
-    #[inline]
-    fn create(zalsa: &mut Zalsa, indices: IngredientIndices, ingredient: IngredientIndex) -> Self {
-        let &[struct_ingredient] = &*indices.indices else {
-            unreachable!("Attempting to construct struct memo mapping from enum?")
+impl MemoSlotLookup for MultiIngredientLookup {
+    fn new(zalsa: &mut Zalsa, indices: IngredientIndices, function: IngredientIndex) -> Self {
+        let Some(&last) = indices.indices.last() else {
+            panic!("a supertype must have at least one ingredient")
         };
 
-        let memo_ingredient_index = zalsa.next_memo_ingredient_index(struct_ingredient, ingredient);
-        Self(memo_ingredient_index)
-    }
-}
+        let mut slots = vec![
+            MemoIngredientIndex::from_usize((u32::MAX - 1) as usize);
+            last.as_u32() as usize + 1
+        ];
+        for key in indices.iter() {
+            slots[key.as_u32() as usize] = zalsa.next_memo_ingredient_index(key, function);
+        }
 
-pub trait MemoIngredientMap: Send + Sync {
-    fn get_zalsa_id(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex;
-    fn get(&self, index: IngredientIndex) -> MemoIngredientIndex;
+        Self {
+            indices: slots.into_boxed_slice(),
+        }
+    }
+
+    #[inline]
+    fn lookup<'db>(
+        &self,
+        zalsa: &'db Zalsa,
+        id: Id,
+    ) -> (MemoTableWithTypes<'db>, MemoIngredientIndex) {
+        let (ingredient, memos) = zalsa.dyn_memos(id);
+        (memos, self.index_for_ingredient(ingredient))
+    }
+
+    #[inline]
+    fn index_for_ingredient(&self, index: IngredientIndex) -> MemoIngredientIndex {
+        self.indices[index.as_u32() as usize]
+    }
 }

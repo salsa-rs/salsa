@@ -6,8 +6,8 @@ use std::ptr::NonNull;
 use crate::cycle::{CycleHeads, empty_cycle_heads};
 use crate::function::{Configuration, IngredientImpl};
 use crate::key::DatabaseKeyIndex;
+use crate::memo_ingredient_indices::MemoSlotLookup;
 use crate::revision::AtomicRevision;
-use crate::salsa_struct::SalsaStructInDb;
 use crate::sync::atomic::Ordering;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
@@ -15,30 +15,19 @@ use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
 use crate::{Event, EventKind, Id, Revision};
 
 impl<C: Configuration> IngredientImpl<C> {
-    /// Loads the current memo for `key_index`. This does not hold any sort of
-    /// lock on the `memo_map` once it returns, so this memo could immediately
-    /// become outdated if other threads store into the `memo_map`.
-    pub(super) fn get_memo_from_table_for<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        id: Id,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> Option<&'db Memo<C>> {
-        self.memo_slot(zalsa, id, memo_ingredient_index).get()
+    /// The memo stays alive for this borrow, even if another thread replaces it.
+    #[inline]
+    pub(super) fn get_memo<'db>(&'db self, zalsa: &'db Zalsa, id: Id) -> Option<&'db Memo<C>> {
+        self.memo_slot(zalsa, id).get()
     }
 
     #[inline]
-    pub(super) fn memo_slot<'db>(
-        &self,
-        zalsa: &'db Zalsa,
-        id: Id,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> MemoSlot<'db> {
-        let memo_table = C::SalsaStruct::memo_table(zalsa, id);
+    pub(super) fn memo_slot<'db>(&self, zalsa: &'db Zalsa, id: Id) -> MemoSlot<'db> {
+        let (table, index) = self.memo_slot_lookup.lookup(zalsa, id);
 
-        // SAFETY: The table stores 'static memos (to support `Any`), but the memos remain valid
-        // for `'db` because dropping them is delayed until the end of the revision.
-        unsafe { MemoSlot::new(memo_table, memo_ingredient_index) }
+        // SAFETY: The lookup borrows this database's table. Replaced memos
+        // remain alive until the database can be borrowed exclusively.
+        unsafe { MemoSlot::new(table, index) }
     }
 
     /// Returns the cached memo for `input`, relying on the caller to prevent
@@ -55,9 +44,10 @@ impl<C: Configuration> IngredientImpl<C> {
     ) -> Option<ErasedMemo<'db>> {
         // SAFETY: The caller prevents database writes, keeping the slot and memo alive for `'db`.
         let memo_slot = unsafe {
+            let (ingredient, table) = zalsa.table().dyn_memos_unchecked(input);
             MemoSlot::new(
-                zalsa.table().dyn_memos_unchecked(input),
-                self.memo_ingredient_index(zalsa, input),
+                table,
+                self.memo_slot_lookup.index_for_ingredient(ingredient),
             )
         };
 
@@ -493,8 +483,7 @@ mod persistence {
 mod _memory_usage {
     use crate::cycle::CycleRecoveryStrategy;
     use crate::ingredient::Location;
-    use crate::plumbing::{self, IngredientIndices, MemoIngredientSingletonIndex, SalsaStructInDb};
-    use crate::table::memo::MemoTableWithTypes;
+    use crate::plumbing::{self, IngredientIndices, MultiIngredientLookup, SalsaStructInDb};
     use crate::zalsa::Zalsa;
     use crate::{Database, Id};
 
@@ -519,7 +508,7 @@ mod _memory_usage {
     struct DummyStruct;
 
     impl SalsaStructInDb for DummyStruct {
-        type MemoIngredientMap = MemoIngredientSingletonIndex;
+        type MemoSlotLookup = MultiIngredientLookup;
         const LEAF_TYPE_IDS: &'static [TypeId] = &[];
 
         fn lookup_ingredient_index(_: &Zalsa) -> IngredientIndices {
@@ -527,10 +516,6 @@ mod _memory_usage {
         }
 
         fn cast(_: Id, _: TypeId) -> Option<Self> {
-            unimplemented!()
-        }
-
-        fn memo_table(_: &Zalsa, _: Id) -> MemoTableWithTypes<'_> {
             unimplemented!()
         }
 

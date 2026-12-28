@@ -346,15 +346,15 @@ impl Zalsa {
 
     /// Borrow the concrete slot's memo table in this database's current revision.
     #[inline]
-    pub fn memos<T: Slot>(&self, id: Id) -> MemoTableWithTypes<'_> {
+    pub(crate) fn memos<T: Slot>(&self, id: Id) -> MemoTableWithTypes<'_> {
         // SAFETY: The table and revision come from the same runtime. Advancing
         // the revision requires exclusive access to `self`.
         unsafe { self.table().memos::<T>(id, self.current_revision()) }
     }
 
-    /// Borrow a supertype's memo table using the concrete type stored in the page.
+    /// Return the owning ingredient and memo table for a supertype key.
     #[inline]
-    pub fn dyn_memos(&self, id: Id) -> MemoTableWithTypes<'_> {
+    pub(crate) fn dyn_memos(&self, id: Id) -> (IngredientIndex, MemoTableWithTypes<'_>) {
         // SAFETY: The table and revision come from the same runtime. Advancing
         // the revision requires exclusive access to `self`.
         unsafe { self.table().dyn_memos(id, self.current_revision()) }
