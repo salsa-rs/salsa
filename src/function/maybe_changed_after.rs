@@ -1,6 +1,6 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::attach::AttachedDb;
+use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
@@ -89,10 +89,10 @@ where
         id: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let attached = AttachedDb::new(db);
-        let zalsa = attached.zalsa();
+        let db = QueryDb::new(db);
+        let zalsa = db.zalsa();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
-        attached.zalsas().unwind_if_revision_cancelled();
+        db.zalsas().unwind_if_revision_cancelled();
 
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
@@ -125,7 +125,7 @@ where
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
-                &attached,
+                &db,
                 self.database_key_index(id),
                 revision,
                 &memo_slot,
@@ -137,7 +137,7 @@ where
 
     fn maybe_changed_after_cold(
         &self,
-        attached: &AttachedDb<'_, C::DbView>,
+        db: &QueryDb<'_, C::DbView>,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
         memo_slot: &MemoSlot<'_>,
@@ -153,13 +153,13 @@ where
 
         fn inner<'db>(
             sync_table: &'db SyncTable,
-            attached: &AttachedDb<'db, dyn Database>,
+            db: &QueryDb<'db, dyn Database>,
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
-            let zalsas = attached.zalsas();
+            let zalsas = db.zalsas();
             let claim_guard = match sync_table.try_claim(
                 zalsas,
                 database_key_index.key_index(),
@@ -194,7 +194,7 @@ where
             );
 
             if old_header.verify_memo(
-                attached,
+                db,
                 &claim_guard,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
@@ -222,7 +222,7 @@ where
 
         match inner(
             &self.sync_table,
-            &attached.as_dyn_database(),
+            &db.as_dyn_database(),
             memo_slot,
             database_key_index,
             revision,
@@ -240,7 +240,7 @@ where
                     return Some(VerifyResult::changed());
                 }
 
-                let memo = self.execute(attached, claim_guard, Some(old_memo))?;
+                let memo = self.execute(db, claim_guard, Some(old_memo))?;
                 let changed_at = memo.header.revisions.changed_at;
 
                 // Always assume that a provisional value has changed.
@@ -292,12 +292,12 @@ impl MemoHeader {
     /// Returns whether this memo is still valid in the current revision.
     pub(super) fn verify_memo(
         &self,
-        attached: &AttachedDb<'_, dyn Database>,
+        db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
-        let zalsa = attached.zalsa();
+        let zalsa = db.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         let can_shallow_update = self.shallow_verify_memo(
@@ -309,7 +309,7 @@ impl MemoHeader {
         );
         if can_shallow_update.yes()
             && self.validate_may_be_provisional(
-                attached.zalsas(),
+                db.zalsas(),
                 database_key_index,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -319,7 +319,7 @@ impl MemoHeader {
             true
         } else {
             self.deep_verify_memo(
-                attached,
+                db,
                 claim_guard,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
@@ -453,12 +453,12 @@ impl MemoHeader {
     /// outputs have changed.
     fn deep_verify_memo(
         &self,
-        attached: &AttachedDb<'_, dyn Database>,
+        db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
-        let zalsa = attached.zalsa();
+        let zalsa = db.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         match self.origin() {
@@ -499,13 +499,8 @@ impl MemoHeader {
 
                 let verified_at = self.verified_at.load();
 
-                let result = deep_verify_edges(
-                    attached,
-                    &self.revisions,
-                    verified_at,
-                    edges,
-                    database_key_index,
-                );
+                let result =
+                    deep_verify_edges(db, &self.revisions, verified_at, edges, database_key_index);
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -566,7 +561,7 @@ fn maybe_changed_after_cold_cycle(
 }
 
 fn deep_verify_edges(
-    attached: &AttachedDb<'_, dyn Database>,
+    db: &QueryDb<'_, dyn Database>,
     #[allow(unused)] old_revisions: &QueryRevisions,
     old_verified_at: Revision,
     edges: QueryEdges<'_>,
@@ -585,7 +580,7 @@ fn deep_verify_edges(
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
-                let input_result = dependency_index.maybe_changed_after(attached, old_verified_at);
+                let input_result = dependency_index.maybe_changed_after(db, old_verified_at);
 
                 match input_result {
                     VerifyResult::Changed => {
@@ -617,7 +612,7 @@ fn deep_verify_edges(
                 // by this function cannot be read until this function is marked green,
                 // so even if we mark them as valid here, the function will re-execute
                 // and overwrite the contents.
-                dependency_index.mark_validated_output(attached.zalsa(), database_key_index);
+                dependency_index.mark_validated_output(db.zalsa(), database_key_index);
             }
         }
     }

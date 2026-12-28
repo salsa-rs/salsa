@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::attach::AttachedDb;
+use crate::attach::QueryDb;
 use crate::function::VerifyResult;
 use crate::zalsa::{IngredientIndex, Zalsa};
 use crate::{Database, Id};
@@ -36,17 +36,17 @@ impl DatabaseKeyIndex {
 
     pub(crate) fn maybe_changed_after(
         &self,
-        attached: &AttachedDb<'_, dyn Database>,
+        db: &QueryDb<'_, dyn Database>,
         last_verified_at: crate::Revision,
     ) -> VerifyResult {
-        let zalsa = attached.zalsa();
+        let zalsa = db.zalsa();
         let ingredient = zalsa.lookup_ingredient(self.ingredient_index());
         // SAFETY: The database pointer and the storage used for the lookup
         // come from the same handle.
         unsafe {
             ingredient.maybe_changed_after(
                 zalsa,
-                attached.db().into(),
+                db.view().into(),
                 self.key_index(),
                 last_verified_at,
             )

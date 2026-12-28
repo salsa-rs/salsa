@@ -1,4 +1,4 @@
-use crate::attach::AttachedDb;
+use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
@@ -11,18 +11,15 @@ use crate::{Cancelled, DatabaseKeyIndex, Id};
 
 /// Fetch the memo for `id` in the database that supplied the query view.
 #[inline]
-pub fn fetch<'db, C: Configuration>(
-    attached: &AttachedDb<'db, C::DbView>,
-    id: Id,
-) -> &'db C::Output<'db> {
-    ingredient::<C>(attached).fetch(attached, id)
+pub fn fetch<'db, C: Configuration>(db: &QueryDb<'db, C::DbView>, id: Id) -> &'db C::Output<'db> {
+    ingredient::<C>(db).fetch(db, id)
 }
 
 #[inline]
 pub(super) fn ingredient<'db, C: Configuration>(
-    attached: &AttachedDb<'db, C::DbView>,
+    db: &QueryDb<'db, C::DbView>,
 ) -> &'db IngredientImpl<C> {
-    C::ingredient_for(attached.zalsa()).get_or_init(attached.db())
+    C::ingredient_for(db.zalsa()).get_or_init(db.view())
 }
 
 impl<C> IngredientImpl<C>
@@ -32,17 +29,17 @@ where
     #[inline]
     pub(super) fn fetch<'db>(
         &'db self,
-        attached: &AttachedDb<'db, C::DbView>,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
     ) -> &'db C::Output<'db> {
-        let zalsas = attached.zalsas();
+        let zalsas = db.zalsas();
         zalsas.unwind_if_revision_cancelled();
 
         #[cfg(feature = "detailed-trace")]
         let _span =
             crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
-        let (memo, memo_value) = self.refresh_memo(attached, id);
+        let (memo, memo_value) = self.refresh_memo(db, id);
 
         self.eviction.record_use(id);
 
@@ -56,10 +53,10 @@ where
     #[inline(always)]
     pub(super) fn refresh_memo<'db>(
         &'db self,
-        attached: &AttachedDb<'db, C::DbView>,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
     ) -> (&'db Memo<C>, &'db C::Output<'db>) {
-        let zalsa = attached.zalsa();
+        let zalsa = db.zalsa();
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
         let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
@@ -67,9 +64,9 @@ where
         if let Some(result) = self.fetch_hot(zalsa, id, &slot) {
             return result;
         }
-        // Pass a copy so the compiler can defer spilling the attachment
+        // Pass a copy so the compiler can defer spilling the `QueryDb`
         // to the stack until we know the cache missed.
-        let memo = self.refresh_memo_cold(attached.copy(), id, &slot);
+        let memo = self.refresh_memo_cold(db.copy(), id, &slot);
         (
             memo,
             memo.value().expect("a refreshed memo must have a value"),
@@ -79,17 +76,17 @@ where
     #[cold]
     fn refresh_memo_cold<'db>(
         &'db self,
-        attached: AttachedDb<'db, C::DbView>,
+        db: QueryDb<'db, C::DbView>,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
         loop {
-            if let Some(memo) = self.fetch_cold(&attached, id, slot) {
+            if let Some(memo) = self.fetch_cold(&db, id, slot) {
                 return memo;
             }
 
             // A different thread may have finished the query while we waited.
-            if let Some((memo, _)) = self.fetch_hot(attached.zalsa(), id, slot) {
+            if let Some((memo, _)) = self.fetch_hot(db.zalsa(), id, slot) {
                 return memo;
             }
         }
@@ -117,11 +114,11 @@ where
 
     fn fetch_cold<'db>(
         &'db self,
-        attached: &AttachedDb<'db, C::DbView>,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> Option<&'db Memo<C>> {
-        let zalsas = attached.zalsas();
+        let zalsas = db.zalsas();
         let database_key_index = self.database_key_index(id);
         // Try to claim this query: if someone else has claimed it already, go back and start again.
         let claim_guard = match self.sync_table.try_claim(zalsas, id, Reentrancy::Allow) {
@@ -131,7 +128,7 @@ where
                 return None;
             }
             ClaimResult::Cycle { .. } => {
-                return Some(self.fetch_cold_cycle(attached, id, database_key_index, slot));
+                return Some(self.fetch_cold_cycle(db, id, database_key_index, slot));
             }
         };
 
@@ -141,7 +138,7 @@ where
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
             && old_memo.header.verify_memo(
-                &attached.as_dyn_database(),
+                &db.as_dyn_database(),
                 &claim_guard,
                 C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]
@@ -151,19 +148,19 @@ where
             return Some(old_memo);
         }
 
-        self.execute(attached, claim_guard, opt_old_memo)
+        self.execute(db, claim_guard, opt_old_memo)
     }
 
     #[cold]
     #[inline(never)]
     fn fetch_cold_cycle<'db>(
         &'db self,
-        attached: &AttachedDb<'db, C::DbView>,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
         database_key_index: DatabaseKeyIndex,
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
-        let (zalsa, zalsa_local) = attached.zalsas().into_tuple();
+        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
         // no provisional value; create/insert/return initial provisional value
         match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
@@ -227,7 +224,7 @@ where
                     active_query.report_previous_result_read(&previous.header.revisions);
                 }
                 let initial_value = C::cycle_initial(
-                    attached.db(),
+                    db.view(),
                     id,
                     last_provisional_memo.and_then(Memo::value),
                     C::id_to_input(zalsa, id),

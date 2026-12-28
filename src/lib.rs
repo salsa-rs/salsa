@@ -345,7 +345,7 @@ pub mod plumbing {
     pub use crate::SalsaValue;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::attach::{AttachedDb, attach, attach_query, with_attached_database};
+    pub use crate::attach::{QueryDb, attach, attach_query, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
     pub use crate::database::{Database, DatabaseDownCaster, DatabaseView, current_revision};
     pub use crate::durability::Durability;

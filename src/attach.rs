@@ -147,24 +147,24 @@ where
 }
 
 /// A database view and the storage borrowed from the same handle.
-pub struct AttachedDb<'db, Db: ?Sized> {
-    db: &'db Db,
+pub struct QueryDb<'db, Db: ?Sized> {
+    view: &'db Db,
     zalsas: Zalsas<'db>,
 }
 
-impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
+impl<'db, Db: ?Sized + Database> QueryDb<'db, Db> {
     /// Borrow the view and storage without changing the thread's current attachment.
     #[inline]
-    pub(crate) fn new(db: &'db Db) -> Self {
+    pub(crate) fn new(view: &'db Db) -> Self {
         Self {
-            db,
-            zalsas: db.zalsas(),
+            view,
+            zalsas: view.zalsas(),
         }
     }
 
     #[inline]
-    pub(crate) fn db(&self) -> &'db Db {
-        self.db
+    pub(crate) fn view(&self) -> &'db Db {
+        self.view
     }
 
     #[inline]
@@ -179,14 +179,14 @@ impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
 
     /// Upcast the view for code shared across query types.
     #[inline]
-    pub(crate) fn as_dyn_database(&self) -> AttachedDb<'db, dyn Database> {
-        AttachedDb {
-            db: self.db.as_dyn_database(),
+    pub(crate) fn as_dyn_database(&self) -> QueryDb<'db, dyn Database> {
+        QueryDb {
+            view: self.view.as_dyn_database(),
             zalsas: self.zalsas,
         }
     }
 
-    // Implementing Clone would let callers return an AttachedDb from attach_query.
+    // Implementing Clone would let callers return a QueryDb from attach_query.
     #[inline]
     pub(crate) fn copy(&self) -> Self {
         Self { ..*self }
@@ -197,11 +197,11 @@ impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
 #[inline]
 pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    op: impl FnOnce(&AttachedDb<'db, Db>) -> R,
+    op: impl FnOnce(&QueryDb<'db, Db>) -> R,
 ) -> R {
-    let attached = AttachedDb::new(db);
-    let _guard = ATTACHED.with(|a| a.attach(db, attached.zalsas().local()));
-    op(&attached)
+    let query_db = QueryDb::new(db);
+    let _guard = ATTACHED.with(|a| a.attach(db, query_db.zalsas().local()));
+    op(&query_db)
 }
 
 /// Attach the database to the current thread and execute `op`.
