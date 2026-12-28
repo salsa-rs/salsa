@@ -93,7 +93,7 @@ macro_rules! setup_interned_struct {
         ]
     ) => {
         $(#[$attr])*
-        #[derive(Copy, Clone, PartialEq, Eq, Hash)]
+        #[derive(Copy, Clone, PartialEq, Eq, Hash, ::salsa::SalsaValue)]
         $vis struct $Struct< $($db_lt_arg)? >(
             $Id,
             std::marker::PhantomData<fn() -> &$interior_lt ()>
@@ -289,9 +289,6 @@ macro_rules! setup_interned_struct {
                     }
                 }
             }
-
-
-            unsafe impl< $($db_lt_arg)? > $zalsa::SalsaValue for $Struct< $($db_lt_arg)? > {}
 
             impl<$db_lt> $Struct< $($db_lt_arg)? >  {
                 pub fn $new_fn<$Db, $($indexed_ty: $zalsa::Lookup<$field_ty> + ::std::hash::Hash,)*>(db: &$db_lt $Db,  $($field_id: $indexed_ty),*) -> Self
