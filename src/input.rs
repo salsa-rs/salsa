@@ -128,22 +128,19 @@ pub struct IngredientImpl<C: Configuration> {
 }
 
 #[inline]
-pub fn ingredient<C: Configuration>(zalsa: &Zalsa) -> &IngredientImpl<C> {
-    C::cache().get(zalsa)
-}
-
-#[inline]
 pub fn new_input<C: Configuration>(
     zalsas: Zalsas<'_>,
     fields: C::Fields,
     revisions: C::Revisions,
     durabilities: C::Durabilities,
 ) -> C::Struct {
-    ingredient::<C>(zalsas.zalsa()).new_input(zalsas, fields, revisions, durabilities)
+    C::cache()
+        .get(zalsas.zalsa())
+        .new_input(zalsas, fields, revisions, durabilities)
 }
 
 impl<C: Configuration> IngredientImpl<C> {
-    pub fn new(index: IngredientIndex) -> Self {
+    fn new(index: IngredientIndex) -> Self {
         Self {
             ingredient_index: index,
             singleton: Default::default(),
@@ -160,7 +157,7 @@ impl<C: Configuration> IngredientImpl<C> {
         table.get_raw(id)
     }
 
-    pub fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 

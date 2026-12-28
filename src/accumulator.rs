@@ -10,9 +10,9 @@ use accumulated::{Accumulated, AnyAccumulated};
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::{Ingredient, Jar};
-use crate::plumbing::ZalsaLocal;
+use crate::ingredient_cache::IngredientCache;
 use crate::table::memo::MemoTableTypes;
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{Database, DatabaseKeyIndex, Id, Revision};
 
@@ -62,26 +62,27 @@ pub struct IngredientImpl<A: Accumulator> {
 
 impl<A: Accumulator> IngredientImpl<A> {
     /// Find the accumulator ingredient for `A` in the database, if any.
-    pub fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
+    pub(crate) fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
         let index = zalsa.lookup_jar_by_type::<JarImpl<A>>();
         let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
         Some(ingredient)
     }
 
-    pub fn new(index: IngredientIndex) -> Self {
+    pub(crate) fn new(index: IngredientIndex) -> Self {
         Self {
             index,
             phantom: PhantomData,
         }
     }
 
-    pub fn push(&self, zalsa_local: &ZalsaLocal, value: A) {
-        if let Err(()) = zalsa_local.accumulate(self.index, value) {
+    pub fn push(zalsas: Zalsas<'_>, cache: &IngredientCache<Self, JarImpl<A>>, value: A) {
+        let ingredient = cache.get(zalsas.zalsa());
+        if let Err(()) = zalsas.local().accumulate(ingredient.index, value) {
             panic!("cannot accumulate values outside of an active tracked function");
         }
     }
 
-    pub fn index(&self) -> IngredientIndex {
+    pub(crate) fn index(&self) -> IngredientIndex {
         self.index
     }
 }

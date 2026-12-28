@@ -12,7 +12,6 @@ macro_rules! setup_accumulator_impl {
             $zalsa:ident,
             $zalsa_struct:ident,
             $CACHE:ident,
-            $ingredient:ident,
         ]
     ) => {
         #[allow(clippy::all)]
@@ -30,14 +29,10 @@ macro_rules! setup_accumulator_impl {
                 $zalsa::ErasedJar::erase::<$Struct>()
             }
 
-            fn $ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<$Struct> {
-                static $CACHE: $zalsa::IngredientCache<
-                    $zalsa_struct::IngredientImpl<$Struct>,
-                    $zalsa_struct::JarImpl<$Struct>,
-                > = $zalsa::IngredientCache::new();
-
-                $CACHE.get(zalsa)
-            }
+            static $CACHE: $zalsa::IngredientCache<
+                $zalsa_struct::IngredientImpl<$Struct>,
+                $zalsa_struct::JarImpl<$Struct>,
+            > = $zalsa::IngredientCache::new();
 
             impl $zalsa::Accumulator for $Struct {
                 const DEBUG_NAME: &'static str = stringify!($Struct);
@@ -46,8 +41,7 @@ macro_rules! setup_accumulator_impl {
                 where
                     Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas().into_tuple();
-                    $ingredient(zalsa).push(zalsa_local, self);
+                    $zalsa_struct::IngredientImpl::push(db.zalsas(), &$CACHE, self);
                 }
             }
         };

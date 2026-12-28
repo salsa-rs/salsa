@@ -399,7 +399,7 @@ impl ZalsaLocal {
     }
 
     #[inline]
-    pub fn should_trigger_local_cancellation(&self) -> bool {
+    pub(crate) fn should_trigger_local_cancellation(&self) -> bool {
         self.cancelled.should_trigger_local_cancellation()
     }
 

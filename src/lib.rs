@@ -403,7 +403,7 @@ pub mod plumbing {
         pub use crate::input::setter::SetterImpl;
         pub use crate::input::singleton::{NotSingleton, Singleton};
         pub use crate::input::{
-            Configuration, HasBuilder, IngredientImpl, JarImpl, Value, ingredient, new_input,
+            Configuration, HasBuilder, IngredientImpl, JarImpl, Value, new_input,
         };
     }
 

@@ -115,7 +115,7 @@ impl From<Revision> for AtomicRevision {
 }
 
 impl AtomicRevision {
-    pub const fn start() -> Self {
+    pub(crate) const fn start() -> Self {
         Self {
             data: AtomicUsize::new(START),
         }
@@ -128,7 +128,7 @@ impl AtomicRevision {
     }
 
     #[inline]
-    pub fn load(&self) -> Revision {
+    pub(crate) fn load(&self) -> Revision {
         Revision {
             // SAFETY: We know that the value is non-zero because we only ever store `START` which 1, or a
             // Revision which is guaranteed to be non-zero.

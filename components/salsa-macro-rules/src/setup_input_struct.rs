@@ -161,7 +161,7 @@ macro_rules! setup_input_struct {
 
             impl $Configuration {
                 pub fn ingredient(db: &dyn $zalsa::Database) -> &$zalsa_struct::IngredientImpl<Self> {
-                    $zalsa_struct::ingredient::<Self>(db.zalsa())
+                    $CACHE.get(db.zalsa())
                 }
             }
 
@@ -198,8 +198,7 @@ macro_rules! setup_input_struct {
                 fn entries(
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                    let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
-                    $zalsa_struct::ingredient::<$Configuration>(zalsa).entries(zalsa).map(|entry| entry.key())
+                    $CACHE.get(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 
                 #[inline]
@@ -295,7 +294,7 @@ macro_rules! setup_input_struct {
                         $Db: ?Sized + salsa::Database,
                     {
                         let zalsa = db.zalsa();
-                        $zalsa_struct::ingredient::<$Configuration>(zalsa).get_singleton_input(zalsa)
+                        $CACHE.get(zalsa).get_singleton_input(zalsa)
                     }
 
                     #[track_caller]
@@ -317,7 +316,7 @@ macro_rules! setup_input_struct {
                 {
                     $zalsa::with_attached_database(|db| {
                         let zalsa = db.zalsa();
-                        let fields = $zalsa_struct::ingredient::<$Configuration>(zalsa).leak_fields(zalsa, this);
+                        let fields = $CACHE.get(zalsa).leak_fields(zalsa, this);
                         let mut f = f.debug_struct(stringify!($Struct));
                         let f = f.field("[salsa id]", &$zalsa::AsId::as_id(&this));
                         $(

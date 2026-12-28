@@ -394,7 +394,7 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    pub fn new(ingredient_index: IngredientIndex) -> Self {
+    pub(crate) fn new(ingredient_index: IngredientIndex) -> Self {
         let shards = new_shards();
         let shift = usize::BITS - shards.len().trailing_zeros();
 
@@ -896,7 +896,7 @@ where
 
     /// Returns the database key index for an interned value with the given id.
     #[inline]
-    pub fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
