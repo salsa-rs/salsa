@@ -4,7 +4,7 @@ use std::mem::ManuallyDrop;
 use std::panic::RefUnwindSafe;
 
 use crate::sync::{Arc, Condvar, Mutex};
-use crate::zalsa::{ErasedJar, HasJar, Zalsa, ZalsaDatabase, ZalsaMut};
+use crate::zalsa::{HasJar, Jar, Zalsa, ZalsaDatabase, ZalsaMut};
 use crate::zalsa_local::{self, ZalsaLocal};
 use crate::{Database, Event, EventKind};
 
@@ -49,7 +49,7 @@ impl<Db: Database> StorageHandle<Db> {
 
     fn with_jars(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
-        jars: Vec<ErasedJar>,
+        jars: Vec<Jar>,
     ) -> Self {
         Self {
             zalsa_impl: Arc::new(Zalsa::new(event_callback, jars)),
@@ -252,7 +252,7 @@ impl<Db: Database> Storage<Db> {
 ///
 /// This type can be created with the [`Storage::builder`] function.
 pub struct StorageBuilder<Db> {
-    jars: Vec<ErasedJar>,
+    jars: Vec<Jar>,
     event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
     _db: PhantomData<Db>,
 }
@@ -283,7 +283,7 @@ impl<Db: Database> StorageBuilder<Db> {
     ///
     /// Manual ingredient registration is necessary when the `inventory` feature is disabled.
     pub fn ingredient<I: HasJar>(mut self) -> Self {
-        self.jars.push(ErasedJar::erase::<I>());
+        self.jars.push(I::JAR);
         self
     }
 

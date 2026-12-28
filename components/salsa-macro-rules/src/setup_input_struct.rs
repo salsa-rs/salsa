@@ -85,19 +85,13 @@ macro_rules! setup_input_struct {
             use $zalsa::input as $zalsa_struct;
 
             type $Configuration = $Struct;
-            static $CACHE: $zalsa::IngredientCache<
-                $zalsa_struct::IngredientImpl<$Configuration>,
-                $zalsa_struct::JarImpl<$Configuration>,
-            > = $zalsa::IngredientCache::new();
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> = $zalsa::IngredientCache::new();
 
             impl $zalsa::HasJar for $Struct {
-                type Jar = $zalsa_struct::JarImpl<$Configuration>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Configuration>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$Struct>()
-            }
+            $zalsa::register_jar! { <$Struct as $zalsa::HasJar>::JAR }
 
             impl $zalsa_struct::Configuration for $Configuration {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
@@ -119,10 +113,7 @@ macro_rules! setup_input_struct {
                 type Durabilities = [$zalsa::Durability; $N];
 
                 #[inline]
-                fn cache() -> &'static $zalsa::IngredientCache<
-                    $zalsa_struct::IngredientImpl<Self>,
-                    $zalsa_struct::JarImpl<Self>,
-                > {
+                fn cache() -> &'static $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<Self>> {
                     &$CACHE
                 }
 
@@ -192,7 +183,7 @@ macro_rules! setup_input_struct {
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                    aux.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>().into()
+                    aux.lookup_jar_by_type::<Self>().into()
                 }
 
                 fn entries(

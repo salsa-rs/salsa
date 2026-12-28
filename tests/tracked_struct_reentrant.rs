@@ -6,7 +6,7 @@
 // `new_revisions` so we can exercise the allocator independently of macro hygiene.
 extern crate alloc;
 extern crate self as std;
-use alloc::{boxed::Box, vec::Vec};
+use alloc::vec::Vec;
 use core::{convert, fmt, hash, marker, result};
 
 pub mod array {

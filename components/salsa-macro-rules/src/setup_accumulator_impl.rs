@@ -21,18 +21,13 @@ macro_rules! setup_accumulator_impl {
             use salsa::plumbing::accumulator as $zalsa_struct;
 
             impl $zalsa::HasJar for $Struct {
-                type Jar = $zalsa_struct::JarImpl<$Struct>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Struct>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$Struct>()
-            }
+            $zalsa::register_jar! { <$Struct as $zalsa::HasJar>::JAR }
 
-            static $CACHE: $zalsa::IngredientCache<
-                $zalsa_struct::IngredientImpl<$Struct>,
-                $zalsa_struct::JarImpl<$Struct>,
-            > = $zalsa::IngredientCache::new();
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Struct>> =
+                $zalsa::IngredientCache::new();
 
             impl $zalsa::Accumulator for $Struct {
                 const DEBUG_NAME: &'static str = stringify!($Struct);

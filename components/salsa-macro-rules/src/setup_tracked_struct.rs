@@ -131,13 +131,10 @@ macro_rules! setup_tracked_struct {
             let _ = _assert_fields_are_salsa_values;
 
             impl<$db_lt> $zalsa::HasJar for $Struct<$db_lt> {
-                type Jar = $zalsa_struct::JarImpl<$Configuration>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Configuration>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$Struct<'static>>()
-            }
+            $zalsa::register_jar! { <$Struct<'static> as $zalsa::HasJar>::JAR }
 
             // SAFETY: The generated assertions above prove every field can be
             // retained after erasing the database lifetime. The ingredient lookup
@@ -244,10 +241,7 @@ macro_rules! setup_tracked_struct {
                 }
 
                 fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<
-                        $zalsa_struct::IngredientImpl<$Configuration>,
-                        $zalsa_struct::JarImpl<$Configuration>,
-                    > = $zalsa::IngredientCache::new();
+                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> = $zalsa::IngredientCache::new();
 
                     CACHE.get(zalsa)
                 }
@@ -272,13 +266,12 @@ macro_rules! setup_tracked_struct {
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct<'static>>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                    aux.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>().into()
+                    aux.lookup_jar_by_type::<Self>().into()
                 }
 
                 fn entries(
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                    let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
                     <$Configuration>::ingredient_(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 

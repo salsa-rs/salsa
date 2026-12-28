@@ -17,15 +17,7 @@ pub trait SalsaStructInDb: Sized {
     /// enabling transitive overlap detection.
     const LEAF_TYPE_IDS: &'static [TypeId];
 
-    /// Lookup or create ingredient indices.
-    ///
-    /// Note that this method does *not* create the ingredients themselves, this is handled by
-    /// [`crate::zalsa::JarEntry::get_or_create`]. This method only creates
-    /// or looks up the indices corresponding to the ingredients.
-    ///
-    /// While implementors of this trait may call [`crate::zalsa::JarEntry::get_or_create`]
-    /// to create the ingredient, they aren't required to. For example, supertypes recursively
-    /// call [`crate::zalsa::JarEntry::get_or_create`] for their variants and combine them.
+    /// Return the registered ingredient indices for this struct or its supertype variants.
     fn lookup_ingredient_index(zalsa: &Zalsa) -> IngredientIndices;
 
     /// Returns the IDs of any instances of this struct in the database.

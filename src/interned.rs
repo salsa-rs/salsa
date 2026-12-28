@@ -17,12 +17,12 @@ use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId};
 use crate::ingredient::Ingredient;
-use crate::plumbing::{self, Jar, ZalsaLocal};
+use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::AtomicRevision;
 use crate::sync::{Arc, Mutex, max_parallelism};
 use crate::table::Slot;
 use crate::table::memo::{MemoTable, MemoTableTypes};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
 
@@ -95,10 +95,6 @@ pub unsafe trait Configuration: Sized + 'static {
 
 pub trait InternedData: Sized + Eq + Hash + Clone + Sync + Send {}
 impl<T: Eq + Hash + Clone + Sync + Send> InternedData for T {}
-
-pub struct JarImpl<C: Configuration> {
-    phantom: PhantomData<C>,
-}
 
 /// The interned ingredient hashes values of type `C::Fields` to produce an `Id`.
 ///
@@ -347,27 +343,6 @@ where
     }
 }
 
-impl<C: Configuration> Default for JarImpl<C> {
-    fn default() -> Self {
-        Self {
-            phantom: PhantomData,
-        }
-    }
-}
-
-impl<C: Configuration> Jar for JarImpl<C> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        vec![Box::new(IngredientImpl::<C>::new(first_index)) as _]
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<C::Struct<'static>>()
-    }
-}
-
 /// Intern `key` using the ingredient and local state of the same database handle.
 #[inline]
 pub fn intern<'db, C: Configuration, Key>(zalsas: Zalsas<'db>, key: Key) -> C::Struct<'db>
@@ -394,6 +369,12 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+        })
+    }
+
     pub(crate) fn new(ingredient_index: IngredientIndex) -> Self {
         let shards = new_shards();
         let shift = usize::BITS - shards.len().trailing_zeros();
@@ -1171,6 +1152,10 @@ where
 
     fn debug_name(&self) -> &'static str {
         C::DEBUG_NAME
+    }
+
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<C::Struct<'static>>())
     }
 
     fn jar_kind(&self) -> JarKind {
@@ -2034,15 +2019,14 @@ mod tests {
         }
 
         impl HasJar for Name {
-            type Jar = JarImpl<Self>;
-            const KIND: JarKind = JarKind::Struct;
+            const JAR: Jar = IngredientImpl::<Self>::jar();
         }
 
         // Keep the same ingredient layout as the other unit tests.
-        crate::zalsa::register_jar! { crate::zalsa::ErasedJar::erase::<Name>() }
+        crate::zalsa::register_jar! { Name::JAR }
 
         fn names(db: &Zalsa) -> &IngredientImpl<Name> {
-            db.lookup_ingredient(db.lookup_jar_by_type::<JarImpl<Name>>())
+            db.lookup_ingredient(db.lookup_jar_by_type::<Name>())
                 .assert_type()
         }
 

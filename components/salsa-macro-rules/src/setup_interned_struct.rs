@@ -108,13 +108,10 @@ macro_rules! setup_interned_struct {
             type $Configuration = $StructWithStatic;
 
             impl<$($db_lt_arg)?> $zalsa::HasJar for $Struct<$($db_lt_arg)?> {
-                type Jar = $zalsa_struct::JarImpl<$Configuration>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Configuration>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$StructWithStatic>()
-            }
+            $zalsa::register_jar! { <$StructWithStatic as $zalsa::HasJar>::JAR }
 
             #[allow(unused_lifetimes)]
             fn _assert_fields_are_salsa_values<$db_lt>() {
@@ -208,10 +205,7 @@ macro_rules! setup_interned_struct {
 
             impl $Configuration {
                 pub fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<
-                        $zalsa_struct::IngredientImpl<$Configuration>,
-                        $zalsa_struct::JarImpl<$Configuration>,
-                    > = $zalsa::IngredientCache::new();
+                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> = $zalsa::IngredientCache::new();
 
                     CACHE.get(zalsa)
                 }
@@ -244,13 +238,12 @@ macro_rules! setup_interned_struct {
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                    aux.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>().into()
+                    aux.lookup_jar_by_type::<Self>().into()
                 }
 
                 fn entries(
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                    let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
                     <$Configuration>::ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 

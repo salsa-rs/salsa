@@ -42,6 +42,8 @@ where
     }
 }
 
+impl<C: Configuration> crate::ingredient::FieldIngredient for FieldIngredientImpl<C> {}
+
 impl<C> Ingredient for FieldIngredientImpl<C>
 where
     C: Configuration,
