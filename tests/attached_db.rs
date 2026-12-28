@@ -30,8 +30,14 @@ fn sum(_db: &dyn salsa::Database, key: Key, extra: u32) -> Value {
 #[test]
 fn attaches_for_key_interning_and_result_conversion() {
     let db = salsa::DatabaseImpl::default();
-    for _ in 0..2 {
-        assert_eq!(sum(&db, Key(1), 2), Value(3));
-        assert!(salsa::with_attached_database(|_| ()).is_none());
-    }
+
+    // On a cache miss, `Key::hash` and `Value::clone` check that the database
+    // is attached before and after the query body runs.
+    assert_eq!(sum(&db, Key(1), 2), Value(3));
+    assert!(salsa::with_attached_database(|_| ()).is_none());
+
+    // A cache hit skips the query body, but Salsa must still attach the database
+    // while looking up the key and cloning the cached result.
+    assert_eq!(sum(&db, Key(1), 2), Value(3));
+    assert!(salsa::with_attached_database(|_| ()).is_none());
 }
