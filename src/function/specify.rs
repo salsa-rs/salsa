@@ -1,7 +1,7 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::active_query::CompletedQuery;
-use crate::attach::QueryDb;
+use crate::attach::AttachedDb;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
 use crate::function::{Configuration, IngredientImpl};
@@ -22,9 +22,9 @@ where
     where
         C::Input<'db>: TrackedStructInDb,
     {
-        let query = QueryDb::new(db);
-        let zalsas = query.zalsas();
-        let ingredient = super::fetch::ingredient::<C>(&query);
+        let attached = AttachedDb::new(db);
+        let zalsas = attached.zalsas();
+        let ingredient = super::fetch::ingredient::<C>(&attached);
         let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // `specify` only works if the key is a tracked struct created in the current query.

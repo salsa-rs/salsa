@@ -145,12 +145,13 @@ where
 }
 
 /// A database view and the storage borrowed from the same handle.
-pub struct QueryDb<'db, Db: ?Sized> {
+pub struct AttachedDb<'db, Db: ?Sized> {
     db: &'db Db,
     zalsas: Zalsas<'db>,
 }
 
-impl<'db, Db: ?Sized + Database> QueryDb<'db, Db> {
+impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
+    /// Borrow the view and storage without changing the thread's current attachment.
     #[inline]
     pub(crate) fn new(db: &'db Db) -> Self {
         Self {
@@ -174,11 +175,11 @@ impl<'db, Db: ?Sized + Database> QueryDb<'db, Db> {
 #[inline]
 pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    op: impl FnOnce(&QueryDb<'db, Db>) -> R,
+    op: impl FnOnce(&AttachedDb<'db, Db>) -> R,
 ) -> R {
-    let query = QueryDb::new(db);
-    let _guard = ATTACHED.with(|a| a.attach(db, query.zalsas().local()));
-    op(&query)
+    let attached = AttachedDb::new(db);
+    let _guard = ATTACHED.with(|a| a.attach(db, attached.zalsas().local()));
+    op(&attached)
 }
 
 /// Attach the database to the current thread and execute `op`.

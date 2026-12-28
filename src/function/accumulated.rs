@@ -1,6 +1,6 @@
 use crate::accumulator::accumulated_map::{AccumulatedMap, InputAccumulatedValues};
 use crate::accumulator::{self};
-use crate::attach::QueryDb;
+use crate::attach::AttachedDb;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
 use crate::zalsa::ZalsaDatabase;
@@ -17,9 +17,9 @@ where
     where
         A: accumulator::Accumulator,
     {
-        let query = QueryDb::new(db);
-        let zalsas = query.zalsas();
-        let ingredient = super::fetch::ingredient::<C>(&query);
+        let attached = AttachedDb::new(db);
+        let zalsas = attached.zalsas();
+        let ingredient = super::fetch::ingredient::<C>(&attached);
         let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // NOTE: We don't have a precise way to track accumulated values at present,

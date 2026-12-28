@@ -1,4 +1,4 @@
-use crate::attach::QueryDb;
+use crate::attach::AttachedDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
@@ -12,18 +12,18 @@ use crate::{Cancelled, DatabaseKeyIndex, Id};
 /// Fetch the memo for `id` in the database that supplied the query view.
 #[inline]
 pub fn fetch<'db, C: Configuration>(
-    query: &QueryDb<'db, C::DbView>,
+    attached: &AttachedDb<'db, C::DbView>,
     id: Id,
 ) -> &'db C::Output<'db> {
-    let ingredient = ingredient::<C>(query);
-    ingredient.fetch(query.db(), query.zalsas(), id)
+    let ingredient = ingredient::<C>(attached);
+    ingredient.fetch(attached.db(), attached.zalsas(), id)
 }
 
 #[inline]
 pub(super) fn ingredient<'db, C: Configuration>(
-    query: &QueryDb<'db, C::DbView>,
+    attached: &AttachedDb<'db, C::DbView>,
 ) -> &'db IngredientImpl<C> {
-    C::ingredient_for(query.zalsas().zalsa()).get_or_init(query.db())
+    C::ingredient_for(attached.zalsas().zalsa()).get_or_init(attached.db())
 }
 
 impl<C> IngredientImpl<C>

@@ -384,16 +384,16 @@ macro_rules! setup_tracked_fn {
                     $db: &$db_lt dyn $Db,
                     $($input_id: $input_ty,)*
                 ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-                    $zalsa::attach_query($db, |query| {
+                    $zalsa::attach_query($db, |attached| {
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
                                 let inputs = ($($input_id),*);
-                                $zalsa::interned::intern_id::<$Configuration, _>(query.zalsas(), inputs)
+                                $zalsa::interned::intern_id::<$Configuration, _>(attached.zalsas(), inputs)
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
                         };
-                        let result = $zalsa::function::fetch::<$Configuration>(query, key);
+                        let result = $zalsa::function::fetch::<$Configuration>(attached, key);
                         $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
                     })
                 }
