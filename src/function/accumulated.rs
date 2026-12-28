@@ -3,7 +3,6 @@ use crate::accumulator::{self};
 use crate::attach::AttachedDb;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
-use crate::zalsa::ZalsaDatabase;
 use crate::zalsa_local::QueryOriginRef;
 use crate::{DatabaseKeyIndex, Id};
 
@@ -18,9 +17,8 @@ where
         A: accumulator::Accumulator,
     {
         let attached = AttachedDb::new(db);
-        let zalsas = attached.zalsas();
         let ingredient = super::fetch::ingredient::<C>(&attached);
-        let (zalsa, zalsa_local) = zalsas.into_tuple();
+        let (zalsa, zalsa_local) = attached.zalsas().into_tuple();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
         // so we report any read of them as an untracked read.
@@ -41,7 +39,7 @@ where
         let mut output = vec![];
 
         // First ensure the result is up to date
-        ingredient.fetch(db, zalsas, key);
+        ingredient.fetch(&attached, key);
 
         let db_key = ingredient.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
@@ -115,7 +113,7 @@ where
         db: &'db C::DbView,
         key: Id,
     ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (memo, _) = self.refresh_memo(db, db.zalsas(), key);
+        let (memo, _) = self.refresh_memo(&AttachedDb::new(db), key);
         (
             memo.header.revisions.accumulated(),
             memo.header.revisions.accumulated_inputs.load(),

@@ -1,5 +1,6 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
+use crate::attach::AttachedDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
 use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
@@ -9,7 +10,7 @@ use crate::table::memo::MemoSlot;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
-use crate::zalsa::{Zalsa, ZalsaDatabase, Zalsas};
+use crate::zalsa::{Zalsa, Zalsas};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
 use crate::{Cancelled, Id, Revision};
 
@@ -89,10 +90,10 @@ where
         id: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let zalsas = db.zalsas();
-        let zalsa = zalsas.zalsa();
+        let attached = AttachedDb::new(db);
+        let zalsa = attached.zalsa();
         let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
-        zalsas.unwind_if_revision_cancelled();
+        attached.zalsas().unwind_if_revision_cancelled();
 
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
@@ -125,8 +126,7 @@ where
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
-                zalsas,
-                db,
+                &attached,
                 self.database_key_index(id),
                 revision,
                 &memo_slot,
@@ -138,8 +138,7 @@ where
 
     fn maybe_changed_after_cold(
         &self,
-        zalsas: Zalsas<'_>,
-        db: &C::DbView,
+        attached: &AttachedDb<'_, C::DbView>,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
         memo_slot: &MemoSlot<'_>,
@@ -224,8 +223,8 @@ where
 
         match inner(
             &self.sync_table,
-            zalsas,
-            db.into(),
+            attached.zalsas(),
+            attached.db().into(),
             memo_slot,
             database_key_index,
             revision,
@@ -243,7 +242,7 @@ where
                     return Some(VerifyResult::changed());
                 }
 
-                let memo = self.execute(db, claim_guard, Some(old_memo))?;
+                let memo = self.execute(attached, claim_guard, Some(old_memo))?;
                 let changed_at = memo.header.revisions.changed_at;
 
                 // Always assume that a provisional value has changed.

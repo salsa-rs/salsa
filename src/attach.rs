@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, zalsa::Zalsas, zalsa_local::ZalsaLocal};
+use crate::Database;
+use crate::zalsa::{Zalsa, Zalsas};
+use crate::zalsa_local::ZalsaLocal;
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -166,8 +168,19 @@ impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
     }
 
     #[inline]
+    pub(crate) fn zalsa(&self) -> &'db Zalsa {
+        self.zalsas.zalsa()
+    }
+
+    #[inline]
     pub fn zalsas(&self) -> Zalsas<'db> {
         self.zalsas
+    }
+
+    // Implementing Clone would let callers return an AttachedDb from attach_query.
+    #[inline]
+    pub(crate) fn copy(&self) -> Self {
+        Self { ..*self }
     }
 }
 
