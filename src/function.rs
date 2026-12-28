@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::database::{DatabaseDownCaster, DatabaseView, RawDatabase};
 use crate::function::delete::DeletedEntries;
@@ -39,7 +40,8 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
-pub use interned_arguments::{InternedArguments, InternedArgumentsConfiguration};
+pub use fetch::fetch;
+pub use interned_arguments::InternedArguments;
 
 pub type Memo<C> = memo::Memo<C>;
 
@@ -51,6 +53,8 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
+///
+/// `ingredient_for` must resolve this query's ingredient in the supplied storage.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
@@ -76,6 +80,10 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>
+    where
+        Self: Sized;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to
@@ -357,24 +365,25 @@ where
         }
     }
 
-    /// Initialize the view for the database that owns this ingredient.
+    /// Look up the function ingredient and initialize its database view on first use.
     #[inline]
-    pub fn get_or_init(&self, db: &C::DbView) -> &Self {
-        if self.view_caster.get().is_none() {
-            self.init_view_caster(db);
+    fn from_db<'db>(db: &QueryDb<'db, C::DbView>) -> &'db Self {
+        let ingredient = C::ingredient_for(db.zalsa());
+        if ingredient.view_caster.get().is_none() {
+            ingredient.init_view_caster(db.copy());
         }
-        self
+        ingredient
     }
 
     #[cold]
-    fn init_view_caster(&self, db: &C::DbView) {
+    fn init_view_caster(&self, db: QueryDb<'_, C::DbView>) {
         self.view_caster.get_or_init(|| {
             let owner = db.zalsa().lookup_ingredient(self.index);
             assert!(
                 std::ptr::addr_eq(owner, self),
                 "ingredient belongs to another database"
             );
-            DatabaseView::downcaster(db)
+            DatabaseView::downcaster(db.view())
         });
     }
 
@@ -554,7 +563,7 @@ where
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         _zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,

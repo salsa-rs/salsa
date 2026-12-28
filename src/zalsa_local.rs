@@ -27,7 +27,7 @@ use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::table::{PageIndex, Slot, Table};
 use crate::tracked_struct::{Identity, IdentityMap};
-use crate::zalsa::{IngredientIndex, Zalsa};
+use crate::zalsa::{IngredientIndex, Zalsas};
 use crate::{Cancelled, Id, Revision};
 
 /// State that is specific to a single execution thread.
@@ -105,42 +105,45 @@ impl ZalsaLocal {
             .for_each(|(ingredient, page)| table.record_unfilled_page(ingredient, page));
     }
 
-    /// Allocate a new id in `table` for the given ingredient
-    /// storing `value`. Remembers the most recent page from this
-    /// thread and attempts to reuse it.
+    /// Allocate a slot using this handle's cached page for `ingredient`.
+    /// The page index belongs to the table paired with this local state.
+    ///
+    /// Run user code before calling this method. The slot initializer must
+    /// not reenter allocation while the page is being written.
     pub(crate) fn allocate<'db, T: Slot>(
-        &self,
-        zalsa: &'db Zalsa,
+        zalsas: Zalsas<'db>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
+        let (zalsa, local) = zalsas.into_tuple();
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
         // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
+        let most_recent_pages = unsafe { &mut *local.most_recent_pages.get() };
 
         // Fast-path, we already have an unfilled page available.
         if let Some(&page) = most_recent_pages.get(&ingredient) {
             let page_ref = zalsa.table().page::<T>(page);
 
-            // SAFETY: `ZalsaLocal` is `!Sync`, and we only insert a page into `most_recent_pages`
-            // if it was allocated by our thread, so we are the unique writer.
+            // SAFETY: This handle exclusively owns the cached page for writing.
+            // `Zalsas` resolves it in the same table, and the slot initializer
+            // only assembles a value from prepared fields and the assigned id.
             match unsafe { page_ref.allocate(page, value) } {
                 Ok((id, value)) => return (id, value),
                 Err(v) => value = v,
             }
         }
 
-        self.allocate_cold(zalsa, ingredient, value)
+        Self::allocate_cold(zalsas, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn allocate_cold<'db, T: Slot>(
-        &self,
-        zalsa: &'db Zalsa,
+    fn allocate_cold<'db, T: Slot>(
+        zalsas: Zalsas<'db>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
+        let (zalsa, local) = zalsas.into_tuple();
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
@@ -150,7 +153,7 @@ impl ZalsaLocal {
 
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
         // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
+        let most_recent_pages = unsafe { &mut *local.most_recent_pages.get() };
 
         // Find the most recent page, pushing a page if needed
         let mut page = *most_recent_pages.entry(ingredient).or_insert_with(|| {
@@ -163,8 +166,9 @@ impl ZalsaLocal {
             // Try to allocate an entry on that page
             let page_ref = zalsa.table().page::<T>(page);
 
-            // SAFETY: `ZalsaLocal` is `!Sync`, and we only insert a page into `most_recent_pages`
-            // if it was allocated by our thread, so we are the unique writer.
+            // SAFETY: This handle exclusively owns the cached page for writing.
+            // `Zalsas` resolves it in the same table, and the slot initializer
+            // only assembles a value from prepared fields and the assigned id.
             match unsafe { page_ref.allocate(page, value) } {
                 // If successful, return
                 Ok((id, value)) => return (id, value),

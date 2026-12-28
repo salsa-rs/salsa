@@ -1,6 +1,7 @@
 use indexmap::map::Entry;
 
 use crate::active_query::CompletedQuery;
+use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::function::memo::{Memo, MemoHeader};
 use crate::function::sync::ReleaseMode;
@@ -8,7 +9,7 @@ use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Re
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
+use crate::zalsa::{MemoIngredientIndex, Zalsa, Zalsas};
 use crate::zalsa_local::{ActiveQueryGuard, QueryEdge, QueryEdgeKind, QueryRevisions};
 use crate::{Cancelled, Cycle, tracing};
 use crate::{DatabaseKeyIndex, Event, EventKind, Id};
@@ -17,14 +18,14 @@ impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    /// Executes the query function for the given `active_query`. Creates and stores
-    /// a new memo with the result, backdated if possible. Once this completes,
-    /// the query will have been popped off the active query stack.
+    /// Executes the claimed query and stores a new memo with the result,
+    /// backdated if possible. Once this completes, the query will have been
+    /// popped off the active query stack.
     ///
     /// # Parameters
     ///
-    /// * `db`, the database.
-    /// * `active_query`, the active stack frame for the query to execute.
+    /// * `db`, the database view and its storage.
+    /// * `claim_guard`, the claim on the query to execute.
     /// * `opt_old_memo`, the older memo, if any existed. Used for backdating.
     ///
     /// # Returns
@@ -34,7 +35,7 @@ where
     #[inline(never)]
     pub(super) fn execute<'db>(
         &'db self,
-        db: &'db C::DbView,
+        db: &QueryDb<'db, C::DbView>,
         mut claim_guard: ClaimGuard<'db>,
         opt_old_memo: Option<&'db Memo<C>>,
     ) -> Option<&'db Memo<C>> {
@@ -56,7 +57,6 @@ where
             CycleRecoveryStrategy::Panic => {
                 let (new_value, active_query) = Self::execute_query(
                     db,
-                    zalsa,
                     claim_guard.zalsa_local().push_query(database_key_index),
                     opt_old_memo.map(|memo| &memo.header),
                 );
@@ -120,7 +120,7 @@ where
 
     fn execute_maybe_iterate<'db>(
         &'db self,
-        db: &'db C::DbView,
+        db: &QueryDb<'db, C::DbView>,
         opt_old_memo: Option<&'db Memo<C>>,
         claim_guard: &mut ClaimGuard<'db>,
         memo_ingredient_index: MemoIngredientIndex,
@@ -168,12 +168,8 @@ where
             PoisonProvisionalIfPanicking::new(self, zalsa, id, memo_ingredient_index);
 
         let active_query = claim_guard.zalsa_local().push_query(database_key_index);
-        let (new_value, active_query) = Self::execute_query(
-            db,
-            zalsa,
-            active_query,
-            opt_old_memo.map(|memo| &memo.header),
-        );
+        let (new_value, active_query) =
+            Self::execute_query(db, active_query, opt_old_memo.map(|memo| &memo.header));
 
         // Most queries finish their first iteration without cycle heads. Pop directly
         // to avoid copying `CompletedQuery` into and out of `try_complete_query`'s result.
@@ -205,7 +201,7 @@ where
     #[cold]
     fn iterate<'db>(
         &'db self,
-        db: &'db C::DbView,
+        db: &QueryDb<'db, C::DbView>,
         claim_guard: &mut ClaimGuard<'db>,
         memo_ingredient_index: MemoIngredientIndex,
         mut iteration: IterationStamp,
@@ -220,7 +216,7 @@ where
         loop {
             let (mut new_value, active_query) = execution;
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
-                match try_complete_query(zalsa, active_query, claim_guard, iteration) {
+                match try_complete_query(active_query, claim_guard, iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
                         break (new_value, completed_query);
                     }
@@ -233,7 +229,8 @@ where
                         // for all cycle participants. This ensures that the results don't depend on the query call order, see
                         // https://github.com/salsa-rs/salsa/pull/798#issuecomment-2812855285.
                         if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
-                            new_value = C::cycle_initial(db, id, None, C::id_to_input(zalsa, id));
+                            new_value =
+                                C::cycle_initial(db.view(), id, None, C::id_to_input(zalsa, id));
                         }
 
                         let completed_query = complete_cycle_participant(
@@ -288,7 +285,7 @@ where
             // For Fixpoint, ask the recovery function what value to use and check convergence.
             let value_converged = if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate {
                 // Use the fallback value instead of the computed value.
-                new_value = C::cycle_initial(db, id, None, C::id_to_input(zalsa, id));
+                new_value = C::cycle_initial(db.view(), id, None, C::id_to_input(zalsa, id));
                 true
             } else {
                 let cycle = Cycle {
@@ -304,7 +301,7 @@ where
                 // We are in a cycle that hasn't converged; ask the user's
                 // cycle-recovery function what to do (it may return the same value or a different one):
                 new_value = C::recover_from_cycle(
-                    db,
+                    db.view(),
                     &cycle,
                     last_provisional_value,
                     new_value,
@@ -349,17 +346,17 @@ where
             // The next iteration may recreate tracked structs that were stale this time.
             // Seed their IDs so that we can reuse them or remove them on convergence.
             active_query.seed_tracked_struct_ids(&completed_query.stale_tracked_structs);
-            execution = Self::execute_query(db, zalsa, active_query, Some(&new_memo.header));
+            execution = Self::execute_query(db, active_query, Some(&new_memo.header));
         }
     }
 
     #[inline]
     fn execute_query<'db>(
-        db: &'db C::DbView,
-        zalsa: &'db Zalsa,
+        db: &QueryDb<'db, C::DbView>,
         active_query: ActiveQueryGuard<'db>,
         opt_old_header: Option<&MemoHeader>,
     ) -> (C::Output<'db>, ActiveQueryGuard<'db>) {
+        let zalsa = db.zalsa();
         if let Some(old_header) = opt_old_header {
             old_header.seed_active_query(zalsa, &active_query);
         }
@@ -367,7 +364,7 @@ where
         // Query was not previously executed, or value is potentially
         // stale, or value is absent. Let's execute!
         let new_value = C::execute(
-            db,
+            db.view(),
             C::id_to_input(zalsa, active_query.database_key_index.key_index()),
         );
 
@@ -444,7 +441,6 @@ impl MemoHeader {
 }
 
 fn try_complete_query<'db>(
-    zalsa: &Zalsa,
     mut active_query: ActiveQueryGuard<'db>,
     claim_guard: &mut ClaimGuard<'db>,
     iteration: IterationStamp,
@@ -466,15 +462,11 @@ fn try_complete_query<'db>(
         return QueryExecutionOutcome::Completed(active_query.pop(iteration));
     }
 
+    let zalsa = claim_guard.zalsa();
     let (max_iteration, depends_on_self) =
         collect_all_cycle_heads(zalsa, &mut cycle_heads, database_key_index, iteration);
 
-    let outer_cycle = outer_cycle(
-        zalsa,
-        claim_guard.zalsa_local(),
-        &cycle_heads,
-        database_key_index,
-    );
+    let outer_cycle = outer_cycle(claim_guard.zalsas(), &cycle_heads, database_key_index);
 
     // Did the new result we got depend on our own provisional value, in a cycle?
     // If not, return because this query is not a cycle head.
@@ -596,11 +588,11 @@ impl<C: Configuration> Drop for PoisonProvisionalIfPanicking<'_, C> {
 ///
 /// That is, any query that's currently blocked on the result computed by this query (claiming it results in a cycle).
 fn outer_cycle(
-    zalsa: &Zalsa,
-    zalsa_local: &ZalsaLocal,
+    zalsas: Zalsas<'_>,
     cycle_heads: &CycleHeads,
     current_key: DatabaseKeyIndex,
 ) -> Option<DatabaseKeyIndex> {
+    let (zalsa, zalsa_local) = zalsas.into_tuple();
     // First, look for the outer most cycle head on the same thread.
     // Using the outer most over the inner most should reduce the need
     // for transitive transfers.

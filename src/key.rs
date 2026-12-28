@@ -1,8 +1,9 @@
 use std::fmt;
 
-use crate::Id;
+use crate::attach::QueryDb;
 use crate::function::VerifyResult;
 use crate::zalsa::{IngredientIndex, Zalsa};
+use crate::{Database, Id};
 
 // ANCHOR: DatabaseKeyIndex
 /// An integer that uniquely identifies a particular query instance within the
@@ -35,24 +36,31 @@ impl DatabaseKeyIndex {
 
     pub(crate) fn maybe_changed_after(
         &self,
-        db: crate::database::RawDatabase<'_>,
-        zalsa: &Zalsa,
+        db: &QueryDb<'_, dyn Database>,
         last_verified_at: crate::Revision,
     ) -> VerifyResult {
-        // SAFETY: The `db` belongs to the ingredient
+        let zalsa = db.zalsa();
+        let ingredient = zalsa.lookup_ingredient(self.ingredient_index());
+        // SAFETY: The database pointer and the storage used for the lookup
+        // come from the same handle.
         unsafe {
-            // here, `db` has to be either the correct type already, or a subtype (as far as trait
-            // hierarchy is concerned)
-            zalsa
-                .lookup_ingredient(self.ingredient_index())
-                .maybe_changed_after(zalsa, db, self.key_index(), last_verified_at)
+            ingredient.maybe_changed_after(
+                zalsa,
+                db.view().into(),
+                self.key_index(),
+                last_verified_at,
+            )
         }
     }
 
     pub(crate) fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        zalsa
-            .lookup_ingredient(self.ingredient_index())
-            .remove_stale_output(zalsa, executor, self.key_index())
+        // SAFETY: Query cleanup calls this for a stale output, and this
+        // lookup resolves the output ingredient in that same storage.
+        unsafe {
+            zalsa
+                .lookup_ingredient(self.ingredient_index())
+                .remove_stale_output(zalsa, executor, self.key_index())
+        }
     }
 
     pub(crate) fn mark_validated_output(
