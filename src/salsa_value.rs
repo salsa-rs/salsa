@@ -17,6 +17,13 @@ use crate::sync::Arc;
 /// those storage boundaries; types carrying the database lifetime must
 /// implement this trait.
 ///
+/// `Sized` prevents a trait object from inheriting `SalsaValue` automatically.
+/// Consider a subtrait `Sink<'db>` with `fn save(&self, text: &'db str)`.
+/// If Salsa could store an `Arc<dyn Sink<'static>>` and return it as an
+/// `Arc<dyn Sink<'db> + 'db>`, a caller could pass a short-lived string to
+/// `save`. The vtable would still call the original implementation, which
+/// could keep the string as an `&'static str`.
+///
 /// # Safety
 ///
 /// Implementing this trait asserts that the type is effectively `'static`
@@ -33,7 +40,7 @@ use crate::sync::Arc;
     message = "`{Self}` doesn't implement `SalsaValue`",
     note = "add `#[derive(salsa::SalsaValue)]` to `{Self}`"
 )]
-pub unsafe trait SalsaValue {}
+pub unsafe trait SalsaValue: Sized {}
 
 /// Selects an explicit [`SalsaValue`] implementation or an unchanged `'static` value.
 #[doc(hidden)]
@@ -50,7 +57,7 @@ pub mod helper {
 
     pub struct Dispatch<T: ?Sized>(PhantomData<T>);
 
-    impl<T: ?Sized + SalsaValue> Dispatch<T> {
+    impl<T: SalsaValue> Dispatch<T> {
         pub fn assert_salsa_value() {}
     }
 
@@ -93,7 +100,7 @@ pub mod helper {
     /// pub struct Bad<'db>(pub Borrow<'db>);
     /// # fn main() {}
     /// ```
-    pub const fn assert_salsa_value<T: ?Sized + SalsaValue>() {}
+    pub const fn assert_salsa_value<T: SalsaValue>() {}
 }
 
 macro_rules! salsa_values {
@@ -146,11 +153,6 @@ salsa_values! {
 #[cfg(feature = "compact_str")]
 salsa_values!(compact_str::CompactString);
 
-// SAFETY: Values of these types contain no database-lifetime references.
-unsafe impl SalsaValue for str {}
-unsafe impl SalsaValue for Path {}
-unsafe impl<T: SalsaValue> SalsaValue for [T] {}
-
 // SAFETY: A genuinely `'static` reference remains valid across revisions.
 unsafe impl<T: ?Sized> SalsaValue for &'static T {}
 
@@ -176,14 +178,22 @@ default_salsa_value!(thin_vec::ThinVec<T>);
 default_salsa_value!(std::ops::Range<T>);
 default_salsa_value!(std::ops::RangeInclusive<T>);
 
-// SAFETY: The owned pointee is a `SalsaValue`.
-unsafe impl<T: ?Sized + SalsaValue> SalsaValue for Box<T> {}
-unsafe impl<T: ?Sized + SalsaValue> SalsaValue for Arc<T> {}
-unsafe impl<T: ?Sized + SalsaValue> SalsaValue for Rc<T> {}
+macro_rules! pointer_salsa_value {
+    ($($ptr:ident)::+) => {
+        // SAFETY: The pointer owns a Salsa value or a slice of Salsa values.
+        unsafe impl<T: SalsaValue> SalsaValue for $($ptr)::+<T> {}
+        unsafe impl<T: SalsaValue> SalsaValue for $($ptr)::+<[T]> {}
+
+        salsa_values!($($ptr)::+<str>, $($ptr)::+<Path>);
+    };
+}
+
+pointer_salsa_value!(Box);
+pointer_salsa_value!(Arc);
+pointer_salsa_value!(Rc);
 
 #[cfg(feature = "triomphe")]
-// SAFETY: The owned pointee is a `SalsaValue`.
-unsafe impl<T: ?Sized + SalsaValue> SalsaValue for triomphe::Arc<T> {}
+pointer_salsa_value!(triomphe::Arc);
 
 // SAFETY: Every retained element is a `SalsaValue`.
 unsafe impl<T: SalsaValue, const N: usize> SalsaValue for [T; N] {}
