@@ -1,0 +1,14 @@
+error[E0038]: the trait `Sink` is not dyn compatible
+ --> tests/compile-fail/salsa_value_dyn.rs:7:23
+  |
+7 | fn accept<'db>(_: Arc<dyn Sink<'db> + 'db>) {}
+  |                       ^^^^^^^^^^^^^^^^^^^ `Sink` is not dyn compatible
+  |
+note: for a trait to be dyn compatible it needs to allow building a vtable
+      for more information, visit <https://doc.rust-lang.org/reference/items/traits.html#dyn-compatibility>
+ --> tests/compile-fail/salsa_value_dyn.rs:3:18
+  |
+3 | trait Sink<'db>: salsa::SalsaValue + Send + Sync {
+  |       ----       ^^^^^^^^^^^^^^^^^ ...because it requires `Self: Sized`
+  |       |
+  |       this trait is not dyn compatible...
