@@ -63,6 +63,8 @@ pub trait Configuration: Any {
     #[cfg(not(feature = "persistence"))]
     type Durabilities: Send + Sync + fmt::Debug + IndexMut<usize, Output = Durability>;
 
+    /// Returns the shared cache for this input type's ingredient index.
+    /// Each lookup resolves the ingredient in the supplied database.
     fn cache() -> &'static IngredientCache<IngredientImpl<Self>, JarImpl<Self>>
     where
         Self: Sized;
