@@ -75,7 +75,7 @@ impl<'db> Zalsas<'db> {
     }
 
     #[inline]
-    pub fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
+    pub(crate) fn into_tuple(self) -> (&'db Zalsa, &'db ZalsaLocal) {
         (self.zalsa, self.local)
     }
 
