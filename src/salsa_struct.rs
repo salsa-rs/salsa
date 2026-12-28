@@ -1,12 +1,12 @@
 use std::any::TypeId;
 
-use crate::memo_ingredient_indices::{IngredientIndices, MemoIngredientMap};
-use crate::table::memo::MemoTableWithTypes;
+use crate::memo_ingredient_indices::{IngredientIndices, MemoSlotLookup};
 use crate::zalsa::Zalsa;
 use crate::{DatabaseKeyIndex, Id};
 
 pub trait SalsaStructInDb: Sized {
-    type MemoIngredientMap: MemoIngredientMap;
+    /// Selects how Salsa finds the memo slot for a key of this type.
+    type MemoSlotLookup: MemoSlotLookup;
 
     /// The type IDs of all concrete (leaf) salsa struct types that this type can contain.
     ///
@@ -75,9 +75,6 @@ pub trait SalsaStructInDb: Sized {
     /// Why `TypeId` and not `IngredientIndex`? Because it's cheaper and easier: the `TypeId` is readily
     /// available at compile time, while the `IngredientIndex` requires a runtime lookup.
     fn cast(id: Id, type_id: TypeId) -> Option<Self>;
-
-    /// Return the memo table for `id` in this database's current revision.
-    fn memo_table(zalsa: &Zalsa, id: Id) -> MemoTableWithTypes<'_>;
 }
 
 /// Asserts that no two variants of a supertype enum transitively contain the same concrete

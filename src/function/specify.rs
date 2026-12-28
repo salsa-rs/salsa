@@ -63,7 +63,6 @@ where
 
         let revision = zalsa.current_revision();
         let database_key_index = ingredient.database_key_index(key);
-        let memo_ingredient_index = ingredient.memo_ingredient_index(zalsa, key);
 
         zalsas.unwind_if_revision_cancelled();
         let _claim_guard = match ingredient
@@ -79,7 +78,7 @@ where
 
         // Re-read the memo after claiming the query so that no concurrent execution or
         // specification can replace it while we decide whether to keep or overwrite it.
-        let old_memo = ingredient.get_memo_from_table_for(zalsa, key, memo_ingredient_index);
+        let old_memo = ingredient.get_memo(zalsa, key);
 
         if let Some(old_memo) = old_memo
             && old_memo.header.verified_at.load() == revision
@@ -143,7 +142,7 @@ where
             memo.tracing_debug(),
             key
         );
-        ingredient.insert_memo(zalsa, key, memo, memo_ingredient_index);
+        ingredient.insert_memo(zalsa, key, memo);
 
         // Record that the current query *specified* a value for this cell.
         zalsa_local.add_output(database_key_index);

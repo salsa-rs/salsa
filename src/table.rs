@@ -361,7 +361,7 @@ impl Table {
         unsafe { page.0.memo_types.attach_memos(memos) }
     }
 
-    /// Get the memo table associated with `id`.
+    /// Get the owning ingredient and memo table associated with `id`.
     ///
     /// Unlike `Table::memos`, this does not require a concrete type, and instead uses dynamic
     /// dispatch.
@@ -374,29 +374,34 @@ impl Table {
         &self,
         id: Id,
         current_revision: Revision,
-    ) -> MemoTableWithTypes<'_> {
+    ) -> (IngredientIndex, MemoTableWithTypes<'_>) {
         let (page, slot) = split_id(id);
         let page = &self.pages[page.0];
         // SAFETY: The page checks initialization and supplies the matching vtable.
         // The caller supplies the current revision for this table.
         let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), current_revision) };
         // SAFETY: The `Page` keeps the correct memo types.
-        unsafe { page.memo_types.attach_memos(memos) }
+        let memos = unsafe { page.memo_types.attach_memos(memos) };
+        (page.ingredient, memos)
     }
 
-    /// Get the memo table without validating or locking its slot.
+    /// Get the owning ingredient and memo table without validating or locking its slot.
     ///
     /// # Safety
     ///
     /// The slot must remain alive without reuse or destruction of its memo storage for the
     /// entire lifetime of the returned table and any references obtained from it.
-    pub(crate) unsafe fn dyn_memos_unchecked(&self, id: Id) -> MemoTableWithTypes<'_> {
+    pub(crate) unsafe fn dyn_memos_unchecked(
+        &self,
+        id: Id,
+    ) -> (IngredientIndex, MemoTableWithTypes<'_>) {
         let (page, slot) = split_id(id);
         let page = &self.pages[page.0];
         // SAFETY: `Page::get` checks initialization, and the caller prevents reuse and destruction.
         let memos = unsafe { &*(page.slot_vtable.memos_unchecked)(page.get(slot)) };
         // SAFETY: The `Page` keeps the correct memo types.
-        unsafe { page.memo_types.attach_memos(memos) }
+        let memos = unsafe { page.memo_types.attach_memos(memos) };
+        (page.ingredient, memos)
     }
 
     /// Get the ingredient index and memo table associated with `id`.

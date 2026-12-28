@@ -3,9 +3,8 @@ use std::marker::PhantomData;
 
 use crate::id::{AsId, FromId};
 use crate::interned;
-use crate::memo_ingredient_indices::{IngredientIndices, MemoIngredientSingletonIndex};
+use crate::memo_ingredient_indices::{IngredientIndices, SingleIngredientLookup};
 use crate::salsa_struct::SalsaStructInDb;
-use crate::table::memo::MemoTableWithTypes;
 use crate::zalsa::Zalsa;
 use crate::{DatabaseKeyIndex, Id};
 
@@ -41,7 +40,7 @@ impl<'db, C> SalsaStructInDb for InternedArguments<'db, C>
 where
     C: interned::Configuration<Struct<'db> = Self>,
 {
-    type MemoIngredientMap = MemoIngredientSingletonIndex;
+    type MemoSlotLookup = SingleIngredientLookup<interned::Value<C>>;
     const LEAF_TYPE_IDS: &'static [TypeId] = &[TypeId::of::<InternedArguments<'static, C>>()];
 
     fn lookup_ingredient_index(_: &Zalsa) -> IngredientIndices {
@@ -55,10 +54,5 @@ where
     #[inline]
     fn cast(id: Id, type_id: TypeId) -> Option<Self> {
         (type_id == TypeId::of::<InternedArguments<'static, C>>()).then_some(Self::from_id(id))
-    }
-
-    #[inline]
-    fn memo_table(zalsa: &Zalsa, id: Id) -> MemoTableWithTypes<'_> {
-        zalsa.memos::<interned::Value<C>>(id)
     }
 }

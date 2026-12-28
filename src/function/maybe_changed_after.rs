@@ -91,12 +91,11 @@ where
     ) -> VerifyResult {
         let db = QueryDb::new(db);
         let zalsa = db.zalsa();
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
         db.zalsas().unwind_if_revision_cancelled();
 
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
-        let memo_slot = self.memo_slot(zalsa, id, memo_ingredient_index);
+        let memo_slot = self.memo_slot(zalsa, id);
         loop {
             crate::tracing::debug!(
                 "{database_key_index:?}: maybe_changed_after(revision = {revision:?})",

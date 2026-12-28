@@ -355,8 +355,7 @@ pub mod plumbing {
     pub use crate::interned::{HashEqLike, Lookup};
     pub use crate::key::DatabaseKeyIndex;
     pub use crate::memo_ingredient_indices::{
-        IngredientIndices, MemoIngredientIndices, MemoIngredientMap, MemoIngredientSingletonIndex,
-        NewMemoIngredientIndices,
+        IngredientIndices, MultiIngredientLookup, SingleIngredientLookup,
     };
     pub use crate::revision::{AtomicRevision, Revision};
     pub use crate::runtime::{Runtime, Stamp, stamp};
@@ -366,7 +365,6 @@ pub mod plumbing {
         assert_salsa_value,
     };
     pub use crate::storage::{HasStorage, Storage};
-    pub use crate::table::memo::MemoTableWithTypes;
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
     pub use crate::zalsa::{
         ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas,
