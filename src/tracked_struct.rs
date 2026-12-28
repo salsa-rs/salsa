@@ -629,7 +629,7 @@ where
             fields,
             memos: MemoTable::default(),
         };
-        let (id, _) = zalsas.allocate::<Value<C>>(self.ingredient_index, value);
+        let (id, _) = ZalsaLocal::allocate::<Value<C>>(zalsas, self.ingredient_index, value);
 
         id
     }

@@ -657,7 +657,7 @@ where
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) = zalsas.allocate(self.ingredient_index, |id| Value::<C> {
+        let (id, value) = ZalsaLocal::allocate(zalsas, self.ingredient_index, |id| Value::<C> {
             shard: shard_index as u16,
             lru: LruEntry {
                 link: LinkedListLink::new(),

@@ -19,7 +19,7 @@ use crate::plumbing::{self, Jar};
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa_local::{QueryEdge, ZalsaLocal};
 use crate::{Durability, Id, Revision, Runtime};
 
 pub trait Configuration: Any {
@@ -171,14 +171,13 @@ impl<C: Configuration> IngredientImpl<C> {
         durabilities: C::Durabilities,
     ) -> C::Struct {
         let id = self.singleton.with_scope(|| {
-            zalsas
-                .allocate(self.ingredient_index, |_| Value::<C> {
-                    fields,
-                    revisions,
-                    durabilities,
-                    memos: MemoTable::default(),
-                })
-                .0
+            ZalsaLocal::allocate(zalsas, self.ingredient_index, |_| Value::<C> {
+                fields,
+                revisions,
+                durabilities,
+                memos: MemoTable::default(),
+            })
+            .0
         });
 
         FromIdWithDb::from_id(id, zalsas.zalsa())

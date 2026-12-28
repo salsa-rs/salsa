@@ -89,18 +89,33 @@ impl CancellationToken {
     }
 }
 
-impl<'db> Zalsas<'db> {
+impl ZalsaLocal {
+    pub(crate) fn new() -> Self {
+        ZalsaLocal {
+            query_stack: RefCell::new(QueryStack::default()),
+            most_recent_pages: UnsafeCell::new(FxHashMap::default()),
+            cancelled: CancellationToken::default(),
+        }
+    }
+
+    pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
+        let most_recent_pages = self.most_recent_pages.get_mut();
+        most_recent_pages
+            .drain()
+            .for_each(|(ingredient, page)| table.record_unfilled_page(ingredient, page));
+    }
+
     /// Allocate a slot using this handle's cached page for `ingredient`.
     /// The page index belongs to the table paired with this local state.
     ///
     /// Run user code before calling this method. The slot initializer must
     /// not reenter allocation while the page is being written.
-    pub(crate) fn allocate<T: Slot>(
-        self,
+    pub(crate) fn allocate<'db, T: Slot>(
+        zalsas: Zalsas<'db>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
-        let (zalsa, local) = self.into_tuple();
+        let (zalsa, local) = zalsas.into_tuple();
         // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
         // so we have exclusive access.
         let most_recent_pages = unsafe { &mut *local.most_recent_pages.get() };
@@ -118,17 +133,17 @@ impl<'db> Zalsas<'db> {
             }
         }
 
-        self.allocate_cold(ingredient, value)
+        Self::allocate_cold(zalsas, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
-    fn allocate_cold<T: Slot>(
-        self,
+    fn allocate_cold<'db, T: Slot>(
+        zalsas: Zalsas<'db>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
-        let (zalsa, local) = self.into_tuple();
+        let (zalsa, local) = zalsas.into_tuple();
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
@@ -169,23 +184,6 @@ impl<'db> Zalsas<'db> {
                 }
             }
         }
-    }
-}
-
-impl ZalsaLocal {
-    pub(crate) fn new() -> Self {
-        ZalsaLocal {
-            query_stack: RefCell::new(QueryStack::default()),
-            most_recent_pages: UnsafeCell::new(FxHashMap::default()),
-            cancelled: CancellationToken::default(),
-        }
-    }
-
-    pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
-        let most_recent_pages = self.most_recent_pages.get_mut();
-        most_recent_pages
-            .drain()
-            .for_each(|(ingredient, page)| table.record_unfilled_page(ingredient, page));
     }
 
     #[inline]
