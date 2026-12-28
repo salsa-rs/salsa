@@ -1,8 +1,9 @@
 use std::fmt;
 
-use crate::Id;
+use crate::attach::AttachedDb;
 use crate::function::VerifyResult;
 use crate::zalsa::{IngredientIndex, Zalsa};
+use crate::{Database, Id};
 
 // ANCHOR: DatabaseKeyIndex
 /// An integer that uniquely identifies a particular query instance within the
@@ -35,17 +36,20 @@ impl DatabaseKeyIndex {
 
     pub(crate) fn maybe_changed_after(
         &self,
-        db: crate::database::RawDatabase<'_>,
-        zalsa: &Zalsa,
+        attached: &AttachedDb<'_, dyn Database>,
         last_verified_at: crate::Revision,
     ) -> VerifyResult {
-        // SAFETY: The `db` belongs to the ingredient
+        let zalsa = attached.zalsa();
+        let ingredient = zalsa.lookup_ingredient(self.ingredient_index());
+        // SAFETY: The database pointer and the storage used for the lookup
+        // come from the same handle.
         unsafe {
-            // here, `db` has to be either the correct type already, or a subtype (as far as trait
-            // hierarchy is concerned)
-            zalsa
-                .lookup_ingredient(self.ingredient_index())
-                .maybe_changed_after(zalsa, db, self.key_index(), last_verified_at)
+            ingredient.maybe_changed_after(
+                zalsa,
+                attached.db().into(),
+                self.key_index(),
+                last_verified_at,
+            )
         }
     }
 

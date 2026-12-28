@@ -141,7 +141,7 @@ where
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
             && old_memo.header.verify_memo(
-                attached.db().into(),
+                &attached.as_dyn_database(),
                 &claim_guard,
                 C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]

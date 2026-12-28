@@ -177,6 +177,15 @@ impl<'db, Db: ?Sized + Database> AttachedDb<'db, Db> {
         self.zalsas
     }
 
+    /// Upcast the view for code shared across query types.
+    #[inline]
+    pub(crate) fn as_dyn_database(&self) -> AttachedDb<'db, dyn Database> {
+        AttachedDb {
+            db: self.db.as_dyn_database(),
+            zalsas: self.zalsas,
+        }
+    }
+
     // Implementing Clone would let callers return an AttachedDb from attach_query.
     #[inline]
     pub(crate) fn copy(&self) -> Self {

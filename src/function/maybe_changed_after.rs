@@ -2,7 +2,6 @@
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::attach::AttachedDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
-use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
@@ -12,7 +11,7 @@ use std::sync::atomic::Ordering;
 use crate::key::DatabaseKeyIndex;
 use crate::zalsa::{Zalsa, Zalsas};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
-use crate::{Cancelled, Id, Revision};
+use crate::{Cancelled, Database, Id, Revision};
 
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
@@ -154,13 +153,13 @@ where
 
         fn inner<'db>(
             sync_table: &'db SyncTable,
-            zalsas: Zalsas<'db>,
-            db: RawDatabase<'db>,
+            attached: &AttachedDb<'db, dyn Database>,
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
+            let zalsas = attached.zalsas();
             let claim_guard = match sync_table.try_claim(
                 zalsas,
                 database_key_index.key_index(),
@@ -195,7 +194,7 @@ where
             );
 
             if old_header.verify_memo(
-                db,
+                attached,
                 &claim_guard,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
@@ -223,8 +222,7 @@ where
 
         match inner(
             &self.sync_table,
-            attached.zalsas(),
-            attached.db().into(),
+            &attached.as_dyn_database(),
             memo_slot,
             database_key_index,
             revision,
@@ -294,12 +292,12 @@ impl MemoHeader {
     /// Returns whether this memo is still valid in the current revision.
     pub(super) fn verify_memo(
         &self,
-        db: crate::database::RawDatabase<'_>,
+        attached: &AttachedDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
-        let zalsa = claim_guard.zalsa();
+        let zalsa = attached.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         let can_shallow_update = self.shallow_verify_memo(
@@ -311,7 +309,7 @@ impl MemoHeader {
         );
         if can_shallow_update.yes()
             && self.validate_may_be_provisional(
-                claim_guard.zalsas(),
+                attached.zalsas(),
                 database_key_index,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -321,7 +319,7 @@ impl MemoHeader {
             true
         } else {
             self.deep_verify_memo(
-                db,
+                attached,
                 claim_guard,
                 cycle_recovery_strategy,
                 #[cfg(feature = "detailed-trace")]
@@ -455,12 +453,12 @@ impl MemoHeader {
     /// outputs have changed.
     fn deep_verify_memo(
         &self,
-        db: crate::database::RawDatabase<'_>,
+        attached: &AttachedDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
-        let zalsa = claim_guard.zalsa();
+        let zalsa = attached.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         match self.origin() {
@@ -502,8 +500,7 @@ impl MemoHeader {
                 let verified_at = self.verified_at.load();
 
                 let result = deep_verify_edges(
-                    db,
-                    zalsa,
+                    attached,
                     &self.revisions,
                     verified_at,
                     edges,
@@ -569,8 +566,7 @@ fn maybe_changed_after_cold_cycle(
 }
 
 fn deep_verify_edges(
-    db: crate::database::RawDatabase,
-    zalsa: &Zalsa,
+    attached: &AttachedDb<'_, dyn Database>,
     #[allow(unused)] old_revisions: &QueryRevisions,
     old_verified_at: Revision,
     edges: QueryEdges<'_>,
@@ -589,7 +585,7 @@ fn deep_verify_edges(
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
-                let input_result = dependency_index.maybe_changed_after(db, zalsa, old_verified_at);
+                let input_result = dependency_index.maybe_changed_after(attached, old_verified_at);
 
                 match input_result {
                     VerifyResult::Changed => {
@@ -621,7 +617,7 @@ fn deep_verify_edges(
                 // by this function cannot be read until this function is marked green,
                 // so even if we mark them as valid here, the function will re-execute
                 // and overwrite the contents.
-                dependency_index.mark_validated_output(zalsa, database_key_index);
+                dependency_index.mark_validated_output(attached.zalsa(), database_key_index);
             }
         }
     }
