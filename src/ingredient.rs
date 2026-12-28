@@ -249,7 +249,7 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
 
 impl dyn Ingredient {
     /// Downcast an ingredient, panicking if the registered type differs.
-    pub fn assert_type<T: Any>(&self) -> &T {
+    pub(crate) fn assert_type<T: Any>(&self) -> &T {
         (self as &dyn Any).downcast_ref().unwrap_or_else(|| {
             panic!(
                 "ingredient `{self:?}` is not of type `{}`",
@@ -259,7 +259,7 @@ impl dyn Ingredient {
     }
 
     /// Downcast an ingredient, panicking if the registered type differs.
-    pub fn assert_type_mut<T: Any>(&mut self) -> &mut T {
+    pub(crate) fn assert_type_mut<T: Any>(&mut self) -> &mut T {
         (self as &mut dyn Any)
             .downcast_mut()
             .unwrap_or_else(|| panic!("ingredient is not of type `{}`", std::any::type_name::<T>()))

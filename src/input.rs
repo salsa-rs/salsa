@@ -143,7 +143,7 @@ pub fn new_input<C: Configuration>(
 }
 
 impl<C: Configuration> IngredientImpl<C> {
-    pub fn new(index: IngredientIndex) -> Self {
+    fn new(index: IngredientIndex) -> Self {
         Self {
             ingredient_index: index,
             singleton: Default::default(),
@@ -160,7 +160,7 @@ impl<C: Configuration> IngredientImpl<C> {
         table.get_raw(id)
     }
 
-    pub fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 

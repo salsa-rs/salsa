@@ -62,13 +62,13 @@ pub struct IngredientImpl<A: Accumulator> {
 
 impl<A: Accumulator> IngredientImpl<A> {
     /// Find the accumulator ingredient for `A` in the database, if any.
-    pub fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
+    pub(crate) fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
         let index = zalsa.lookup_jar_by_type::<JarImpl<A>>();
         let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
         Some(ingredient)
     }
 
-    pub fn new(index: IngredientIndex) -> Self {
+    pub(crate) fn new(index: IngredientIndex) -> Self {
         Self {
             index,
             phantom: PhantomData,
@@ -81,7 +81,7 @@ impl<A: Accumulator> IngredientImpl<A> {
         }
     }
 
-    pub fn index(&self) -> IngredientIndex {
+    pub(crate) fn index(&self) -> IngredientIndex {
         self.index
     }
 }

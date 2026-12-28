@@ -523,10 +523,8 @@ impl Zalsa {
         self.runtime.last_changed_revision(durability)
     }
 
-    /// **NOT SEMVER STABLE**
     /// Triggers a new revision.
-    #[doc(hidden)]
-    pub fn new_revision(&mut self) -> Revision {
+    pub(crate) fn new_revision(&mut self) -> Revision {
         let new_revision = self.runtime.new_revision();
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("new_revision", ?new_revision).entered();
@@ -539,9 +537,7 @@ impl Zalsa {
         new_revision
     }
 
-    /// **NOT SEMVER STABLE**
-    #[doc(hidden)]
-    pub fn evict_lru(&mut self) {
+    pub(crate) fn evict_lru(&mut self) {
         #[cfg(feature = "detailed-trace")]
         let _span = crate::tracing::debug_span!("evict_lru").entered();
         for ingredient in &self.ingredients_requiring_reset {
@@ -551,12 +547,12 @@ impl Zalsa {
     }
 
     #[inline]
-    pub fn ingredient_index(&self, id: Id) -> IngredientIndex {
+    pub(crate) fn ingredient_index(&self, id: Id) -> IngredientIndex {
         self.table().ingredient_index(id)
     }
 
     #[inline(always)]
-    pub fn event(&self, event: &dyn Fn() -> crate::Event) {
+    pub(crate) fn event(&self, event: &dyn Fn() -> crate::Event) {
         if self.event_callback.is_some() {
             self.event_cold(event);
         }
@@ -565,7 +561,7 @@ impl Zalsa {
     // Avoid inlining, as events are typically only enabled for debugging purposes.
     #[cold]
     #[inline(never)]
-    pub fn event_cold(&self, event: &dyn Fn() -> crate::Event) {
+    fn event_cold(&self, event: &dyn Fn() -> crate::Event) {
         let event_callback = self.event_callback.as_ref().unwrap();
         event_callback(event());
     }
@@ -638,7 +634,7 @@ impl ErasedJar {
         }
     }
 
-    pub fn type_name(&self) -> &'static str {
+    fn type_name(&self) -> &'static str {
         (self.type_name)()
     }
 }

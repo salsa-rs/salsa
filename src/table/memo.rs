@@ -88,7 +88,7 @@ pub struct MemoEntryType {
 
 impl MemoEntryType {
     #[inline]
-    pub fn of<M: Memo>() -> Self {
+    pub(crate) fn of<M: Memo>() -> Self {
         Self {
             type_id: TypeId::of::<M>(),
             to_dyn_fn: Self::to_dyn_fn::<M>(),
@@ -156,7 +156,7 @@ impl MemoTableTypes {
         }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.types.len()
     }
 

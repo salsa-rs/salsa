@@ -23,7 +23,7 @@ impl From<IngredientIndex> for IngredientIndices {
 
 impl IngredientIndices {
     #[inline]
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             indices: Box::default(),
         }
