@@ -115,9 +115,9 @@ macro_rules! setup_tracked_fn {
             impl $zalsa::HasJar for $fn_name {
                 const JAR: $zalsa::Jar = $zalsa::macro_if! {
                     if $needs_interner {
-                        $zalsa::function::IngredientImpl::<$Configuration>::jar_with_interner()
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar_with_interner::<Self>()
                     } else {
-                        $zalsa::function::IngredientImpl::<$Configuration>::jar()
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar::<Self>()
                     }
                 };
             }

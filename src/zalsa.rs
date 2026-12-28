@@ -593,10 +593,20 @@ impl Jar {
         kind: JarKind,
         register: fn(&mut Zalsa, IngredientIndex),
     ) -> Self {
+        Self::new_named::<I, I>(kind, register)
+    }
+
+    /// Use `Name` for registration order while keeping `I` as the lookup key.
+    /// Persisted indices depend on sorting tracked functions by their function
+    /// marker, whose path differs from that of the generated configuration.
+    pub(crate) const fn new_named<I: Ingredient, Name>(
+        kind: JarKind,
+        register: fn(&mut Zalsa, IngredientIndex),
+    ) -> Self {
         Self {
             kind,
             type_id: TypeId::of::<I>(),
-            type_name: std::any::type_name::<I>,
+            type_name: std::any::type_name::<Name>,
             register,
         }
     }

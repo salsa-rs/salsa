@@ -303,19 +303,19 @@ pub struct IngredientImpl<C: Configuration> {
 
 impl<C: Configuration> IngredientImpl<C> {
     /// A query keyed by a Salsa struct stores its memos on that struct.
-    pub const fn jar() -> Jar {
-        Jar::new::<Self>(JarKind::TrackedFn, |zalsa, index| {
+    pub const fn jar<F>() -> Jar {
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
             let keys = C::SalsaStruct::<'static>::lookup_ingredient_index(zalsa);
             Self::register(zalsa, index, keys);
         })
     }
 
     /// Other queries store their memos on a private argument interner.
-    pub const fn jar_with_interner() -> Jar
+    pub const fn jar_with_interner<F>() -> Jar
     where
         C: crate::interned::Configuration,
     {
-        Jar::new::<Self>(JarKind::TrackedFn, |zalsa, index| {
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
             let arguments = index.successor(0);
             Self::register(zalsa, index, arguments.into());
             zalsa.register_ingredient(Box::new(crate::interned::IngredientImpl::<C>::new(
