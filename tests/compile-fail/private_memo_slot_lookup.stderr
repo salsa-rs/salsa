@@ -1,0 +1,21 @@
+error[E0432]: unresolved import `salsa::plumbing::MemoSlotLookup`
+ --> tests/compile-fail/private_memo_slot_lookup.rs:4:5
+  |
+4 | use salsa::plumbing::MemoSlotLookup as _;
+  |     ^^^^^^^^^^^^^^^^^--------------^^^^^
+  |                      |
+  |                      no `MemoSlotLookup` in `plumbing`
+
+error[E0603]: module `memo_ingredient_indices` is private
+ --> tests/compile-fail/private_memo_slot_lookup.rs:3:12
+  |
+3 | use salsa::memo_ingredient_indices::MemoSlotLookup as _;
+  |            ^^^^^^^^^^^^^^^^^^^^^^^  -------------- trait `MemoSlotLookup` is not publicly re-exported
+  |            |
+  |            private module
+  |
+note: the module `memo_ingredient_indices` is defined here
+ --> src/lib.rs
+  |
+  | mod memo_ingredient_indices;
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
