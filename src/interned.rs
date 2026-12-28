@@ -658,7 +658,7 @@ where
         let fields = key.into_owned();
 
         let (id, value) = ZalsaLocal::allocate(zalsas, self.ingredient_index, |id| Value::<C> {
-            shard: shard_index as u16,
+            shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
             lru: LruEntry {
                 link: LinkedListLink::new(),
                 id: UnsafeCell::new(id),
@@ -1007,8 +1007,18 @@ where
 /// Keeping this helper non-generic avoids monomorphizing the iterator machinery for every interned
 /// struct configuration.
 fn new_shards() -> Box<[CachePadded<Mutex<IngredientShard>>]> {
-    let shard_count = (max_parallelism() * 4).next_power_of_two();
+    let shard_count = shard_count(max_parallelism());
     (0..shard_count).map(|_| Default::default()).collect()
+}
+
+fn shard_count(parallelism: usize) -> usize {
+    // Readers use `Value::shard` to acquire the same lock as the writer.
+    // Every zero-based shard index must fit in a u16.
+    const MAX_SHARDS: usize = 1 << u16::BITS;
+    parallelism
+        .saturating_mul(4)
+        .min(MAX_SHARDS)
+        .next_power_of_two()
 }
 
 /// A stable pointer to an interned value allocated in the database table.
@@ -1859,7 +1869,7 @@ mod persistence {
                 let shard = unsafe { &mut *ingredient.shards.get_unchecked(shard_index).lock() };
 
                 let value = Value::<C> {
-                    shard: shard_index as u16,
+                    shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
                     lru: LruEntry {
                         link: LinkedListLink::new(),
                         id: UnsafeCell::new(id),
@@ -1977,6 +1987,14 @@ mod _static_assertions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_indices_fit_in_u16() {
+        assert_eq!(shard_count(3), 16);
+        assert_eq!(shard_count(16_384), 65_536);
+        assert_eq!(shard_count(16_385), 65_536);
+        assert_eq!(shard_count(usize::MAX), 65_536);
+    }
 
     fn queue<const N: usize, const BOXED: bool>() -> RevisionQueue<RevisionArray<N, BOXED>>
     where
