@@ -477,8 +477,8 @@ impl<'s> SalsaField<'s> {
             ));
         }
 
-        let get_name = Ident::new(&field_name_str, field_name.span());
-        let set_name = Ident::new(&format!("set_{field_name_str}",), field_name.span());
+        let get_name = field_name.clone();
+        let set_name = quote::format_ident!("set_{}", field_name);
         let returns = Ident::new("ref", field.span());
         let mut result = SalsaField {
             field,
