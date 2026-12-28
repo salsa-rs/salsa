@@ -7,6 +7,7 @@ use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::database::{DatabaseDownCaster, DatabaseView, RawDatabase};
 use crate::function::delete::DeletedEntries;
@@ -364,24 +365,25 @@ where
         }
     }
 
-    /// Initialize the view for the database that owns this ingredient.
+    /// Look up the function ingredient and initialize its database view on first use.
     #[inline]
-    fn get_or_init(&self, db: &C::DbView) -> &Self {
-        if self.view_caster.get().is_none() {
-            self.init_view_caster(db);
+    fn from_db<'db>(db: &QueryDb<'db, C::DbView>) -> &'db Self {
+        let ingredient = C::ingredient_for(db.zalsa());
+        if ingredient.view_caster.get().is_none() {
+            ingredient.init_view_caster(db.copy());
         }
-        self
+        ingredient
     }
 
     #[cold]
-    fn init_view_caster(&self, db: &C::DbView) {
+    fn init_view_caster(&self, db: QueryDb<'_, C::DbView>) {
         self.view_caster.get_or_init(|| {
             let owner = db.zalsa().lookup_ingredient(self.index);
             assert!(
                 std::ptr::addr_eq(owner, self),
                 "ingredient belongs to another database"
             );
-            DatabaseView::downcaster(db)
+            DatabaseView::downcaster(db.view())
         });
     }
 

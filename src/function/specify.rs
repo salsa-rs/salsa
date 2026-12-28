@@ -24,7 +24,7 @@ where
     {
         let db = QueryDb::new(db);
         let zalsas = db.zalsas();
-        let ingredient = super::fetch::ingredient::<C>(&db);
+        let ingredient = Self::from_db(&db);
         let (zalsa, zalsa_local) = zalsas.into_tuple();
 
         // `specify` only works if the key is a tracked struct created in the current query.

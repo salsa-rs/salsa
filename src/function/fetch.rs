@@ -12,14 +12,7 @@ use crate::{Cancelled, DatabaseKeyIndex, Id};
 /// Fetch the memo for `id` in the database that supplied the query view.
 #[inline]
 pub fn fetch<'db, C: Configuration>(db: &QueryDb<'db, C::DbView>, id: Id) -> &'db C::Output<'db> {
-    ingredient::<C>(db).fetch(db, id)
-}
-
-#[inline]
-pub(super) fn ingredient<'db, C: Configuration>(
-    db: &QueryDb<'db, C::DbView>,
-) -> &'db IngredientImpl<C> {
-    C::ingredient_for(db.zalsa()).get_or_init(db.view())
+    IngredientImpl::<C>::from_db(db).fetch(db, id)
 }
 
 impl<C> IngredientImpl<C>

@@ -17,7 +17,7 @@ where
         A: accumulator::Accumulator,
     {
         let db = QueryDb::new(db);
-        let ingredient = super::fetch::ingredient::<C>(&db);
+        let ingredient = Self::from_db(&db);
         let (zalsa, zalsa_local) = db.zalsas().into_tuple();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
