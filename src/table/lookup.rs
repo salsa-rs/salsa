@@ -96,8 +96,9 @@ impl<T: Slot> MemoSlotLookup for SingleIngredientLookup<T> {
         let page = zalsa.table().page::<T>(page);
         let slot = page.get_raw(slot);
 
-        // SAFETY: The page checks the slot's type and initialization. Borrowing
-        // `zalsa` keeps this table at its current revision for the returned borrow.
+        // SAFETY: The page checks the slot's type and initialization.
+        // `Slot::memos` permits a shared borrow for the current revision,
+        // which the borrow of `zalsa` keeps fixed.
         let memos = unsafe { &*T::memos(slot, zalsa.current_revision()) };
         // SAFETY: The page owns the type list used to populate this slot.
         let memos = unsafe { page.0.memo_types.attach_memos(memos) };
@@ -137,7 +138,6 @@ impl MemoSlotLookup for MultiIngredientLookup {
         }
     }
 
-    #[inline]
     fn lookup<'db>(
         &self,
         zalsa: &'db Zalsa,
@@ -146,8 +146,10 @@ impl MemoSlotLookup for MultiIngredientLookup {
         let (page, slot) = split_id(id);
         let page = &zalsa.table().pages[page.0];
         let index = self.index_for_ingredient(page.ingredient);
+
         // SAFETY: The page checks initialization and supplies the matching vtable.
-        // Borrowing `zalsa` keeps this table at its current revision for the returned borrow.
+        // `Slot::memos` permits a shared borrow for the current revision,
+        // which the borrow of `zalsa` keeps fixed.
         let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), zalsa.current_revision()) };
         // SAFETY: The page owns the type list used to populate this slot.
         let memos = unsafe { page.memo_types.attach_memos(memos) };
