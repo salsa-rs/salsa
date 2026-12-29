@@ -14,6 +14,7 @@ use crate::sync::atomic::{AtomicU32, Ordering};
 use crate::table::memo::{MemoTableTypes, MemoTableWithTypes, MemoTableWithTypesMut};
 use crate::{Id, IngredientIndex, Revision};
 
+pub(crate) mod lookup;
 pub(crate) mod memo;
 
 const PAGE_LEN_BITS: usize = 7;
@@ -331,58 +332,6 @@ impl Table {
             IngredientIndex::new(0),
             MemoTableTypes::default(),
         )))
-    }
-
-    /// Get the memo table associated with `id` for the concrete type `T`.
-    ///
-    /// # Safety
-    ///
-    /// The database owning this table must stay at `current_revision` for the
-    /// lifetime of the returned borrow.
-    ///
-    /// # Panics
-    ///
-    /// If `page` is out of bounds or the type `T` is incorrect.
-    #[inline]
-    pub(crate) unsafe fn memos<T: Slot>(
-        &self,
-        id: Id,
-        current_revision: Revision,
-    ) -> MemoTableWithTypes<'_> {
-        let (page, slot) = split_id(id);
-        let page = self.page::<T>(page);
-        let slot = page.get_raw(slot);
-
-        // SAFETY: The page type and bounds checks give us an initialized slot of
-        // type `T`. The caller supplies the current revision for this table.
-        let memos = unsafe { &*T::memos(slot, current_revision) };
-
-        // SAFETY: The `Page` keeps the correct memo types.
-        unsafe { page.0.memo_types.attach_memos(memos) }
-    }
-
-    /// Get the owning ingredient and memo table associated with `id`.
-    ///
-    /// Unlike `Table::memos`, this does not require a concrete type, and instead uses dynamic
-    /// dispatch.
-    ///
-    /// # Safety
-    ///
-    /// The database owning this table must stay at `current_revision` for the
-    /// lifetime of the returned borrow.
-    pub(crate) unsafe fn dyn_memos(
-        &self,
-        id: Id,
-        current_revision: Revision,
-    ) -> (IngredientIndex, MemoTableWithTypes<'_>) {
-        let (page, slot) = split_id(id);
-        let page = &self.pages[page.0];
-        // SAFETY: The page checks initialization and supplies the matching vtable.
-        // The caller supplies the current revision for this table.
-        let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), current_revision) };
-        // SAFETY: The `Page` keeps the correct memo types.
-        let memos = unsafe { page.memo_types.attach_memos(memos) };
-        (page.ingredient, memos)
     }
 
     /// Get the owning ingredient and memo table without validating or locking its slot.

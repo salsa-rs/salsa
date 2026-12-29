@@ -1,6 +1,6 @@
 use std::any::TypeId;
 
-use crate::memo_ingredient_indices::{IngredientIndices, MemoSlotLookup};
+use crate::table::lookup::{IngredientIndices, MemoSlotLookup};
 use crate::zalsa::Zalsa;
 use crate::{DatabaseKeyIndex, Id};
 

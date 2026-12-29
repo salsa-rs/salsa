@@ -1,10 +1,10 @@
-error[E0277]: the trait bound `ForeignLookup: salsa::memo_ingredient_indices::MemoSlotLookup` is not satisfied
+error[E0277]: the trait bound `ForeignLookup: salsa::table::lookup::MemoSlotLookup` is not satisfied
   --> tests/compile-fail/foreign_memo_table.rs:19:27
    |
 19 |     type MemoSlotLookup = ForeignLookup;
    |                           ^^^^^^^^^^^^^ unsatisfied trait bound
    |
-help: the trait `salsa::memo_ingredient_indices::MemoSlotLookup` is not implemented for `ForeignLookup`
+help: the trait `salsa::table::lookup::MemoSlotLookup` is not implemented for `ForeignLookup`
   --> tests/compile-fail/foreign_memo_table.rs:16:1
    |
 16 | struct ForeignLookup(&'static Zalsa);

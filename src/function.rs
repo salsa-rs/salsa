@@ -14,10 +14,10 @@ use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
-use crate::memo_ingredient_indices::{IngredientIndices, MemoSlotLookup};
 use crate::plumbing;
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
+use crate::table::lookup::{IngredientIndices, MemoSlotLookup};
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
 use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
@@ -785,9 +785,9 @@ where
 mod persistence {
     use super::{Configuration, IngredientImpl, Memo};
     use crate::hash::{FxHashSet, FxIndexSet};
-    use crate::memo_ingredient_indices::MemoSlotLookup;
     use crate::salsa_struct::SalsaStructInDb;
     use crate::table::Table;
+    use crate::table::lookup::MemoSlotLookup;
     use crate::zalsa::Zalsa;
     use crate::zalsa_local::persistence::PersistentQueryOrigin;
     use crate::zalsa_local::{QueryEdge, QueryOriginRef};
