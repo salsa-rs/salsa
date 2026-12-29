@@ -70,7 +70,6 @@ pub(crate) struct SalsaField<'s> {
     unknown_attrs: Vec<&'s syn::Attribute>,
 }
 
-const BANNED_FIELD_NAMES: &[&str] = &["from", "new"];
 const ALLOWED_RETURN_MODES: &[&str] = &["copy", "clone", "ref", "deref", "as_ref", "as_deref"];
 
 #[allow(clippy::type_complexity)]
@@ -469,11 +468,10 @@ where
 impl<'s> SalsaField<'s> {
     fn new(field: &'s syn::Field) -> syn::Result<Self> {
         let field_name = field.ident.as_ref().unwrap();
-        let field_name_str = field_name.to_string();
-        if BANNED_FIELD_NAMES.iter().any(|n| *n == field_name_str) {
+        if field_name.unraw() == "new" {
             return Err(syn::Error::new(
                 field_name.span(),
-                format!("the field name `{field_name_str}` is disallowed in salsa structs",),
+                "the field name `new` is disallowed in salsa structs",
             ));
         }
 

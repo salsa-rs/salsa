@@ -1,13 +1,13 @@
-// Banned field name: `from`
-#[salsa::input]
-struct InputWithBannedName1 {
-    from: u32,
-}
-
 // Banned field name: `new`
 #[salsa::input]
-struct InputWithBannedName2 {
+struct InputWithNew {
     new: u32,
+}
+
+// Raw identifiers refer to the same field name.
+#[salsa::input]
+struct InputWithRawNew {
+    r#new: u32,
 }
 
 fn main() {}

@@ -33,3 +33,15 @@ fn raw_identifier_field_names() {
     assert_eq!(*create_tracked(&db, input).r#ref(&db), 2);
     assert_eq!(*MyInterned::new(&db, 3).r#match(&db), 3);
 }
+
+#[test]
+#[allow(non_snake_case)]
+fn raw_field_does_not_shadow_generated_cache() {
+    #[salsa::input]
+    struct Input {
+        r#CACHE_: u32,
+    }
+
+    let db = salsa::DatabaseImpl::new();
+    assert_eq!(*Input::new(&db, 7).r#CACHE_(&db), 7);
+}
