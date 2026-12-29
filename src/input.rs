@@ -148,13 +148,14 @@ impl<C: Configuration> IngredientImpl<C> {
         durabilities: C::Durabilities,
     ) -> C::Struct {
         let id = self.singleton.with_scope(|| {
-            ZalsaLocal::allocate(zalsas, self.ingredient_index, |_| Value::<C> {
-                fields,
-                revisions,
-                durabilities,
-                memos: MemoTable::default(),
-            })
-            .0
+            ZalsaLocal::vacant_slot(zalsas, self.ingredient_index)
+                .insert(Value::<C> {
+                    fields,
+                    revisions,
+                    durabilities,
+                    memos: MemoTable::default(),
+                })
+                .0
         });
 
         FromIdWithDb::from_id(id, zalsas.zalsa())
@@ -635,12 +636,14 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: The exclusive table borrow makes us the only writer to this page.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let allocated_id = ingredient.singleton.with_scope(|| unsafe {
                     table
                         .page(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                         .0
                 });
 

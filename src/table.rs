@@ -530,43 +530,59 @@ impl<'db, T: Slot> PageView<'db, T> {
         entries[slot.0].get().cast()
     }
 
-    /// Allocate a value in this page.
+    /// Locate the next unpublished slot, if the page has space.
+    /// This does not reserve the slot. Repeated calls return the same slot
+    /// until a value is inserted.
+    #[inline]
+    pub(crate) fn next_slot(self, page: PageIndex) -> Option<UninitSlot<'db, T>> {
+        let index = self.0.allocated.load(Ordering::Acquire) as usize;
+        if index >= PAGE_LEN {
+            return None;
+        }
+
+        Some(UninitSlot {
+            page: self,
+            id: make_id(page, SlotIndex::new(index)),
+        })
+    }
+}
+
+/// A slot that was vacant when the page was inspected.
+pub(crate) struct UninitSlot<'db, T: Slot> {
+    page: PageView<'db, T>,
+    id: Id,
+}
+
+impl<'db, T: Slot> UninitSlot<'db, T> {
+    pub(crate) fn id(&self) -> Id {
+        self.id
+    }
+
+    /// Initialize the slot and publish it to readers.
     ///
     /// # Safety
     ///
-    /// The caller must be the only writer to this page until `allocate` returns.
-    /// In particular, `value` must not recursively allocate on the same page.
-    /// Concurrent readers are allowed.
+    /// The caller must be the only writer to this page from the call to
+    /// [`PageView::next_slot`] until this method returns. No slots may have
+    /// been inserted into this page since that call.
     #[inline]
-    pub(crate) unsafe fn allocate<V>(&self, page: PageIndex, value: V) -> Result<(Id, &'db T), V>
-    where
-        V: FnOnce(Id) -> T,
-    {
-        let index = self.0.allocated.load(Ordering::Acquire) as usize;
-        if index >= PAGE_LEN {
-            return Err(value);
-        }
-
-        // Initialize entry `index`
-        let id = make_id(page, SlotIndex::new(index));
-        let data = self.0.data.cast::<PageDataEntry<T>>();
-
-        // SAFETY: `index` is also guaranteed to be in bounds as per the check above.
-        let entry = unsafe { &*data.as_ptr().add(index) };
-
-        // SAFETY: The caller guarantees we are the unique writer, and readers will not attempt to
-        // access this index until we have updated the length.
-        unsafe { (*entry.get()).write(value(id)) };
-
-        // SAFETY: We just initialized the value above.
-        let value = unsafe { (*entry.get()).assume_init_ref() };
-
-        // Update the length now that we have initialized the value.
-        self.0
-            .allocated
-            .store((index + 1) as u32, Ordering::Release);
-
-        Ok((id, value))
+    pub(crate) unsafe fn insert(self, value: T) -> (Id, &'db T) {
+        let page = self.page.0;
+        let (_, index) = split_id(self.id);
+        let data = page.data.cast::<PageDataEntry<T>>();
+        // SAFETY: `next_slot` checked the index. The caller has kept the slot
+        // unpublished and has exclusive write access to it.
+        let value = unsafe {
+            let slot = UnsafeCell::raw_get(data.as_ptr().add(index.0)).cast::<T>();
+            slot.write(value);
+            // Derive `&T` directly from the page pointer. Writes through that
+            // pointer to `UnsafeCell` fields can invalidate a reborrow of the
+            // `&mut T` returned by `MaybeUninit::write`.
+            &*slot
+        };
+        page.allocated
+            .store((index.0 + 1) as u32, Ordering::Release);
+        (self.id, value)
     }
 }
 
@@ -673,4 +689,28 @@ pub fn split_id(id: Id) -> (PageIndex, SlotIndex) {
     let slot = index & PAGE_LEN_MASK;
     let page = index >> PAGE_LEN_BITS;
     (PageIndex::new(page), SlotIndex::new(slot))
+}
+
+#[test]
+#[cfg(not(feature = "shuttle"))]
+fn a_vacant_slot_excludes_other_reservations() {
+    use crate::zalsa::ZalsaDatabase;
+    use crate::zalsa_local::ZalsaLocal;
+
+    let db = crate::DatabaseImpl::default();
+    let table = db.zalsa().table();
+    let index = IngredientIndex::new(0);
+    table.record_unfilled_page(index, table.push_uninit_page());
+    let reserve = || ZalsaLocal::vacant_slot::<DummySlot>(db.zalsas(), index);
+
+    // A nested reservation must not claim the same unpublished slot.
+    let entry = reserve();
+    assert!(std::panic::catch_unwind(reserve).is_err());
+    let id = entry.id();
+    drop(entry);
+
+    // Dropping the reservation leaves the cached slot available.
+    let cached = reserve();
+    assert_eq!(cached.id(), id);
+    assert!(std::panic::catch_unwind(reserve).is_err());
 }

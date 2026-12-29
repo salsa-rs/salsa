@@ -586,14 +586,15 @@ where
         // `new_revisions` can allocate another tracked struct. Run it before
         // the page selects a slot so the nested allocation cannot take it.
         let revisions = C::new_revisions(current_deps.changed_at);
-        let value = |_| Value {
+        let value = Value {
             updated_at: OptionalAtomicRevision::new(Some(current_revision)),
             durability: current_deps.durability,
             revisions,
             fields,
             memos: MemoTable::default(),
         };
-        let (id, _) = ZalsaLocal::allocate::<Value<C>>(zalsas, self.ingredient_index, value);
+        let (id, _) =
+            ZalsaLocal::vacant_slot::<Value<C>>(zalsas, self.ingredient_index).insert(value);
 
         id
     }
@@ -1427,12 +1428,14 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: The exclusive table borrow makes us the only writer to this page.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let (allocated_id, _) = unsafe {
                     table
                         .page::<Value<C>>(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                 };
 
                 assert_eq!(
