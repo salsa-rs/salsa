@@ -10,32 +10,23 @@ use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Id, Revision};
 
-/// A "jar" is a group of ingredients that are added atomically.
-///
-/// Each type implementing jar can be added to the database at most once.
-pub trait Jar: Any {
-    /// Create the ingredients given the index of the first one.
-    ///
-    /// All subsequent ingredients will be assigned contiguous indices.
-    fn create_ingredients(
-        zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>>;
-
-    /// This returns the [`TypeId`] of the ID struct, that is, the struct that wraps `salsa::Id`
-    /// and carry the name of the jar.
-    fn id_struct_type_id() -> TypeId;
-}
-
 pub struct Location {
     pub file: &'static str,
     pub line: u32,
 }
 
+/// An ingredient addressed by its parent struct and field index.
+pub(crate) trait FieldIngredient: Ingredient {}
+
 pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn debug_name(&self) -> &'static str;
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
+
+    /// The handle type for slots owned by this ingredient, if any.
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        None
+    }
 
     /// Has the value for `input` in this ingredient changed after `revision`?
     ///

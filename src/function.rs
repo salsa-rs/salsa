@@ -19,7 +19,7 @@ use crate::plumbing;
 use crate::salsa_struct::SalsaStructInDb;
 use crate::table::Table;
 use crate::table::memo::{MemoEntryType, MemoTableTypes};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, ZalsaDatabase};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -59,6 +59,9 @@ pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;
+
+    /// Initial capacity of the query's eviction policy.
+    const CAPACITY: usize = 0;
 
     /// The database that this function is associated with.
     type DbView: ?Sized + crate::Database + DatabaseView;
@@ -299,43 +302,31 @@ pub struct IngredientImpl<C: Configuration> {
 }
 
 impl<C: Configuration> IngredientImpl<C> {
-    /// Register a tracked function keyed directly by a Salsa struct.
-    pub fn create_ingredients(
-        zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-        capacity: usize,
-    ) -> Vec<Box<dyn Ingredient>> {
-        // Struct ingredients are registered before tracked functions.
-        let indices = C::SalsaStruct::<'static>::lookup_ingredient_index(zalsa);
-        vec![Self::for_jar(zalsa, first_index, capacity, indices)]
+    /// A query keyed by a Salsa struct stores its memos on that struct.
+    pub const fn jar<F>() -> Jar {
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
+            let keys = C::SalsaStruct::<'static>::lookup_ingredient_index(zalsa);
+            Self::register(zalsa, index, keys);
+        })
     }
 
-    /// Register a tracked function and the interner for its argument tuple.
-    pub fn create_ingredients_with_interner(
-        zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-        capacity: usize,
-    ) -> Vec<Box<dyn Ingredient>>
+    /// Other queries store their memos on a private argument interner.
+    pub const fn jar_with_interner<F>() -> Jar
     where
         C: crate::interned::Configuration,
     {
-        let index = first_index.successor(0);
-        let interner = crate::interned::IngredientImpl::<C>::new(index);
-        // Generated ingredient caches expect the function first and the interner second.
-        vec![
-            Self::for_jar(zalsa, first_index, capacity, index.into()),
-            Box::new(interner),
-        ]
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
+            let arguments = index.successor(0);
+            Self::register(zalsa, index, arguments.into());
+            zalsa.register_ingredient(Box::new(crate::interned::IngredientImpl::<C>::new(
+                arguments,
+            )));
+        })
     }
 
-    fn for_jar(
-        zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-        capacity: usize,
-        indices: IngredientIndices,
-    ) -> Box<dyn Ingredient> {
-        let memos = MemoSlotLookup::new(zalsa, indices, first_index);
-        Box::new(Self::new(first_index, memos, capacity))
+    fn register(zalsa: &mut Zalsa, index: IngredientIndex, keys: IngredientIndices) {
+        let memos = MemoSlotLookup::new(zalsa, keys, index);
+        zalsa.register_ingredient(Box::new(Self::new(index, memos, C::CAPACITY)));
     }
 
     fn new(
@@ -383,11 +374,10 @@ impl<C: Configuration> IngredientImpl<C> {
     /// Set eviction capacity. Only available when eviction policy supports it.
     pub fn set_capacity(db: &mut C::DbView, capacity: usize)
     where
-        C: plumbing::HasJar,
         C::Eviction: HasCapacity,
     {
         let caster = DatabaseView::downcaster(db);
-        let ingredient = db.zalsa_mut().ingredient_mut::<C::Jar, Self>();
+        let ingredient = db.zalsa_mut().ingredient_mut::<Self>();
         // A restored memo can be validated before the first direct call to this query.
         ingredient.view_caster.get_or_init(|| caster);
         ingredient.eviction.set_capacity(capacity);

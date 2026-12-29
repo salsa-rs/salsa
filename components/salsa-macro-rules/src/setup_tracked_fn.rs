@@ -112,24 +112,20 @@ macro_rules! setup_tracked_fn {
 
             struct $Configuration;
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$fn_name>()
-            }
-
             impl $zalsa::HasJar for $fn_name {
-                type Jar = $fn_name;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::TrackedFn;
+                const JAR: $zalsa::Jar = $zalsa::macro_if! {
+                    if $needs_interner {
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar_with_interner::<Self>()
+                    } else {
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar::<Self>()
+                    }
+                };
             }
 
-            impl $zalsa::HasJar for $Configuration {
-                type Jar = $fn_name;
-                const KIND: $zalsa::JarKind = <$fn_name as $zalsa::HasJar>::KIND;
-            }
+            $zalsa::register_jar! { <$fn_name as $zalsa::HasJar>::JAR }
 
-            static $FN_CACHE: $zalsa::IngredientCache<
-                $zalsa::function::IngredientImpl<$Configuration>,
-                $fn_name,
-            > = $zalsa::IngredientCache::new();
+            static $FN_CACHE: $zalsa::IngredientCache<$zalsa::function::IngredientImpl<$Configuration>> =
+                $zalsa::IngredientCache::new();
 
             // `f(db, file)` stores its memo on `file`. For `f(db, file, offset)`,
             // the memo lives on the interned `(file, offset)` pair.
@@ -144,11 +140,8 @@ macro_rules! setup_tracked_fn {
 
                     type $SalsaStruct<$db_lt> = $zalsa::function::InternedArguments<$db_lt, $Configuration>;
 
-                    static $INTERN_CACHE: $zalsa::IngredientCache<
-                        $zalsa::interned::IngredientImpl<$Configuration>,
-                        $fn_name,
-                        1,
-                    > = $zalsa::IngredientCache::new();
+                    static $INTERN_CACHE: $zalsa::IngredientCache<$zalsa::interned::IngredientImpl<$Configuration>> =
+                        $zalsa::IngredientCache::new();
 
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
@@ -215,6 +208,7 @@ macro_rules! setup_tracked_fn {
                 };
                 const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::", )? stringify!($fn_name));
                 const PERSIST: bool = $persist;
+                const CAPACITY: usize = $capacity;
 
                 type DbView = dyn $Db;
 
@@ -302,29 +296,6 @@ macro_rules! setup_tracked_fn {
                     ) -> ::std::result::Result<Self::Output<'static>, D::Error> {
                         $zalsa::serde::Deserialize::deserialize(deserializer)
                     }
-                }
-            }
-
-            impl $zalsa::Jar for $fn_name {
-                fn create_ingredients(
-                    zalsa: &mut $zalsa::Zalsa,
-                    first_index: $zalsa::IngredientIndex,
-                ) -> Vec<Box<dyn $zalsa::Ingredient>> {
-                    $zalsa::macro_if! {
-                        if $needs_interner {
-                            $zalsa::function::IngredientImpl::<$Configuration>::create_ingredients_with_interner(
-                                zalsa, first_index, $capacity,
-                            )
-                        } else {
-                            $zalsa::function::IngredientImpl::<$Configuration>::create_ingredients(
-                                zalsa, first_index, $capacity,
-                            )
-                        }
-                    }
-                }
-
-                fn id_struct_type_id() -> $zalsa::TypeId {
-                    $zalsa::TypeId::of::<$SalsaStruct<'static>>()
                 }
             }
 

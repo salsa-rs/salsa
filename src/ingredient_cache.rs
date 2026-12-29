@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use crate::ingredient::{Ingredient, Jar};
+use crate::ingredient::Ingredient;
 #[cfg(feature = "inventory")]
 use crate::sync::atomic::AtomicU32;
 #[cfg(not(feature = "inventory"))]
@@ -10,27 +10,26 @@ use crate::zalsa::Zalsa;
 
 type Invariant<T> = PhantomData<fn(T) -> T>;
 
-/// Caches the index of ingredient `I` at `OFFSET` in jar `J`.
+/// Caches the index of the unique ingredient of type `I`.
 ///
-/// With inventory, databases share an index only when their jar ranges and
-/// ingredient types match. Other databases resolve the jar locally.
-/// Without inventory, an index is specific to one storage nonce.
-pub struct IngredientCache<I, J, const OFFSET: u32 = 0> {
+/// With inventory, databases share indices only when their ingredient types
+/// match in order. Without inventory, an index is specific to a storage nonce.
+pub struct IngredientCache<I> {
     #[cfg(feature = "inventory")]
     index: AtomicU32,
     #[cfg(not(feature = "inventory"))]
     nonce_and_index: AtomicU64,
-    // An initialized cache must keep its exact ingredient and jar types.
-    marker: Invariant<(I, J)>,
+    // An initialized cache must keep its exact ingredient type.
+    marker: Invariant<I>,
 }
 
-impl<I, J, const OFFSET: u32> Default for IngredientCache<I, J, OFFSET> {
+impl<I> Default for IngredientCache<I> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<I, J, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
+impl<I> IngredientCache<I> {
     pub const fn new() -> Self {
         Self {
             #[cfg(feature = "inventory")]
@@ -42,7 +41,7 @@ impl<I, J, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
     }
 }
 
-impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
+impl<I: Ingredient> IngredientCache<I> {
     /// Resolve this ingredient in `zalsa`. Panics on a mismatched registration.
     #[inline]
     pub fn get<'db>(&self, zalsa: &'db Zalsa) -> &'db I {
@@ -83,7 +82,7 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
         zalsa: &'db Zalsa,
         #[cfg(not(feature = "inventory"))] cache_was_empty: bool,
     ) -> &'db I {
-        let index = zalsa.ingredient_index_for_jar::<J>(OFFSET);
+        let index = zalsa.ingredient_index_of::<I>();
         let ingredient = zalsa.lookup_ingredient(index).assert_type::<I>();
         let index = index.as_u32();
 
@@ -119,17 +118,27 @@ impl<I: Ingredient, J: Jar, const OFFSET: u32> IngredientCache<I, J, OFFSET> {
 mod tests {
     use super::*;
     use crate as salsa;
-    use crate::accumulator::{IngredientImpl, JarImpl};
-    use crate::zalsa::ErasedJar;
+    use crate::accumulator::IngredientImpl;
+    use crate::zalsa::HasJar;
 
     #[salsa::accumulator]
     struct Item;
 
     #[test]
     fn duplicate_registrations_share_cached_indices() {
+        struct Alias;
+
+        impl HasJar for Alias {
+            const JAR: crate::zalsa::Jar = Item::JAR;
+        }
+
         let a = Zalsa::new(None, vec![]);
-        let b = Zalsa::new(None, vec![ErasedJar::erase::<Item>()]);
-        let cache = IngredientCache::<IngredientImpl<Item>, JarImpl<Item>>::new();
+        let b = Zalsa::new(None, vec![Item::JAR, Alias::JAR]);
+        assert_eq!(
+            b.lookup_jar_by_type::<Alias>(),
+            b.lookup_jar_by_type::<Item>()
+        );
+        let cache = IngredientCache::<IngredientImpl<Item>>::new();
 
         let item = cache.get(&b);
         let index = cache.index.load(Ordering::Relaxed);
@@ -141,26 +150,10 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "is not of type")]
-    fn wrong_ingredient_type() {
-        #[salsa::accumulator]
-        struct Other;
-
-        let db = Zalsa::new(None, vec![]);
-        IngredientCache::<IngredientImpl<Other>, JarImpl<Item>>::new().get(&db);
-    }
-
-    #[test]
-    #[should_panic(expected = "ingredient offset outside the jar")]
-    fn offset_past_the_end_of_the_jar() {
-        let db = Zalsa::new(None, vec![]);
-        IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, 1>::new().get(&db);
-    }
-
-    #[test]
-    #[should_panic(expected = "ingredient offset outside the jar")]
-    fn offset_cannot_wrap_around() {
-        let db = Zalsa::new(None, vec![]);
-        IngredientCache::<IngredientImpl<Item>, JarImpl<Item>, { u32::MAX }>::new().get(&db);
+    #[should_panic(expected = "duplicate ingredient type")]
+    fn duplicate_ingredient_is_rejected() {
+        let mut db = Zalsa::new(None, vec![]);
+        let index = db.lookup_jar_by_type::<Item>();
+        db.register_ingredient(Box::new(IngredientImpl::<Item>::new(index)));
     }
 }

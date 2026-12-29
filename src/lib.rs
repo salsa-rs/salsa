@@ -350,7 +350,7 @@ pub mod plumbing {
     pub use crate::database::{Database, DatabaseDownCaster, DatabaseView, current_revision};
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
-    pub use crate::ingredient::{Ingredient, Jar, Location};
+    pub use crate::ingredient::{Ingredient, Location};
     pub use crate::ingredient_cache::IngredientCache;
     pub use crate::interned::{HashEqLike, Lookup};
     pub use crate::key::DatabaseKeyIndex;
@@ -367,8 +367,7 @@ pub mod plumbing {
     pub use crate::storage::{HasStorage, Storage};
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
     pub use crate::zalsa::{
-        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas,
-        register_jar,
+        HasJar, IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas, register_jar,
     };
     pub use crate::zalsa_local::ZalsaLocal;
 
@@ -393,22 +392,20 @@ pub mod plumbing {
 
     #[cfg(feature = "accumulator")]
     pub mod accumulator {
-        pub use crate::accumulator::{IngredientImpl, JarImpl};
+        pub use crate::accumulator::IngredientImpl;
     }
 
     pub mod input {
         pub use crate::input::input_field::FieldIngredientImpl;
         pub use crate::input::setter::SetterImpl;
         pub use crate::input::singleton::{NotSingleton, Singleton};
-        pub use crate::input::{
-            Configuration, HasBuilder, IngredientImpl, JarImpl, Value, new_input,
-        };
+        pub use crate::input::{Configuration, HasBuilder, IngredientImpl, Value, new_input};
     }
 
     pub mod interned {
         pub use crate::interned::{
-            Configuration, DefaultRevisions, IngredientImpl, JarImpl, RevisionArray, Value,
-            history_len, intern, intern_id, needs_box,
+            Configuration, DefaultRevisions, IngredientImpl, RevisionArray, Value, history_len,
+            intern, intern_id, needs_box,
         };
     }
 
@@ -422,8 +419,6 @@ pub mod plumbing {
 
     pub mod tracked_struct {
         pub use crate::tracked_struct::tracked_field::FieldIngredientImpl;
-        pub use crate::tracked_struct::{
-            Configuration, IngredientImpl, JarImpl, Value, new_struct,
-        };
+        pub use crate::tracked_struct::{Configuration, IngredientImpl, Value, new_struct};
     }
 }

@@ -15,10 +15,10 @@ use crate::ingredient::Ingredient;
 use crate::ingredient_cache::IngredientCache;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, Jar};
+use crate::plumbing;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, Zalsas};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::{QueryEdge, ZalsaLocal};
 use crate::{Durability, Id, Revision, Runtime};
 
@@ -65,7 +65,7 @@ pub trait Configuration: Any {
 
     /// Returns the shared cache for this input type's ingredient index.
     /// Each lookup resolves the ingredient in the supplied database.
-    fn cache() -> &'static IngredientCache<IngredientImpl<Self>, JarImpl<Self>>
+    fn cache() -> &'static IngredientCache<IngredientImpl<Self>>
     where
         Self: Sized;
 
@@ -89,37 +89,6 @@ pub trait Configuration: Any {
         D: plumbing::serde::Deserializer<'de>;
 }
 
-pub struct JarImpl<C: Configuration> {
-    _phantom: std::marker::PhantomData<C>,
-}
-
-impl<C: Configuration> Default for JarImpl<C> {
-    fn default() -> Self {
-        Self {
-            _phantom: Default::default(),
-        }
-    }
-}
-
-impl<C: Configuration> Jar for JarImpl<C> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        struct_index: crate::zalsa::IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        let struct_ingredient: IngredientImpl<C> = IngredientImpl::new(struct_index);
-
-        std::iter::once(Box::new(struct_ingredient) as _)
-            .chain((0..C::FIELD_DEBUG_NAMES.len()).map(|field_index| {
-                Box::new(<FieldIngredientImpl<C>>::new(struct_index, field_index)) as _
-            }))
-            .collect()
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<C::Struct>()
-    }
-}
-
 pub struct IngredientImpl<C: Configuration> {
     ingredient_index: IngredientIndex,
     singleton: C::Singleton,
@@ -140,6 +109,15 @@ pub fn new_input<C: Configuration>(
 }
 
 impl<C: Configuration> IngredientImpl<C> {
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+            for field in 0..C::FIELD_DEBUG_NAMES.len() {
+                zalsa.register_field(FieldIngredientImpl::<C>::new(index, field));
+            }
+        })
+    }
+
     fn new(index: IngredientIndex) -> Self {
         Self {
             ingredient_index: index,
@@ -350,6 +328,10 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
 
     fn debug_name(&self) -> &'static str {
         C::DEBUG_NAME
+    }
+
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<C::Struct>())
     }
 
     fn jar_kind(&self) -> JarKind {

@@ -26,7 +26,7 @@ struct Db {
 impl salsa::Database for Db {}
 
 fn databases_with_shifted_indices() -> (Db, Db) {
-    use salsa::plumbing::{HasJar, JarKind, ZalsaDatabase, accumulator::JarImpl};
+    use salsa::plumbing::{HasJar, Jar, ZalsaDatabase, accumulator::IngredientImpl};
 
     // Using #[salsa::accumulator] would register Extra in both databases.
     struct Extra;
@@ -40,8 +40,7 @@ fn databases_with_shifted_indices() -> (Db, Db) {
     }
 
     impl HasJar for Extra {
-        type Jar = JarImpl<Self>;
-        const KIND: JarKind = JarKind::Struct;
+        const JAR: Jar = IngredientImpl::<Self>::jar();
     }
 
     let a = Db::default();
