@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 
-use crate::table::Slot;
-use crate::table::memo::MemoTableWithTypes;
+use super::memo::MemoTableWithTypes;
+use super::{Slot, split_id};
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::{Id, IngredientIndex};
 
@@ -92,7 +92,17 @@ impl<T: Slot> MemoSlotLookup for SingleIngredientLookup<T> {
         zalsa: &'db Zalsa,
         id: Id,
     ) -> (MemoTableWithTypes<'db>, MemoIngredientIndex) {
-        (zalsa.memos::<T>(id), self.index)
+        let (page, slot) = split_id(id);
+        let page = zalsa.table().page::<T>(page);
+        let slot = page.get_raw(slot);
+
+        // SAFETY: The page checks the slot's type and initialization.
+        // `Slot::memos` permits a shared borrow for the current revision,
+        // which the borrow of `zalsa` keeps fixed.
+        let memos = unsafe { &*T::memos(slot, zalsa.current_revision()) };
+        // SAFETY: The page owns the type list used to populate this slot.
+        let memos = unsafe { page.0.memo_types.attach_memos(memos) };
+        (memos, self.index)
     }
 
     #[inline]
@@ -128,14 +138,22 @@ impl MemoSlotLookup for MultiIngredientLookup {
         }
     }
 
-    #[inline]
     fn lookup<'db>(
         &self,
         zalsa: &'db Zalsa,
         id: Id,
     ) -> (MemoTableWithTypes<'db>, MemoIngredientIndex) {
-        let (ingredient, memos) = zalsa.dyn_memos(id);
-        (memos, self.index_for_ingredient(ingredient))
+        let (page, slot) = split_id(id);
+        let page = &zalsa.table().pages[page.0];
+        let index = self.index_for_ingredient(page.ingredient);
+
+        // SAFETY: The page checks initialization and supplies the matching vtable.
+        // `Slot::memos` permits a shared borrow for the current revision,
+        // which the borrow of `zalsa` keeps fixed.
+        let memos = unsafe { &*(page.slot_vtable.memos)(page.get(slot), zalsa.current_revision()) };
+        // SAFETY: The page owns the type list used to populate this slot.
+        let memos = unsafe { page.memo_types.attach_memos(memos) };
+        (memos, index)
     }
 
     #[inline]

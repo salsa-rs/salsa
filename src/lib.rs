@@ -271,7 +271,6 @@ mod ingredient_cache;
 mod input;
 mod interned;
 mod key;
-mod memo_ingredient_indices;
 mod return_mode;
 mod revision;
 mod runtime;
@@ -354,9 +353,6 @@ pub mod plumbing {
     pub use crate::ingredient_cache::IngredientCache;
     pub use crate::interned::{HashEqLike, Lookup};
     pub use crate::key::DatabaseKeyIndex;
-    pub use crate::memo_ingredient_indices::{
-        IngredientIndices, MultiIngredientLookup, SingleIngredientLookup,
-    };
     pub use crate::revision::{AtomicRevision, Revision};
     pub use crate::runtime::{Runtime, Stamp, stamp};
     pub use crate::salsa_struct::{SalsaStructInDb, assert_supertype_no_overlap};
@@ -365,6 +361,9 @@ pub mod plumbing {
         assert_salsa_value,
     };
     pub use crate::storage::{HasStorage, Storage};
+    pub use crate::table::lookup::{
+        IngredientIndices, MultiIngredientLookup, SingleIngredientLookup,
+    };
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
     pub use crate::zalsa::{
         HasJar, IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas, register_jar,

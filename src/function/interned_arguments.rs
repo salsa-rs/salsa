@@ -3,8 +3,8 @@ use std::marker::PhantomData;
 
 use crate::id::{AsId, FromId};
 use crate::interned;
-use crate::memo_ingredient_indices::{IngredientIndices, SingleIngredientLookup};
 use crate::salsa_struct::SalsaStructInDb;
+use crate::table::lookup::{IngredientIndices, SingleIngredientLookup};
 use crate::zalsa::Zalsa;
 use crate::{DatabaseKeyIndex, Id};
 
