@@ -1891,7 +1891,8 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: The exclusive table borrow makes us the only writer to this page.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let (allocated_id, value) = unsafe {
                     table
                         .page(page_idx)

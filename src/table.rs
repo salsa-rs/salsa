@@ -531,6 +531,8 @@ impl<'db, T: Slot> PageView<'db, T> {
     }
 
     /// Locate the next unpublished slot, if the page has space.
+    /// This does not reserve the slot. Repeated calls return the same slot
+    /// until a value is inserted.
     #[inline]
     pub(crate) fn next_slot(self, page: PageIndex) -> Option<UninitSlot<'db, T>> {
         let index = self.0.allocated.load(Ordering::Acquire) as usize;
@@ -561,7 +563,8 @@ impl<'db, T: Slot> UninitSlot<'db, T> {
     /// # Safety
     ///
     /// The caller must be the only writer to this page from the call to
-    /// `PageView::next_slot` until this method returns.
+    /// [`PageView::next_slot`] until this method returns. No slots may have
+    /// been inserted into this page since that call.
     #[inline]
     pub(crate) unsafe fn insert(self, value: T) -> (Id, &'db T) {
         let page = self.page.0;
