@@ -25,7 +25,7 @@ use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
-use crate::table::{PageIndex, Slot, Table};
+use crate::table::{PageIndex, Slot, Table, UninitSlot};
 use crate::tracked_struct::{Identity, IdentityMap};
 use crate::zalsa::{IngredientIndex, Zalsa, Zalsas};
 use crate::{Cancelled, Id, Revision};
@@ -105,45 +105,35 @@ impl ZalsaLocal {
             .for_each(|(ingredient, page)| table.record_unfilled_page(ingredient, page));
     }
 
-    /// Allocate a slot using this handle's cached page for `ingredient`.
-    /// The page index belongs to the table paired with this local state.
-    ///
-    /// Run user code before calling this method. A nested allocation on the
-    /// same handle panics.
-    pub(crate) fn allocate<'db, T: Slot>(
-        zalsas: Zalsas<'db>,
+    /// Reserve the next slot for `ingredient`. Reserving another slot on the
+    /// same handle before inserting or dropping this one panics.
+    #[inline]
+    pub(crate) fn vacant_slot<T: Slot>(
+        zalsas: Zalsas<'_>,
         ingredient: IngredientIndex,
-        mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
+    ) -> VacantSlot<'_, T> {
         let (zalsa, local) = zalsas.into_tuple();
 
         // Growing the map or allocating a page can call back into Salsa through
-        // the global allocator. Keep the borrow until the slot is initialized.
-        let most_recent_pages = local.most_recent_pages.borrow_mut();
-
-        // Fast-path, we already have an unfilled page available.
-        if let Some(&page) = most_recent_pages.get(&ingredient) {
-            let page_ref = zalsa.table().page::<T>(page);
-
-            // SAFETY: This handle exclusively owns the cached page for writing.
-            // The cache borrow prevents a nested allocation on this handle.
-            match unsafe { page_ref.allocate(page, value) } {
-                Ok((id, value)) => return (id, value),
-                Err(v) => value = v,
-            }
+        // the global allocator. Keep the borrow until the slot is published.
+        let mut pages = local.most_recent_pages.borrow_mut();
+        let slot = pages
+            .get(&ingredient)
+            .and_then(|&index| zalsa.table().page::<T>(index).next_slot(index))
+            .unwrap_or_else(|| Self::vacant_slot_cold(zalsa, &mut pages, ingredient));
+        VacantSlot {
+            slot,
+            _pages: pages,
         }
-
-        Self::allocate_cold(zalsa, most_recent_pages, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
-    fn allocate_cold<'db, T: Slot>(
+    fn vacant_slot_cold<'db, T: Slot>(
         zalsa: &'db Zalsa,
-        mut most_recent_pages: RefMut<'_, FxHashMap<IngredientIndex, PageIndex>>,
+        pages: &mut FxHashMap<IngredientIndex, PageIndex>,
         ingredient: IngredientIndex,
-        mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
+    ) -> UninitSlot<'db, T> {
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
@@ -151,33 +141,18 @@ impl ZalsaLocal {
                 .shared()
         };
 
-        // Find the most recent page, pushing a page if needed
-        let mut page = *most_recent_pages.entry(ingredient).or_insert_with(|| {
+        let index = pages.entry(ingredient).or_insert_with(|| {
             zalsa
                 .table()
                 .fetch_or_push_page::<T>(ingredient, memo_types)
         });
 
         loop {
-            // Try to allocate an entry on that page
-            let page_ref = zalsa.table().page::<T>(page);
-
-            // SAFETY: This handle exclusively owns the cached page for writing.
-            // The cache borrow prevents a nested allocation on this handle.
-            match unsafe { page_ref.allocate(page, value) } {
-                // If successful, return
-                Ok((id, value)) => return (id, value),
-
-                // Otherwise, create a new page and try again.
-                //
-                // Note that we could try fetching a page again, but as we just filled one up
-                // it is unlikely that there is a non-full one available.
-                Err(v) => {
-                    value = v;
-                    page = zalsa.table().push_page::<T>(ingredient, memo_types());
-                    most_recent_pages.insert(ingredient, page);
-                }
+            let page = zalsa.table().page::<T>(*index);
+            if let Some(slot) = page.next_slot(*index) {
+                return slot;
             }
+            *index = zalsa.table().push_page::<T>(ingredient, memo_types());
         }
     }
 
@@ -419,6 +394,25 @@ impl ZalsaLocal {
 //   inconsistent state
 // - neither can `query_stack` as we require the closures accessing it to be `UnwindSafe`
 impl std::panic::RefUnwindSafe for ZalsaLocal {}
+
+/// Exclusive access to the next slot on a page. Dropping the reservation
+/// without inserting leaves the slot available for the next allocation.
+pub(crate) struct VacantSlot<'db, T: Slot> {
+    slot: UninitSlot<'db, T>,
+    _pages: RefMut<'db, FxHashMap<IngredientIndex, PageIndex>>,
+}
+
+impl<'db, T: Slot> VacantSlot<'db, T> {
+    pub(crate) fn id(&self) -> Id {
+        self.slot.id()
+    }
+
+    pub(crate) fn insert(self, value: T) -> (Id, &'db T) {
+        // SAFETY: This handle owns the page for writing. The cache borrow
+        // prevents another reservation between selecting the ID and publishing it.
+        unsafe { self.slot.insert(value) }
+    }
+}
 
 /// Summarizes "all the inputs that a query used" and "all the outputs it has written to".
 #[derive(Debug)]

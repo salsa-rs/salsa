@@ -657,18 +657,20 @@ where
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) = ZalsaLocal::allocate(zalsas, self.ingredient_index, |id| Value::<C> {
+        let slot = ZalsaLocal::vacant_slot(zalsas, self.ingredient_index);
+        let value = Value::<C> {
             shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
             lru: LruEntry {
                 link: LinkedListLink::new(),
-                id: UnsafeCell::new(id),
+                id: UnsafeCell::new(slot.id()),
                 last_interned_at: AtomicRevision::new(last_interned_at),
             },
             // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
             fields: UnsafeCell::new(unsafe { self.to_internal_data(fields) }),
             memos: UnsafeCell::new(MemoTable::default()),
             durability: AtomicDurability::new(durability),
-        });
+        };
+        let (id, value) = slot.insert(value);
 
         // Insert the newly allocated value.
         // SAFETY: We hold this ingredient's shard lock, and `value` is the live, stable value that
@@ -1893,8 +1895,9 @@ mod persistence {
                 let (allocated_id, value) = unsafe {
                     table
                         .page(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                 };
 
                 assert_eq!(

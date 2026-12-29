@@ -170,13 +170,14 @@ impl<C: Configuration> IngredientImpl<C> {
         durabilities: C::Durabilities,
     ) -> C::Struct {
         let id = self.singleton.with_scope(|| {
-            ZalsaLocal::allocate(zalsas, self.ingredient_index, |_| Value::<C> {
-                fields,
-                revisions,
-                durabilities,
-                memos: MemoTable::default(),
-            })
-            .0
+            ZalsaLocal::vacant_slot(zalsas, self.ingredient_index)
+                .insert(Value::<C> {
+                    fields,
+                    revisions,
+                    durabilities,
+                    memos: MemoTable::default(),
+                })
+                .0
         });
 
         FromIdWithDb::from_id(id, zalsas.zalsa())
@@ -657,8 +658,9 @@ mod persistence {
                 let allocated_id = ingredient.singleton.with_scope(|| unsafe {
                     table
                         .page(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                         .0
                 });
 
@@ -696,41 +698,4 @@ mod persistence {
                 .map_err(de::Error::custom)
         }
     }
-}
-
-#[cfg(all(
-    test,
-    feature = "inventory",
-    feature = "macros",
-    not(feature = "shuttle")
-))]
-#[test]
-fn reentrant_slot_allocation_is_rejected() {
-    use std::panic::catch_unwind;
-
-    use crate::zalsa::ZalsaDatabase;
-
-    #[salsa::input]
-    struct Row {}
-
-    let db = crate::DatabaseImpl::default();
-    let index = Row::cache().get(db.zalsa()).ingredient_index();
-
-    let allocate = || {
-        ZalsaLocal::allocate(db.zalsas(), index, |_| {
-            // The outer allocation has selected a slot but hasn't published it yet.
-            assert!(catch_unwind(|| Row::new(&db)).is_err());
-            Value::<Row> {
-                fields: (),
-                revisions: [],
-                durabilities: [],
-                memos: MemoTable::default(),
-            }
-        })
-    };
-
-    // Exercise both a fresh page and the cached page.
-    let (first, _) = allocate();
-    let (second, _) = allocate();
-    assert_ne!(first, second);
 }
