@@ -569,7 +569,14 @@ impl<'db, T: Slot> UninitSlot<'db, T> {
         let data = page.data.cast::<PageDataEntry<T>>();
         // SAFETY: `next_slot` checked the index. The caller has kept the slot
         // unpublished and has exclusive write access to it.
-        let value: &T = unsafe { (*UnsafeCell::raw_get(data.as_ptr().add(index.0))).write(value) };
+        let value = unsafe {
+            let slot = UnsafeCell::raw_get(data.as_ptr().add(index.0)).cast::<T>();
+            slot.write(value);
+            // Derive `&T` directly from the page pointer. Writes through that
+            // pointer to `UnsafeCell` fields can invalidate a reborrow of the
+            // `&mut T` returned by `MaybeUninit::write`.
+            &*slot
+        };
         page.allocated
             .store((index.0 + 1) as u32, Ordering::Release);
         (self.id, value)
