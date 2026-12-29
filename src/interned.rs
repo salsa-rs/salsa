@@ -150,7 +150,7 @@ unsafe impl Send for IngredientShard {}
 
 // SAFETY: `shard` is immutable. Its lock protects LRU links and ID changes.
 // Unlocked ID reads require exclusive storage access or validation against reuse.
-// Revision and durability are atomic and only published after the fields and memos are ready.
+// Revision and durability are atomic and only published after the ID, fields and memos are ready.
 // `fields` is mutated only while holding that lock after stale-slot reuse guarantees no references
 // remain, and is read only while holding the lock or after `assert_validated` prevents reuse.
 // `memos` supports concurrent shared access, and is mutated only with
@@ -190,7 +190,7 @@ where
     /// Keeping this byte outside `LruEntry` lets it occupy padding in the outer value;
     /// adding it to the already aligned entry would increase the entry's size.
     /// Writers hold the shard lock. Readers may observe non-reusable durability without the
-    /// lock, so it must only be published after initializing the fields and memos and removing
+    /// lock, so it must only be published after initializing the ID, fields and memos and removing
     /// the value from the LRU. A non-reusable value never becomes reusable again.
     durability: AtomicDurability,
 }
@@ -218,7 +218,7 @@ struct LruEntry {
     id: Cell<Id>,
 
     /// The revision the value was most recently interned in. Writers hold the shard lock
-    /// and release-publish this only after the fields and memos are ready to read.
+    /// and release-publish this only after the ID, fields and memos are ready to read.
     last_interned_at: AtomicRevision,
 }
 
@@ -592,7 +592,7 @@ where
         }
 
         // Either atomic can allow a reader to access the slot without locking. Publish only
-        // after the new fields, empty memo table and LRU membership are consistent. Doing this
+        // after the new ID, fields, empty memo table and LRU membership are consistent. Doing this
         // before dropping the old fields also leaves a valid slot if their destructor panics.
         value.durability.store(durability);
         value.lru.last_interned_at.store(last_interned_at);
