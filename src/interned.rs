@@ -1,6 +1,6 @@
 use std::any::TypeId;
 use std::borrow::Cow;
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt;
 use std::hash::{BuildHasher, Hash};
 use std::marker::PhantomData;
@@ -143,12 +143,13 @@ impl Default for IngredientShard {
     }
 }
 
-// SAFETY: `IngredientShard` is only accessed through its mutex. Its LRU contains pointers to live,
-// stable values from this ingredient, and those pointers and their links are accessed only while
-// holding that mutex.
+// SAFETY: The key map and LRU point into stable table slots that outlive the
+// shard. Moving the shard leaves the slots in place. Its mutex protects the
+// map and links, and the pointed-to fields are `Send + Sync` via `InternedData`.
 unsafe impl Send for IngredientShard {}
 
-// SAFETY: `shard` is immutable. LRU links and IDs are protected by the shard lock.
+// SAFETY: `shard` is immutable. Its lock protects LRU links and ID changes.
+// Unlocked ID reads require exclusive storage access or validation against reuse.
 // Revision and durability are atomic and only published after the fields and memos are ready.
 // `fields` is mutated only while holding that lock after stale-slot reuse guarantees no references
 // remain, and is read only while holding the lock or after `assert_validated` prevents reuse.
@@ -212,8 +213,9 @@ struct LruEntry {
     /// However, reusing a slot invalidates the previous ID, so queries that
     /// *create* a reusable interned value record dependency edges to ensure the
     /// value is re-interned with a new ID.
-    /// Only accessed while holding the shard lock or with exclusive database access.
-    id: UnsafeCell<Id>,
+    /// Writers hold the shard lock. Readers hold the lock, have validated the
+    /// slot for this revision, or have exclusive access to the database.
+    id: Cell<Id>,
 
     /// The revision the value was most recently interned in. Writers hold the shard lock
     /// and release-publish this only after the fields and memos are ready to read.
@@ -442,8 +444,7 @@ where
             // SAFETY: Values remain allocated for the lifetime of the database.
             let value = unsafe { value.value::<C>() };
 
-            // SAFETY: We hold the lock for the shard containing the value.
-            let id = unsafe { *value.lru.id.get() };
+            let id = value.lru.id.get();
             let mut durability = value.durability.load();
             let index = self.database_key_index(id);
 
@@ -582,8 +583,7 @@ where
         // references to its fields remain. We still hold the shard lock.
         let old_fields = unsafe { std::mem::replace(&mut *value.fields.get(), new_fields) };
 
-        // SAFETY: We hold the shard lock, which protects the ID.
-        unsafe { *value.lru.id.get() = slot.new_id };
+        value.lru.id.set(slot.new_id);
 
         shard.key_map.insert_unique(hash, value_key, hasher);
 
@@ -643,7 +643,7 @@ where
             shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
             lru: LruEntry {
                 link: LinkedListLink::new(),
-                id: UnsafeCell::new(slot.id()),
+                id: Cell::new(slot.id()),
                 last_interned_at: AtomicRevision::new(last_interned_at),
             },
             // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
@@ -715,8 +715,7 @@ where
         }
 
         let durability = value.durability.load();
-        // SAFETY: We hold the shard lock, which protects the ID.
-        let id = unsafe { *value.lru.id.get() };
+        let id = value.lru.id.get();
         let reusable = should_link_in_lru::<C>(id, durability);
         let value_key = ValueKey::new(value);
 
@@ -754,12 +753,7 @@ where
         shard: &IngredientShard,
     ) -> Option<(ReusableSlot, &Value<C>)> {
         /// Finds the least-recently-used stale slot whose generation can be incremented.
-        ///
-        /// # Safety
-        ///
-        /// The caller must hold `shard`'s lock, and every pointer in its LRU must refer to a live
-        /// `LruEntry` belonging to the shard.
-        unsafe fn inner<R: RevisionQueueConfiguration>(
+        fn inner<R: RevisionQueueConfiguration>(
             revision_queue: &RevisionQueue<R>,
             current_revision: Revision,
             shard: &IngredientShard,
@@ -775,8 +769,7 @@ where
             // We should never reuse a value that was accessed in the current revision.
             assert!(last_interned_at < current_revision);
 
-            // SAFETY: We hold the shard lock, which protects the ID.
-            let old_id = unsafe { *entry.id.get() };
+            let old_id = entry.id.get();
             let new_id = old_id.next_generation().expect("exhausted slot in LRU");
             Some(ReusableSlot {
                 entry: UnsafeRef::into_raw(entry),
@@ -785,8 +778,7 @@ where
             })
         }
 
-        // SAFETY: Guaranteed by the caller.
-        let slot = unsafe { inner(&self.revision_queue, current_revision, shard) }?;
+        let slot = inner(&self.revision_queue, current_revision, shard)?;
 
         // SAFETY: The caller guarantees that this is a shard from `self`. Its LRU contains only
         // entries produced by `LruEntry::ptr_from_value` for stable values allocated by this
@@ -904,8 +896,7 @@ where
 
         debug_assert_eq!(
             id,
-            // SAFETY: Validation prevents reuse, so the slot's ID cannot change while it is read.
-            unsafe { *value.lru.id.get() },
+            value.lru.id.get(),
             "Interned ID for `{}` refers to a reused slot",
             C::DEBUG_NAME,
         );
@@ -969,12 +960,10 @@ where
                     .lru
                     .last_interned_at
                     .store(last_interned_at.max(zalsa.current_revision()));
-                // SAFETY: We hold the lock for the shard containing the value.
-                unsafe { *value.lru.id.get() }
+                value.lru.id.get()
             } else {
-                // SAFETY: The caller guarantees the shard is locked or the database's
-                // storage is exclusively accessible, so the ID cannot be modified.
-                unsafe { *value.lru.id.get() }
+                // The caller holds all shard locks or has exclusive storage access.
+                value.lru.id.get()
             };
 
             StructEntry {
@@ -1022,12 +1011,6 @@ impl ValueKey {
         unsafe { &*self.0.as_ptr().cast::<Value<C>>() }
     }
 }
-
-// SAFETY: Values remain allocated until after the ingredient and its key map are dropped.
-// Access to their mutable state is synchronized by the corresponding shard lock.
-unsafe impl Send for ValueKey {}
-// SAFETY: See the `Send` implementation above.
-unsafe impl Sync for ValueKey {}
 
 /// Inserts a value pointer while keeping the hasher and rehashing logic independent of `C`.
 fn insert_unique_erased(
@@ -1099,8 +1082,7 @@ where
         // SAFETY: `value.shard` is guaranteed to be in-bounds for `self.shards`.
         let _shard = unsafe { self.shards.get_unchecked(value.shard as usize) }.lock();
 
-        // SAFETY: We hold the lock for the shard containing the value.
-        let id = unsafe { *value.lru.id.get() };
+        let id = value.lru.id.get();
 
         // The slot was reused.
         if id.generation() > input.generation() {
@@ -1704,7 +1686,7 @@ impl<T: Clone> Lookup<Vec<T>> for Cow<'_, [T]> {
 
 #[cfg(feature = "persistence")]
 mod persistence {
-    use std::cell::UnsafeCell;
+    use std::cell::{Cell, UnsafeCell};
     use std::fmt;
     use std::hash::BuildHasher;
 
@@ -1743,9 +1725,8 @@ mod persistence {
             let mut map = serializer.serialize_map(Some(count))?;
 
             for (_, value) in zalsa.table().slots_of::<Value<C>>() {
-                // SAFETY: The safety invariant of `Ingredient::serialize` ensures we have exclusive access
-                // to the database.
-                let id = unsafe { *value.lru.id.get() };
+                // Serialization holds exclusive database access.
+                let id = value.lru.id.get();
 
                 map.serialize_entry(&id.as_bits(), value)?;
             }
@@ -1859,7 +1840,7 @@ mod persistence {
                     shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
                     lru: LruEntry {
                         link: LinkedListLink::new(),
-                        id: UnsafeCell::new(id),
+                        id: Cell::new(id),
                         last_interned_at: AtomicRevision::new(value.last_interned_at),
                     },
                     fields: UnsafeCell::new(value.fields.0),
@@ -2057,8 +2038,7 @@ mod tests {
         {
             let _guard = names(db.zalsa()).shards[shard_index].lock();
             let value = db.zalsa().table().get::<Value<Name>>(first);
-            // SAFETY: We hold the shard lock, and no other query has used the slot.
-            unsafe { *value.lru.id.get() = first.with_generation(u32::MAX - 1) };
+            value.lru.id.set(first.with_generation(u32::MAX - 1));
         }
 
         db.zalsa_mut().into_inner().new_revision();
