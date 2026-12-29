@@ -108,7 +108,7 @@ macro_rules! setup_tracked_struct {
         ]
     ) => {
         $(#[$attr])*
-        #[derive(Copy, Clone, PartialEq, Eq, Hash)]
+        #[derive(Copy, Clone, PartialEq, Eq, Hash, ::salsa::SalsaValue)]
         $vis struct $Struct<$db_lt>(
             ::salsa::Id,
             ::std::marker::PhantomData<fn() -> &$db_lt ()>
@@ -320,8 +320,6 @@ macro_rules! setup_tracked_struct {
                     }
                 }
             }
-
-            unsafe impl $zalsa::SalsaValue for $Struct<'_> {}
 
             impl<$db_lt> $Struct<$db_lt> {
                 pub fn $new_fn<$Db>(db: &$db_lt $Db, $($field_id: $field_ty),*) -> Self
