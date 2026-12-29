@@ -253,6 +253,9 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+#[cfg(test)]
+extern crate self as salsa;
+
 #[cfg(feature = "accumulator")]
 mod accumulator;
 mod active_query;

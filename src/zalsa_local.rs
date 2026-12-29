@@ -1,5 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{RefCell, RefMut};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -27,7 +27,7 @@ use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
 use crate::table::{PageIndex, Slot, Table};
 use crate::tracked_struct::{Identity, IdentityMap};
-use crate::zalsa::{IngredientIndex, Zalsas};
+use crate::zalsa::{IngredientIndex, Zalsa, Zalsas};
 use crate::{Cancelled, Id, Revision};
 
 /// State that is specific to a single execution thread.
@@ -45,7 +45,7 @@ pub struct ZalsaLocal {
 
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
-    most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
+    most_recent_pages: RefCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
 }
@@ -93,7 +93,7 @@ impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
-            most_recent_pages: UnsafeCell::new(FxHashMap::default()),
+            most_recent_pages: RefCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
         }
     }
@@ -108,52 +108,48 @@ impl ZalsaLocal {
     /// Allocate a slot using this handle's cached page for `ingredient`.
     /// The page index belongs to the table paired with this local state.
     ///
-    /// Run user code before calling this method. The slot initializer must
-    /// not reenter allocation while the page is being written.
+    /// Run user code before calling this method. A nested allocation on the
+    /// same handle panics.
     pub(crate) fn allocate<'db, T: Slot>(
         zalsas: Zalsas<'db>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
         let (zalsa, local) = zalsas.into_tuple();
-        // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
-        // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *local.most_recent_pages.get() };
+
+        // Growing the map or allocating a page can call back into Salsa through
+        // the global allocator. Keep the borrow until the slot is initialized.
+        let most_recent_pages = local.most_recent_pages.borrow_mut();
 
         // Fast-path, we already have an unfilled page available.
         if let Some(&page) = most_recent_pages.get(&ingredient) {
             let page_ref = zalsa.table().page::<T>(page);
 
             // SAFETY: This handle exclusively owns the cached page for writing.
-            // `Zalsas` resolves it in the same table, and the slot initializer
-            // only assembles a value from prepared fields and the assigned id.
+            // The cache borrow prevents a nested allocation on this handle.
             match unsafe { page_ref.allocate(page, value) } {
                 Ok((id, value)) => return (id, value),
                 Err(v) => value = v,
             }
         }
 
-        Self::allocate_cold(zalsas, ingredient, value)
+        Self::allocate_cold(zalsa, most_recent_pages, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
     fn allocate_cold<'db, T: Slot>(
-        zalsas: Zalsas<'db>,
+        zalsa: &'db Zalsa,
+        mut most_recent_pages: RefMut<'_, FxHashMap<IngredientIndex, PageIndex>>,
         ingredient: IngredientIndex,
         mut value: impl FnOnce(Id) -> T,
     ) -> (Id, &'db T) {
-        let (zalsa, local) = zalsas.into_tuple();
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
                 .memo_table_types()
                 .shared()
         };
-
-        // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
-        // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *local.most_recent_pages.get() };
 
         // Find the most recent page, pushing a page if needed
         let mut page = *most_recent_pages.entry(ingredient).or_insert_with(|| {
@@ -167,8 +163,7 @@ impl ZalsaLocal {
             let page_ref = zalsa.table().page::<T>(page);
 
             // SAFETY: This handle exclusively owns the cached page for writing.
-            // `Zalsas` resolves it in the same table, and the slot initializer
-            // only assembles a value from prepared fields and the assigned id.
+            // The cache borrow prevents a nested allocation on this handle.
             match unsafe { page_ref.allocate(page, value) } {
                 // If successful, return
                 Ok((id, value)) => return (id, value),

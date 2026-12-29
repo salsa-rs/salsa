@@ -697,3 +697,40 @@ mod persistence {
         }
     }
 }
+
+#[cfg(all(
+    test,
+    feature = "inventory",
+    feature = "macros",
+    not(feature = "shuttle")
+))]
+#[test]
+fn reentrant_slot_allocation_is_rejected() {
+    use std::panic::catch_unwind;
+
+    use crate::zalsa::ZalsaDatabase;
+
+    #[salsa::input]
+    struct Row {}
+
+    let db = crate::DatabaseImpl::default();
+    let index = Row::cache().get(db.zalsa()).ingredient_index();
+
+    let allocate = || {
+        ZalsaLocal::allocate(db.zalsas(), index, |_| {
+            // The outer allocation has selected a slot but hasn't published it yet.
+            assert!(catch_unwind(|| Row::new(&db)).is_err());
+            Value::<Row> {
+                fields: (),
+                revisions: [],
+                durabilities: [],
+                memos: MemoTable::default(),
+            }
+        })
+    };
+
+    // Exercise both a fresh page and the cached page.
+    let (first, _) = allocate();
+    let (second, _) = allocate();
+    assert_ne!(first, second);
+}
