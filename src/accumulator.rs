@@ -1,6 +1,6 @@
 //! Basic test of accumulator functionality.
 
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::UnwindSafe;
@@ -9,11 +9,10 @@ use accumulated::{Accumulated, AnyAccumulated};
 
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
-use crate::ingredient::{Ingredient, Jar};
-use crate::plumbing::ZalsaLocal;
-use crate::sync::Arc;
+use crate::ingredient::Ingredient;
+use crate::ingredient_cache::IngredientCache;
 use crate::table::memo::MemoTableTypes;
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{Database, DatabaseKeyIndex, Id, Revision};
 
@@ -31,58 +30,40 @@ pub trait Accumulator: Send + Sync + Any + Sized + UnwindSafe {
         Db: ?Sized + Database;
 }
 
-pub struct JarImpl<A: Accumulator> {
-    phantom: PhantomData<A>,
-}
-
-impl<A: Accumulator> Default for JarImpl<A> {
-    fn default() -> Self {
-        Self {
-            phantom: Default::default(),
-        }
-    }
-}
-
-impl<A: Accumulator> Jar for JarImpl<A> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        vec![Box::new(<IngredientImpl<A>>::new(first_index))]
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<A>()
-    }
-}
-
 pub struct IngredientImpl<A: Accumulator> {
     index: IngredientIndex,
     phantom: PhantomData<Accumulated<A>>,
 }
 
 impl<A: Accumulator> IngredientImpl<A> {
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+        })
+    }
+
     /// Find the accumulator ingredient for `A` in the database, if any.
-    pub fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
-        let index = zalsa.lookup_jar_by_type::<JarImpl<A>>();
+    pub(crate) fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
+        let index = zalsa.ingredient_index_of::<Self>();
         let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
         Some(ingredient)
     }
 
-    pub fn new(index: IngredientIndex) -> Self {
+    pub(crate) fn new(index: IngredientIndex) -> Self {
         Self {
             index,
             phantom: PhantomData,
         }
     }
 
-    pub fn push(&self, zalsa_local: &ZalsaLocal, value: A) {
-        if let Err(()) = zalsa_local.accumulate(self.index, value) {
+    pub fn push(zalsas: Zalsas<'_>, cache: &IngredientCache<Self>, value: A) {
+        let ingredient = cache.get(zalsas.zalsa());
+        if let Err(()) = zalsas.local().accumulate(ingredient.index, value) {
             panic!("cannot accumulate values outside of an active tracked function");
         }
     }
 
-    pub fn index(&self) -> IngredientIndex {
+    pub(crate) fn index(&self) -> IngredientIndex {
         self.index
     }
 }
@@ -129,11 +110,7 @@ impl<A: Accumulator> Ingredient for IngredientImpl<A> {
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
-        unreachable!("accumulator does not allocate pages")
-    }
-
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("accumulator does not allocate pages")
     }
 

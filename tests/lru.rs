@@ -147,6 +147,31 @@ fn lru_keeps_dependency_info() {
 }
 
 #[test]
+fn eviction_preserves_interned_keys() {
+    #[salsa::interned]
+    struct Name<'db> {
+        text: String,
+    }
+
+    #[salsa::tracked(returns(copy), lru = 1)]
+    fn length<'db>(db: &'db dyn LogDatabase, name: Name<'db>) -> usize {
+        let text = name.text(db);
+        db.push_log(text.clone());
+        text.len()
+    }
+
+    let mut db = common::LoggerDatabase::default();
+    assert_eq!(length(&db, Name::new(&db, "x")), 1);
+    assert_eq!(length(&db, Name::new(&db, "yy")), 2);
+    db.clear_logs();
+
+    // The interner uses its pointer to the slot for "x" again after eviction.
+    db.trigger_lru_eviction();
+    assert_eq!(length(&db, Name::new(&db, "x")), 1);
+    db.assert_logs_len(1);
+}
+
+#[test]
 fn eviction_defaults_to_lru() {
     #[salsa::tracked(returns(copy), eviction(capacity = 1))]
     fn read(db: &dyn LogDatabase, input: MyInput) -> u32 {
@@ -169,5 +194,54 @@ fn eviction_defaults_to_lru() {
     read(&db, a);
     db.assert_logs_len(0);
     read(&db, b);
+    db.assert_logs_len(1);
+}
+
+#[cfg(feature = "persistence")]
+#[test]
+fn lru_capacity_initializes_the_view_for_a_restored_dependency() {
+    use salsa::{Database, Setter};
+
+    #[salsa::db]
+    trait ParentDb: LogDatabase {}
+
+    #[salsa::db]
+    impl ParentDb for common::LoggerDatabase {}
+
+    #[salsa::input(persist)]
+    struct Input {
+        #[returns(copy)]
+        value: u32,
+    }
+
+    #[salsa::tracked(returns(copy), persist, lru = 1)]
+    fn read(db: &dyn LogDatabase, input: Input) -> u32 {
+        input.value(db)
+    }
+
+    #[salsa::tracked(returns(copy), persist)]
+    fn parent(db: &dyn ParentDb, input: Input) -> u32 {
+        db.push_log("parent".to_owned());
+        read(db, input) + 1
+    }
+
+    let mut db = common::LoggerDatabase::default();
+    let input = Input::new(&db, 1);
+    let unrelated = Input::new(&db, 4);
+    assert_eq!(parent(&db, input), 2);
+    let json = serde_json::to_string(&<dyn Database>::as_serialize(&mut db)).unwrap();
+
+    let mut db = common::LoggerDatabase::default();
+    <dyn Database>::deserialize(&mut db, &mut serde_json::Deserializer::from_str(&json)).unwrap();
+    read::set_lru_capacity(&mut db, 2);
+
+    // The setter supplies read's view before parent validates its restored dependency.
+    // An unrelated edit should leave the parent's memo valid.
+    unrelated.set_value(&mut db).to(5);
+    assert_eq!(parent(&db, input), 2);
+    db.assert_logs_len(0);
+
+    input.set_value(&mut db).to(2);
+    assert_eq!(parent(&db, input), 3);
     db.assert_logs_len(1);
 }

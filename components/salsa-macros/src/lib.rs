@@ -98,7 +98,8 @@ pub fn accumulator(args: TokenStream, input: TokenStream) -> TokenStream {
 /// This macro accepts no options. Its effect depends on the annotated item:
 ///
 /// - On a struct, it implements Salsa's storage plumbing. The struct must have named fields and
-///   one of them must be named `storage`, conventionally with type [`salsa::Storage<Self>`].
+///   one of them must be named `storage` with type [`salsa::Storage<Self>`] or
+///   `ManuallyDrop<salsa::Storage<Self>>`.
 /// - On a trait, it adds the hidden methods Salsa uses to view a database as that trait. Database
 ///   traits conventionally extend [`salsa::Database`].
 /// - On a trait implementation, it implements those hidden view methods. Every implementation of
@@ -140,6 +141,8 @@ pub fn db(args: TokenStream, input: TokenStream) -> TokenStream {
 /// struct is [`Copy`] and provides a constructor and field getters. Every field type must implement
 /// [`Clone`] + [`Eq`] + [`Hash`] + [`Send`] + [`Sync`]. A field whose type is unconditionally
 /// `'static` is accepted directly; any other field must implement [`salsa::SalsaValue`].
+/// Salsa repeats checked field types in generated code. Move macros and nested attributes
+/// inside these types into a type alias or named constant so they expand only once.
 ///
 /// See [interned structs in the `salsa` crate documentation] for their identity and lifecycle.
 ///
@@ -174,7 +177,8 @@ pub fn db(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// - `id = PATH` uses `PATH` as a legacy ID adapter instead of [`salsa::Id`]. The custom type must
 ///   implement [`Copy`] + [`Clone`] + [`PartialEq`] + [`Eq`] + [`Hash`] as well as
-///   `salsa::plumbing::AsId` and `salsa::plumbing::FromId`.
+///   `salsa::plumbing::AsId` and `salsa::plumbing::FromId`. If the ID carries the database
+///   lifetime, it must also implement [`salsa::SalsaValue`].
 /// - **Unsafe: `unsafe(no_lifetime)` is strongly discouraged.** It adapts code that cannot carry
 ///   the database lifetime by generating a struct without one. This bypasses the compile-time
 ///   guarantee that an interned handle cannot outlive its database. It must be combined with
@@ -364,6 +368,8 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 /// The annotated item must have named fields and exactly one lifetime parameter, conventionally
 /// `'db`; type and const parameters are not supported. A field whose type is unconditionally
 /// `'static` is accepted directly; any other field must implement [`salsa::SalsaValue`].
+/// Salsa repeats checked field types in generated code. Move macros and nested attributes
+/// inside these types into a type alias or named constant so they expand only once.
 ///
 /// See [tracked structs in the `salsa` crate documentation] for their identity, change tracking,
 /// and lifecycle.
@@ -426,6 +432,8 @@ pub fn input(args: TokenStream, input: TokenStream) -> TokenStream {
 /// same memo, and Salsa always clones the stored tuple when materializing the function arguments.
 /// Interned key parameters and outputs whose types are not unconditionally `'static` must implement
 /// [`salsa::SalsaValue`].
+/// Salsa repeats these types in generated code. Move macros and nested attributes inside
+/// checked types into a type alias or named constant so they expand only once.
 ///
 /// See [tracked functions in the `salsa` crate documentation] for query identity, dependency
 /// tracking, result equality, and memo lifecycle.
@@ -541,6 +549,10 @@ pub fn tracked(args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// The type may declare at most one lifetime parameter. Type and const parameters are supported;
 /// unions are not. Named fields, tuple fields, unit structs, and enum variants are supported.
+///
+/// The derive repeats checked field types and bounds in generated code. A macro can expand
+/// differently each time, so these types and bounds cannot contain macros or nested attributes.
+/// Move the macro invocation into a type alias or a named constant instead.
 ///
 /// # Field attributes
 ///

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.28.7...salsa-macros-v0.29.0) - 2026-12-16
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Fixed
+
+- [**breaking**] validate retained types in SalsaValue, tracked, and interned macros ([#1519](https://github.com/salsa-rs/salsa/pull/1519))
+- [**breaking**] restrict storage field types in #[salsa::db] ([#1520](https://github.com/salsa-rs/salsa/pull/1520))
+
+### Other
+
+- share the interned key implementation across tracked queries ([#1527](https://github.com/salsa-rs/salsa/pull/1527))
+- generate only the cycle handlers a tracked query supplies ([#1526](https://github.com/salsa-rs/salsa/pull/1526))
+- skip parsing untracked method bodies in tracked impls ([#1522](https://github.com/salsa-rs/salsa/pull/1522))
+- skip parsing tracked free function bodies ([#1523](https://github.com/salsa-rs/salsa/pull/1523))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.28.6...salsa-macros-v0.28.7) - 2026-11-28
 
 ### Added

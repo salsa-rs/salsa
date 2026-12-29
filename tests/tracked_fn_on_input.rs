@@ -12,7 +12,14 @@ struct MyInput {
 
 #[salsa::tracked(returns(copy))]
 fn tracked_fn(db: &dyn salsa::Database, input: MyInput) -> u32 {
-    input.field(db) * 2
+    let value = input.field(db);
+    inner_(value)
+}
+
+// The generated inner function would shadow this helper if the macro missed
+// the reference to `inner_` in the query body.
+fn inner_(value: u32) -> u32 {
+    value * 2
 }
 
 #[test]

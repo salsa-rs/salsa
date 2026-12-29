@@ -23,10 +23,10 @@ impl MemoTableWithTypes<'_> {
     pub(super) fn entries(&self) -> Entries<'_> {
         let storage_ptr = self.memos.entries.storage_ptr.load(Ordering::Acquire);
 
-        if storage_ptr.is_null() {
-            Entries::Empty
-        } else if let Some(inline) = InlineMemo::from_storage_ptr(storage_ptr) {
+        if let Some(inline) = InlineMemo::from_storage_ptr(storage_ptr) {
             Entries::Inline(inline)
+        } else if storage_ptr.is_null() {
+            Entries::Empty
         } else {
             // SAFETY: Acquire observes the initialized array. Its length is
             // fixed by the type list and it stays allocated under shared access.
@@ -230,7 +230,7 @@ impl MemoTableWithTypesMut<'_> {
         let mut entries = unsafe { Box::from_raw(array) };
         let memos = entries
             .iter_mut()
-            .zip(&self.types.types)
+            .zip(self.types.types.iter())
             .enumerate()
             .filter_map(|(index, (entry, type_))| {
                 // SAFETY: The registered type matches and no readers remain.

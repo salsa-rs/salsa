@@ -41,3 +41,50 @@ fn database_drop_cleans_up_memos_on_unwind() {
     assert!(catch_unwind(AssertUnwindSafe(|| drop(db))).is_err());
     assert_eq!(DROPS.load(Ordering::Relaxed), 2);
 }
+
+static REPLACED_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(salsa::SalsaValue)]
+struct Replaced;
+
+impl Drop for Replaced {
+    fn drop(&mut self) {
+        if REPLACED_DROPS.fetch_add(1, Ordering::Relaxed) == 1 {
+            panic!("dropping a replaced result");
+        }
+    }
+}
+
+#[salsa::tracked(returns(ref), no_eq)]
+fn replace_each_revision(db: &dyn salsa::Database, _key: Key) -> Replaced {
+    db.report_untracked_read();
+    Replaced
+}
+
+#[test]
+fn clear_finishes_dropping_replaced_memos_on_unwind() {
+    use salsa::{Database as _, Durability};
+
+    let mut db = salsa::DatabaseImpl::new();
+    let keys = [Key::new(&db), Key::new(&db), Key::new(&db)];
+    for key in keys {
+        replace_each_revision(&db, key);
+    }
+    db.synthetic_write(Durability::LOW);
+    for key in keys {
+        replace_each_revision(&db, key);
+    }
+    assert_eq!(REPLACED_DROPS.load(Ordering::Relaxed), 0);
+
+    // The second destructor panics. The third memo must still be freed.
+    assert!(catch_unwind(AssertUnwindSafe(|| db.trigger_lru_eviction())).is_err());
+    assert_eq!(REPLACED_DROPS.load(Ordering::Relaxed), 3);
+
+    // Reuse the list after unwinding, then drop the live memos.
+    db.synthetic_write(Durability::LOW);
+    replace_each_revision(&db, keys[0]);
+    db.trigger_lru_eviction();
+    assert_eq!(REPLACED_DROPS.load(Ordering::Relaxed), 4);
+    drop(db);
+    assert_eq!(REPLACED_DROPS.load(Ordering::Relaxed), 7);
+}

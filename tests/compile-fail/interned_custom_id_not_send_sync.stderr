@@ -1,0 +1,51 @@
+error[E0277]: `*const ()` cannot be sent between threads safely
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:27:19
+   |
+27 |     assert_send::<Interned<'_>>();
+   |                   ^^^^^^^^^^^^ `*const ()` cannot be sent between threads safely
+   |
+   = help: within `Interned<'_>`, the trait `Send` is not implemented for `*const ()`
+note: required because it appears within the type `LocalId`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:4:27
+   |
+ 4 | struct LocalId(salsa::Id, *const ());
+   |                           ^^^^^^^^^ required by this field
+note: required because it appears within the type `Interned<'_>`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:18:1
+   |
+18 | #[salsa::interned(id = LocalId)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
+19 | struct Interned<'db> {
+   |
+note: required by a bound in `assert_send`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:23:19
+   |
+23 | fn assert_send<T: Send>() {}
+   |                   ^^^^ required by this bound in `assert_send`
+   = note: this error originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `salsa::interned` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: `*const ()` cannot be shared between threads safely
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:28:19
+   |
+28 |     assert_sync::<Interned<'_>>();
+   |                   ^^^^^^^^^^^^ `*const ()` cannot be shared between threads safely
+   |
+   = help: within `Interned<'_>`, the trait `Sync` is not implemented for `*const ()`
+note: required because it appears within the type `LocalId`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:4:27
+   |
+ 4 | struct LocalId(salsa::Id, *const ());
+   |                           ^^^^^^^^^ required by this field
+note: required because it appears within the type `Interned<'_>`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:18:1
+   |
+18 | #[salsa::interned(id = LocalId)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this field
+19 | struct Interned<'db> {
+   |
+note: required by a bound in `assert_sync`
+  --> tests/compile-fail/interned_custom_id_not_send_sync.rs:24:19
+   |
+24 | fn assert_sync<T: Sync>() {}
+   |                   ^^^^ required by this bound in `assert_sync`
+   = note: this error originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `salsa::interned` (in Nightly builds, run with -Z macro-backtrace for more info)

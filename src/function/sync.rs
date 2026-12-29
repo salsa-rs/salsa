@@ -9,10 +9,9 @@ use crate::plumbing::ZalsaLocal;
 use crate::runtime::{
     BlockOnTransferredOwner, BlockResult, BlockTransferredResult, Running, WaitResult,
 };
-use crate::sync::thread::{self};
-use crate::sync::{Mutex, max_parallelism};
+use crate::sync::{Mutex, current_thread_id, max_parallelism, thread};
 use crate::tracing;
-use crate::zalsa::Zalsa;
+use crate::zalsa::{Zalsa, Zalsas};
 use crate::{Id, IngredientIndex};
 
 pub(crate) type SyncGuard<'me> = crate::sync::MutexGuard<'me, HashTable<SyncState>>;
@@ -102,8 +101,7 @@ impl SyncTable {
     /// Claims the given key index, or blocks if it is running on another thread.
     pub(crate) fn try_claim<'me>(
         &'me self,
-        zalsa: &'me Zalsa,
-        zalsa_local: &'me ZalsaLocal,
+        zalsas: Zalsas<'me>,
         key_index: Id,
         reentrant: Reentrancy,
     ) -> ClaimResult<'me> {
@@ -120,8 +118,7 @@ impl SyncTable {
                     SyncOwner::Thread(id) => id,
                     SyncOwner::Transferred => {
                         return match self.try_claim_transferred(
-                            zalsa,
-                            zalsa_local,
+                            zalsas,
                             occupied_entry,
                             shard,
                             reentrant,
@@ -141,7 +138,7 @@ impl SyncTable {
                 // boolean is to decide *whether* to acquire the lock,
                 // not to gate future atomic reads.
                 *anyone_waiting = true;
-                match zalsa.runtime().block(
+                match zalsas.zalsa().runtime().block(
                     DatabaseKeyIndex::new(self.ingredient, key_index),
                     id,
                     write,
@@ -153,15 +150,14 @@ impl SyncTable {
             Entry::Vacant(vacant_entry) => {
                 vacant_entry.insert(SyncState {
                     key: key_index,
-                    id: SyncOwner::Thread(thread::current().id()),
+                    id: SyncOwner::Thread(current_thread_id()),
                     anyone_waiting: false,
                     is_transfer_target: false,
                     claimed_twice: false,
                 });
                 ClaimResult::Claimed(ClaimGuard {
                     key_index,
-                    zalsa,
-                    zalsa_local,
+                    zalsas,
                     shard,
                     mode: ReleaseMode::Default,
                 })
@@ -216,17 +212,17 @@ impl SyncTable {
     #[inline(never)]
     fn try_claim_transferred<'me>(
         &'me self,
-        zalsa: &'me Zalsa,
-        zalsa_local: &'me ZalsaLocal,
+        zalsas: Zalsas<'me>,
         mut entry: OccupiedEntry<SyncState>,
         shard: &'me SyncShard,
         reentrant: Reentrancy,
     ) -> Result<ClaimResult<'me>, Box<BlockOnTransferredOwner<'me>>> {
         let key_index = entry.get().key;
         let database_key_index = DatabaseKeyIndex::new(self.ingredient, key_index);
-        let thread_id = thread::current().id();
+        let thread_id = current_thread_id();
 
-        match zalsa
+        match zalsas
+            .zalsa()
             .runtime()
             .block_transferred(database_key_index, thread_id)
         {
@@ -241,8 +237,7 @@ impl SyncTable {
 
                 Ok(ClaimResult::Claimed(ClaimGuard {
                     key_index,
-                    zalsa,
-                    zalsa_local,
+                    zalsas,
                     shard,
                     mode: ReleaseMode::SelfOnly,
                 }))
@@ -262,8 +257,7 @@ impl SyncTable {
                 };
                 Ok(ClaimResult::Claimed(ClaimGuard {
                     key_index,
-                    zalsa,
-                    zalsa_local,
+                    zalsas,
                     shard,
                     mode: ReleaseMode::Default,
                 }))
@@ -281,7 +275,7 @@ impl SyncTable {
     ) -> Result<ClaimResult<'me, ()>, Box<BlockOnTransferredOwner<'me>>> {
         let key_index = entry.get().key;
         let database_key_index = DatabaseKeyIndex::new(self.ingredient, key_index);
-        let thread_id = thread::current().id();
+        let thread_id = current_thread_id();
 
         match zalsa
             .runtime()
@@ -345,19 +339,22 @@ pub enum SyncOwner {
 #[must_use]
 pub(crate) struct ClaimGuard<'me> {
     key_index: Id,
-    zalsa: &'me Zalsa,
+    zalsas: Zalsas<'me>,
     shard: &'me SyncShard,
     mode: ReleaseMode,
-    zalsa_local: &'me ZalsaLocal,
 }
 
 impl<'me> ClaimGuard<'me> {
+    pub(crate) const fn zalsas(&self) -> Zalsas<'me> {
+        self.zalsas
+    }
+
     pub(crate) const fn zalsa(&self) -> &'me Zalsa {
-        self.zalsa
+        self.zalsas.zalsa()
     }
 
     pub(crate) fn zalsa_local(&self) -> &'me ZalsaLocal {
-        self.zalsa_local
+        self.zalsas.local()
     }
 
     pub(crate) const fn database_key_index(&self) -> DatabaseKeyIndex {
@@ -383,7 +380,7 @@ impl<'me> ClaimGuard<'me> {
             .expect("key claimed twice?")
             .remove()
             .0;
-        let result = if self.zalsa_local.should_trigger_local_cancellation() {
+        let result = if self.zalsa_local().should_trigger_local_cancellation() {
             WaitResult::Cancelled
         } else {
             WaitResult::Panicked
@@ -409,7 +406,7 @@ impl<'me> ClaimGuard<'me> {
             return;
         }
 
-        let runtime = self.zalsa.runtime();
+        let runtime = self.zalsa().runtime();
         let database_key_index = self.database_key_index();
 
         if claimed_twice {
@@ -449,7 +446,7 @@ impl<'me> ClaimGuard<'me> {
         // The thread id is guaranteed to not be stale because `new_owner` must be blocked on `self_key`
         // or `transfer_lock` will panic (at least in debug builds).
         let Some(new_owner_thread_id) = self
-            .zalsa
+            .zalsa()
             .lookup_ingredient(new_owner.ingredient_index())
             .as_function()
             .expect("lock owners must be function ingredients")
@@ -486,7 +483,7 @@ impl<'me> ClaimGuard<'me> {
         *id = SyncOwner::Transferred;
         *claimed_twice = false;
 
-        self.zalsa
+        self.zalsa()
             .runtime()
             .transfer_lock(self_key, new_owner, new_owner_thread_id, syncs)
     }

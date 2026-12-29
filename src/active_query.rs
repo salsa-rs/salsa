@@ -1,16 +1,18 @@
 use std::{fmt, ops};
 
+use hashbrown::{HashTable, hash_table::Entry};
+
 use crate::Revision;
 #[cfg(feature = "accumulator")]
 use crate::accumulator::{
     Accumulator,
     accumulated_map::{AccumulatedMap, AtomicInputAccumulatedValues, InputAccumulatedValues},
 };
-use crate::hash::FxIndexSet;
+use crate::hash::{FxIndexSet, hash};
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
-use crate::tracked_struct::{Disambiguator, DisambiguatorMap, IdentityHash, IdentityMap};
+use crate::tracked_struct::IdentityMap;
 use crate::zalsa_local::{OriginAndExtra, QueryEdge, QueryRevisions, QueryRevisionsExtra};
 use crate::{
     Id,
@@ -35,19 +37,10 @@ pub(crate) struct ActiveQuery {
     ///
     /// * invocations of `specify`
     /// * accumulators pushed to
-    input_outputs: FxIndexSet<QueryEdge>,
+    input_outputs: QueryEdgeSet,
 
     /// True if there was an untracked read.
     untracked_read: bool,
-
-    /// When new tracked structs are created, their data is hashed, and the resulting
-    /// hash is added to this map. If it is not present, then the disambiguator is 0.
-    /// Otherwise it is 1 more than the current value (which is incremented).
-    ///
-    /// This table starts empty as the query begins and is gradually populated.
-    /// Note that if a query executes in 2 different revisions but creates the same
-    /// set of tracked structs, they will get the same disambiguator values.
-    disambiguator_map: DisambiguatorMap,
 
     /// Map from tracked struct keys (which include the hash + disambiguator) to their
     /// final id.
@@ -87,10 +80,7 @@ impl ActiveQuery {
 
         // Mark all tracked structs from the previous iteration as active and reserve
         // their identities so that newly created structs receive later disambiguators.
-        self.tracked_struct_ids
-            .mark_all_active(active_tracked_ids.iter().copied());
-        self.disambiguator_map
-            .seed(active_tracked_ids.iter().map(|(id, _)| id));
+        self.tracked_struct_ids.mark_all_active(active_tracked_ids);
     }
 
     pub(super) fn take_cycle_heads(&mut self) -> CycleHeads {
@@ -103,6 +93,15 @@ impl ActiveQuery {
 
     pub(crate) fn detach_input_outputs(&mut self) -> DetachedInputOutputs {
         DetachedInputOutputs(std::mem::take(&mut self.input_outputs))
+    }
+
+    #[cold]
+    pub(super) fn add_provisional_read(
+        &mut self,
+        input: DatabaseKeyIndex,
+        revisions: &QueryRevisions,
+    ) {
+        self.add_read(input, revisions, revisions.cycle_heads());
     }
 
     pub(super) fn add_read(
@@ -136,20 +135,22 @@ impl ActiveQuery {
         }
     }
 
+    #[inline]
     pub(super) fn add_read_simple(
         &mut self,
         input: DatabaseKeyIndex,
         durability: Durability,
         revision: Revision,
     ) {
-        self.durability = self.durability.min(durability);
         self.add_changed_at(revision);
 
         if cfg!(feature = "persistence") || durability != Durability::NEVER_CHANGE {
+            self.durability = self.durability.min(durability);
             self.input_outputs.insert(QueryEdge::input(input));
         }
     }
 
+    #[inline]
     pub(super) fn add_changed_at(&mut self, revision: Revision) {
         self.changed_at = self.changed_at.max(revision);
     }
@@ -180,11 +181,6 @@ impl ActiveQuery {
         self.input_outputs.insert(QueryEdge::output(key))
     }
 
-    /// True if the given key was output by this query.
-    pub(super) fn disambiguate(&mut self, key: IdentityHash) -> Disambiguator {
-        self.disambiguator_map.disambiguate(key)
-    }
-
     pub(super) fn stamp(&self) -> Stamp {
         Stamp {
             durability: self.durability,
@@ -207,9 +203,8 @@ impl ActiveQuery {
             database_key_index,
             durability: Durability::MAX,
             changed_at: Revision::start(),
-            input_outputs: FxIndexSet::default(),
+            input_outputs: QueryEdgeSet::default(),
             untracked_read: false,
-            disambiguator_map: Default::default(),
             tracked_struct_ids: Default::default(),
             cycle_heads: Default::default(),
             #[cfg(feature = "accumulator")]
@@ -219,6 +214,7 @@ impl ActiveQuery {
         }
     }
 
+    #[inline(always)]
     fn prepare_completion(
         &mut self,
         iteration: IterationStamp,
@@ -230,7 +226,6 @@ impl ActiveQuery {
             changed_at,
             input_outputs: _,
             untracked_read,
-            ref mut disambiguator_map,
             ref mut tracked_struct_ids,
             ref mut cycle_heads,
             #[cfg(feature = "accumulator")]
@@ -238,8 +233,6 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
             accumulated_inputs,
         } = self;
-
-        disambiguator_map.clear();
 
         #[cfg(feature = "accumulator")]
         let accumulated_inputs = AtomicInputAccumulatedValues::new(accumulated_inputs);
@@ -273,7 +266,6 @@ impl ActiveQuery {
             changed_at: _,
             input_outputs,
             untracked_read: _,
-            disambiguator_map,
             tracked_struct_ids,
             cycle_heads,
             #[cfg(feature = "accumulator")]
@@ -281,8 +273,7 @@ impl ActiveQuery {
             #[cfg(feature = "accumulator")]
                 accumulated_inputs: _,
         } = self;
-        clear_input_outputs(input_outputs);
-        disambiguator_map.clear();
+        input_outputs.clear();
         tracked_struct_ids.clear();
         *cycle_heads = Default::default();
         #[cfg(feature = "accumulator")]
@@ -296,7 +287,6 @@ impl ActiveQuery {
             changed_at,
             input_outputs,
             untracked_read,
-            disambiguator_map,
             tracked_struct_ids,
             cycle_heads,
             #[cfg(feature = "accumulator")]
@@ -310,10 +300,6 @@ impl ActiveQuery {
         *untracked_read = false;
         debug_assert!(
             input_outputs.is_empty(),
-            "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
-        );
-        debug_assert!(
-            disambiguator_map.is_empty(),
             "`ActiveQuery::clear` or `ActiveQuery::into_revisions` should've been called"
         );
         debug_assert!(
@@ -335,11 +321,103 @@ impl ActiveQuery {
     }
 }
 
-pub(crate) struct DetachedInputOutputs(FxIndexSet<QueryEdge>);
+/// Ordered, deduplicated edges for one reusable query frame.
+///
+/// Many queries record only a few distinct edges. Scan those directly to
+/// avoid hashing on every read. For larger queries, index the same vector
+/// without caching a hash alongside each edge. This keeps the edges compact
+/// when copying them into the memo in first-occurrence order.
+#[derive(Debug, Default)]
+struct QueryEdgeSet {
+    edges: Vec<QueryEdge>,
+    /// Empty up to `LINEAR_LIMIT`. Above it, contains every position in `edges`.
+    index: HashTable<usize>,
+}
+
+impl QueryEdgeSet {
+    const LINEAR_LIMIT: usize = 8;
+
+    fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
+    fn insert(&mut self, edge: QueryEdge) -> bool {
+        if self.edges.len() <= Self::LINEAR_LIMIT {
+            if self.edges.contains(&edge) {
+                return false;
+            }
+            self.edges.push(edge);
+            if self.edges.len() > Self::LINEAR_LIMIT {
+                self.build_index();
+            }
+            return true;
+        }
+
+        let Self { edges, index } = self;
+        match index.entry(hash(&edge), |&i| edges[i] == edge, |&i| hash(&edges[i])) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                let i = edges.len();
+                edges.push(edge);
+                entry.insert(i);
+                true
+            }
+        }
+    }
+
+    fn build_index(&mut self) {
+        debug_assert!(self.index.is_empty());
+        let hash_at = |&i: &usize| hash(&self.edges[i]);
+        self.index.reserve(self.edges.len(), hash_at);
+        for (i, edge) in self.edges.iter().enumerate() {
+            self.index.insert_unique(hash(edge), i, hash_at);
+        }
+    }
+
+    fn drain(&mut self) -> std::vec::Drain<'_, QueryEdge> {
+        // Only the hash table costs O(capacity) to clear. Keep the vector for reuse.
+        if should_discard_table(self.edges.len(), self.index.capacity()) {
+            self.index = HashTable::new();
+        } else {
+            self.index.clear();
+        }
+        self.edges.drain(..)
+    }
+
+    fn clear(&mut self) {
+        drop(self.drain());
+    }
+}
+
+impl Extend<QueryEdge> for QueryEdgeSet {
+    fn extend<T: IntoIterator<Item = QueryEdge>>(&mut self, edges: T) {
+        let edges = edges.into_iter();
+        let (lower, _) = edges.size_hint();
+        if lower != 0 {
+            // Like IndexSet, allow for overlap with edges already in the set.
+            let additional = if self.is_empty() {
+                lower
+            } else {
+                lower.div_ceil(2)
+            };
+            self.edges.reserve(additional);
+            // The hint counts duplicates too, so only reserve an existing index.
+            if !self.index.is_empty() {
+                self.index.reserve(additional, |&i| hash(&self.edges[i]));
+            }
+        }
+
+        for edge in edges {
+            self.insert(edge);
+        }
+    }
+}
+
+pub(crate) struct DetachedInputOutputs(QueryEdgeSet);
 
 impl DetachedInputOutputs {
-    pub(crate) fn input_outputs(&self) -> &FxIndexSet<QueryEdge> {
-        &self.0
+    pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
+        &self.0.edges
     }
 }
 
@@ -397,9 +475,16 @@ impl QueryStack {
         if self.len < self.stack.len() {
             self.stack[self.len].reset_for(database_key_index);
         } else {
-            self.stack.push(ActiveQuery::new(database_key_index));
+            self.grow(database_key_index);
         }
         self.len += 1;
+    }
+
+    // Only a new maximum query depth needs a fresh frame. Keep its initialization
+    // out of the code generated for each tracked function.
+    #[cold]
+    fn grow(&mut self, database_key_index: DatabaseKeyIndex) {
+        self.stack.push(ActiveQuery::new(database_key_index));
     }
 
     #[cfg(debug_assertions)]
@@ -419,7 +504,7 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        completion.finish(&mut active_query.input_outputs)
+        completion.finish_edges(active_query.input_outputs.drain())
     }
 
     pub(crate) fn pop_detached_completion(
@@ -437,7 +522,7 @@ impl QueryStack {
         );
         let completion = active_query.prepare_completion(iteration, force_extra);
         let DetachedInputOutputs(mut reusable_frame_input_outputs) = detached_input_outputs;
-        clear_input_outputs(&mut reusable_frame_input_outputs);
+        reusable_frame_input_outputs.clear();
         active_query.input_outputs = reusable_frame_input_outputs;
         completion
     }
@@ -476,13 +561,13 @@ impl QueryCompletion {
         // This preserves the dependency order of `drain(..)` while using a plain slice iterator
         // and bypassing `drain`'s generic index-removal bookkeeping. For a full drain, that
         // bookkeeping clears the hash table; there are no remaining indices to rebuild.
-        let edges = input_outputs.iter().copied();
-        let origin_and_extra = if self.untracked_read {
-            OriginAndExtra::derived_untracked(edges, self.extra)
-        } else {
-            OriginAndExtra::derived(edges, self.extra)
-        };
+        let completed = self.finish_edges(input_outputs.iter().copied());
         clear_input_outputs(input_outputs);
+        completed
+    }
+
+    fn finish_edges(self, edges: impl ExactSizeIterator<Item = QueryEdge>) -> CompletedQuery {
+        let origin_and_extra = OriginAndExtra::new(edges, self.untracked_read, self.extra);
         CompletedQuery {
             revisions: QueryRevisions {
                 changed_at: self.changed_at,
@@ -497,9 +582,8 @@ impl QueryCompletion {
     }
 }
 
-/// Clears a frame's edges or the thread-local set of flattened cycle dependencies.
-fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
-    // Clearing a nonempty IndexSet resets hash control bytes in O(capacity). One large
+fn should_discard_table(len: usize, capacity: usize) -> bool {
+    // Clearing a nonempty hash table resets its control bytes in O(capacity). One large
     // query can leave thousands of small queries paying for the same oversized table.
     // The 16K floor avoids reallocating ordinary sets as query sizes fluctuate.
     const MIN_DISCARD_CAPACITY: usize = 16_384;
@@ -507,8 +591,12 @@ fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
     // Consecutive cycle participants often have similarly large dependency sets.
     // Keep the allocation until a query uses less than half of it, allowing for
     // the spare capacity left when the table doubles in size.
-    let capacity = edges.capacity();
-    if capacity >= MIN_DISCARD_CAPACITY && edges.len() < capacity.div_ceil(2) {
+    capacity >= MIN_DISCARD_CAPACITY && len < capacity.div_ceil(2)
+}
+
+/// Clears the thread-local set of flattened cycle dependencies.
+fn clear_input_outputs(edges: &mut FxIndexSet<QueryEdge>) {
+    if should_discard_table(edges.len(), edges.capacity()) {
         *edges = FxIndexSet::default();
     } else {
         edges.clear();
@@ -630,5 +718,64 @@ impl fmt::Display for Backtrace {
             .transpose()?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{QueryEdgeSet, should_discard_table};
+    use crate::zalsa_local::QueryEdge;
+    use crate::{DatabaseKeyIndex, Id, IngredientIndex};
+
+    #[test]
+    fn edge_order_and_uniqueness_survive_indexing_and_reuse() {
+        let key = |id| DatabaseKeyIndex::new(IngredientIndex::new(0), id);
+        let first = Id::from_bits(1);
+        let mut edges: Vec<_> = (1..=64)
+            .map(|i| QueryEdge::input(key(Id::from_bits(i))))
+            .collect();
+        edges.insert(QueryEdgeSet::LINEAR_LIMIT, QueryEdge::output(key(first)));
+        // Generations compare differently but have the same hash.
+        edges.push(QueryEdge::input(key(first.with_generation(1))));
+
+        let mut set = QueryEdgeSet::default();
+        for (i, &edge) in edges.iter().enumerate() {
+            assert!(set.insert(edge));
+            assert!(!set.insert(edge));
+            assert!(!set.insert(edges[0]));
+            assert_eq!(set.index.is_empty(), i < QueryEdgeSet::LINEAR_LIMIT);
+        }
+        assert_eq!(set.edges, edges);
+
+        let mut drain = set.drain();
+        assert_eq!(drain.next(), Some(edges[0]));
+        assert_eq!(drain.len(), edges.len() - 1);
+        drop(drain);
+        assert!(set.is_empty());
+
+        edges.reverse();
+        set.extend(edges.iter().copied());
+        set.extend(edges.iter().copied());
+        assert!(set.drain().eq(edges));
+    }
+
+    #[test]
+    fn a_small_query_after_a_large_one_discards_only_the_index() {
+        const LARGE_QUERY_LEN: usize = 16_384;
+
+        // Start with the buffers a large query leaves after draining. Inserting
+        // all 16K edges just to grow the index takes several minutes under Miri.
+        let mut set = QueryEdgeSet {
+            edges: Vec::with_capacity(LARGE_QUERY_LEN),
+            index: hashbrown::HashTable::with_capacity(LARGE_QUERY_LEN),
+        };
+        assert!(!should_discard_table(LARGE_QUERY_LEN, set.index.capacity()));
+        let capacity = set.edges.capacity();
+
+        let key = DatabaseKeyIndex::new(IngredientIndex::new(0), Id::from_index(0));
+        set.insert(QueryEdge::input(key));
+        set.clear();
+        assert_eq!(set.index.capacity(), 0);
+        assert_eq!(set.edges.capacity(), capacity);
     }
 }

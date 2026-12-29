@@ -3,7 +3,6 @@ use std::marker::PhantomData;
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
-use crate::sync::Arc;
 use crate::table::memo::MemoTableTypes;
 use crate::tracked_struct::{Configuration, Value};
 use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
@@ -48,6 +47,8 @@ where
     }
 }
 
+impl<C: Configuration> crate::ingredient::FieldIngredient for FieldIngredientImpl<C> {}
+
 impl<C> Ingredient for FieldIngredientImpl<C>
 where
     C: Configuration,
@@ -68,6 +69,9 @@ where
         revision: crate::Revision,
     ) -> VerifyResult {
         let data = <super::IngredientImpl<C>>::data_raw(zalsa.table(), input);
+        // SAFETY: The table checks the slot's type and initialization.
+        // Updates and slot reuse leave `revisions` in place and update
+        // each field revision atomically through a shared reference.
         let field_changed_at = unsafe { (&(*data).revisions)[self.field_index].load() };
         VerifyResult::changed_if(field_changed_at > revision)
     }
@@ -111,11 +115,7 @@ where
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
-        unreachable!("tracked field does not allocate pages")
-    }
-
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("tracked field does not allocate pages")
     }
 

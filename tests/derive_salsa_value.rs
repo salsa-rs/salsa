@@ -110,6 +110,11 @@ where
     std::collections::HashSet<String, LifetimeBuildHasher<'db>>: salsa::SalsaValue,
     std::hash::BuildHasherDefault<&'db ()>: salsa::SalsaValue,
 {
+    assert_salsa_value::<Box<[ContainsPhantomRef<'db>]>>();
+    assert_salsa_value::<std::rc::Rc<[ContainsPhantomRef<'db>]>>();
+    assert_salsa_value::<std::sync::Arc<[ContainsPhantomRef<'db>]>>();
+    #[cfg(feature = "triomphe")]
+    assert_salsa_value::<triomphe::Arc<[ContainsPhantomRef<'db>]>>();
 }
 
 #[test]

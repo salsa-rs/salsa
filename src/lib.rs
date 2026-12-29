@@ -282,7 +282,6 @@ mod sync;
 mod table;
 mod tracing;
 mod tracked_struct;
-mod views;
 mod zalsa;
 mod zalsa_local;
 
@@ -341,38 +340,34 @@ pub mod plumbing {
         gate_accumulated, macro_if, maybe_default, maybe_default_tt, return_mode_expression,
         return_mode_ty, setup_input_struct, setup_interned_struct, setup_tracked_assoc_fn_body,
         setup_tracked_fn, setup_tracked_method_body, setup_tracked_struct,
-        unexpected_cycle_initial, unexpected_cycle_recovery,
     };
 
     pub use crate::SalsaValue;
     #[cfg(feature = "accumulator")]
     pub use crate::accumulator::Accumulator;
-    pub use crate::attach::{attach, attach_query, with_attached_database};
+    pub use crate::attach::{QueryDb, attach, attach_query, with_attached_database};
     pub use crate::cycle::CycleRecoveryStrategy;
-    pub use crate::database::{Database, current_revision};
+    pub use crate::database::{Database, DatabaseDownCaster, DatabaseView, current_revision};
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
-    pub use crate::ingredient::{Ingredient, Jar, Location};
+    pub use crate::ingredient::{Ingredient, Location};
     pub use crate::ingredient_cache::IngredientCache;
     pub use crate::interned::{HashEqLike, Lookup};
     pub use crate::key::DatabaseKeyIndex;
     pub use crate::memo_ingredient_indices::{
-        IngredientIndices, MemoIngredientIndices, MemoIngredientMap, MemoIngredientSingletonIndex,
-        NewMemoIngredientIndices,
+        IngredientIndices, MultiIngredientLookup, SingleIngredientLookup,
     };
     pub use crate::revision::{AtomicRevision, Revision};
     pub use crate::runtime::{Runtime, Stamp, stamp};
     pub use crate::salsa_struct::{SalsaStructInDb, assert_supertype_no_overlap};
     pub use crate::salsa_value::helper::{
-        Dispatch as SalsaValueDispatch, Fallback as SalsaValueFallback, assert_salsa_value,
+        AssertSalsaValueFields, Dispatch as SalsaValueDispatch, Fallback as SalsaValueFallback,
+        assert_salsa_value,
     };
     pub use crate::storage::{HasStorage, Storage};
-    pub use crate::table::memo::MemoTableWithTypes;
     pub use crate::tracked_struct::{TrackedStructInDb, update_field};
-    pub use crate::views::DatabaseDownCaster;
     pub use crate::zalsa::{
-        ErasedJar, HasJar, IngredientIndex, JarKind, Zalsa, ZalsaDatabase, register_jar,
-        transmute_data_ptr, views,
+        HasJar, IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase, ZalsaMut, Zalsas, register_jar,
     };
     pub use crate::zalsa_local::ZalsaLocal;
 
@@ -397,30 +392,33 @@ pub mod plumbing {
 
     #[cfg(feature = "accumulator")]
     pub mod accumulator {
-        pub use crate::accumulator::{IngredientImpl, JarImpl};
+        pub use crate::accumulator::IngredientImpl;
     }
 
     pub mod input {
         pub use crate::input::input_field::FieldIngredientImpl;
         pub use crate::input::setter::SetterImpl;
         pub use crate::input::singleton::{NotSingleton, Singleton};
-        pub use crate::input::{Configuration, HasBuilder, IngredientImpl, JarImpl, Value};
+        pub use crate::input::{Configuration, HasBuilder, IngredientImpl, Value, new_input};
     }
 
     pub mod interned {
-        pub use crate::interned::{Configuration, IngredientImpl, JarImpl, Value};
+        pub use crate::interned::{
+            Configuration, DefaultRevisions, IngredientImpl, RevisionArray, Value, history_len,
+            intern, intern_id, needs_box,
+        };
     }
 
     pub mod function {
         #[cfg(feature = "salsa_unstable")]
         pub use crate::function::Sieve;
-        pub use crate::function::{Configuration, IngredientImpl, Memo};
+        pub use crate::function::{Configuration, IngredientImpl, InternedArguments, Memo, fetch};
         pub use crate::function::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
         pub use crate::table::memo::MemoEntryType;
     }
 
     pub mod tracked_struct {
         pub use crate::tracked_struct::tracked_field::FieldIngredientImpl;
-        pub use crate::tracked_struct::{Configuration, IngredientImpl, JarImpl, Value};
+        pub use crate::tracked_struct::{Configuration, IngredientImpl, Value, new_struct};
     }
 }

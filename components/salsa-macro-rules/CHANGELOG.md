@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.7...salsa-macro-rules-v0.29.0) - 2026-12-16
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Fixed
+
+- initialize tracked field revisions before allocating a slot ([#1541](https://github.com/salsa-rs/salsa/pull/1541))
+- keep interner maps and slots in the same database ([#1535](https://github.com/salsa-rs/salsa/pull/1535))
+- keep raw ingredients off tracked query types ([#1529](https://github.com/salsa-rs/salsa/pull/1529))
+- [**breaking**] validate retained types in SalsaValue, tracked, and interned macros ([#1519](https://github.com/salsa-rs/salsa/pull/1519))
+- [**breaking**] let interned handles inherit Send and Sync from their ID ([#1517](https://github.com/salsa-rs/salsa/pull/1517))
+- prevent older Salsa runtimes from picking up incompatible macro rules ([#1499](https://github.com/salsa-rs/salsa/pull/1499))
+
+### Other
+
+- store interner revision histories in fixed-size arrays ([#1531](https://github.com/salsa-rs/salsa/pull/1531))
+- move tracked function jar construction out of the macro ([#1530](https://github.com/salsa-rs/salsa/pull/1530))
+- share the interned key implementation across tracked queries ([#1527](https://github.com/salsa-rs/salsa/pull/1527))
+- generate only the cycle handlers a tracked query supplies ([#1526](https://github.com/salsa-rs/salsa/pull/1526))
+- use trait defaults for non-persistent tracked queries ([#1525](https://github.com/salsa-rs/salsa/pull/1525))
+- store a shared slice of memo types on each page ([#1500](https://github.com/salsa-rs/salsa/pull/1500))
+- skip ingredient lookups when reading input and tracked fields ([#1494](https://github.com/salsa-rs/salsa/pull/1494))
+- skip ingredient lookups for identity fields on tracked structs ([#1459](https://github.com/salsa-rs/salsa/pull/1459))
+- skip ingredient lookups when reading interned fields ([#1457](https://github.com/salsa-rs/salsa/pull/1457))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.6...salsa-macro-rules-v0.28.7) - 2026-11-28
 
 ### Added

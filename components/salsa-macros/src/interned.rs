@@ -159,7 +159,7 @@ impl Macro {
                     quote! {}
                 } else {
                     crate::salsa_value::assert_salsa_value_field_with_proof(
-                        &db_lt, &zalsa, field_ty, proof, &self_type,
+                        &db_lt, field_ty, proof, &self_type,
                     )
                 }
             })

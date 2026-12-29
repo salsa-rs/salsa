@@ -70,7 +70,7 @@ pub(crate) struct SalsaField<'s> {
     unknown_attrs: Vec<&'s syn::Attribute>,
 }
 
-const BANNED_FIELD_NAMES: &[&str] = &["from", "new"];
+const BANNED_FIELD_NAMES: &[&str] = &["new"];
 const ALLOWED_RETURN_MODES: &[&str] = &["copy", "clone", "ref", "deref", "as_ref", "as_deref"];
 
 #[allow(clippy::type_complexity)]
@@ -469,7 +469,7 @@ where
 impl<'s> SalsaField<'s> {
     fn new(field: &'s syn::Field) -> syn::Result<Self> {
         let field_name = field.ident.as_ref().unwrap();
-        let field_name_str = field_name.to_string();
+        let field_name_str = field_name.unraw().to_string();
         if BANNED_FIELD_NAMES.iter().any(|n| *n == field_name_str) {
             return Err(syn::Error::new(
                 field_name.span(),
@@ -477,8 +477,8 @@ impl<'s> SalsaField<'s> {
             ));
         }
 
-        let get_name = Ident::new(&field_name_str, field_name.span());
-        let set_name = Ident::new(&format!("set_{field_name_str}",), field_name.span());
+        let get_name = field_name.clone();
+        let set_name = quote::format_ident!("set_{}", field_name);
         let returns = Ident::new("ref", field.span());
         let mut result = SalsaField {
             field,

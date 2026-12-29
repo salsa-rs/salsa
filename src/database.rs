@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::ptr::NonNull;
 
-use crate::views::DatabaseDownCaster;
 use crate::zalsa::{IngredientIndex, ZalsaDatabase};
 use crate::zalsa_local::CancellationToken;
 use crate::{Durability, Revision};
@@ -52,7 +51,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// will block until that snapshot is dropped -- if that snapshot
     /// is owned by the current thread, this could trigger deadlock.
     fn trigger_lru_eviction(&mut self) {
-        let zalsa_mut = self.zalsa_mut();
+        let zalsa_mut = self.zalsa_mut().into_inner();
         zalsa_mut.evict_lru();
     }
 
@@ -69,7 +68,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     ///
     /// Panics if `durability` is [`Durability::NEVER_CHANGE`].
     fn synthetic_write(&mut self, durability: Durability) {
-        let zalsa_mut = self.zalsa_mut();
+        let zalsa_mut = self.zalsa_mut().into_inner();
         zalsa_mut.new_revision();
         zalsa_mut.runtime_mut().report_tracked_write(durability);
     }
@@ -92,7 +91,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// Queries which report untracked reads will be re-executed in the next
     /// revision.
     fn report_untracked_read(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
+        let (zalsa, zalsa_local) = self.zalsas().into_tuple();
         zalsa_local.report_untracked_read(zalsa.current_revision())
     }
 
@@ -122,8 +121,7 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     /// `salsa_event` is emitted when this method is called, so that should be
     /// used instead.
     fn unwind_if_revision_cancelled(&self) {
-        let (zalsa, zalsa_local) = self.zalsas();
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
+        self.zalsas().unwind_if_revision_cancelled();
     }
 
     /// Execute `op` with the database in thread-local storage for debug print-outs.
@@ -133,14 +131,6 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
         Self: Sized,
     {
         crate::attach::attach(self, || op(self))
-    }
-
-    #[cold]
-    #[inline(never)]
-    #[doc(hidden)]
-    fn zalsa_register_downcaster(&self) -> &DatabaseDownCaster<dyn Database> {
-        self.zalsa().views().downcaster_for::<dyn Database>()
-        // The no-op downcaster is special cased in view caster construction.
     }
 
     #[doc(hidden)]
@@ -154,17 +144,49 @@ pub trait Database: Send + ZalsaDatabase + AsDynDatabase {
     }
 }
 
-/// Upcast to a `dyn Database`.
-///
-/// Only required because upcasting does not work for unsized generic parameters.
+/// Obtain a `dyn Database` view from a reference or an erased pointer.
 pub trait AsDynDatabase {
+    /// Upcast this reference to `&dyn Database`.
+    ///
+    /// Generic code with `T: Database + ?Sized` cannot coerce `&T` to `&dyn Database` directly.
     fn as_dyn_database(&self) -> &dyn Database;
+
+    /// Return a function that restores the `dyn Database` vtable to an erased
+    /// pointer to a database of the same concrete type as `self`.
+    #[doc(hidden)]
+    fn database_downcaster(&self) -> DatabaseDownCaster<dyn Database>;
 }
 
 impl<T: Database> AsDynDatabase for T {
     #[inline(always)]
     fn as_dyn_database(&self) -> &dyn Database {
         self
+    }
+
+    fn database_downcaster(&self) -> DatabaseDownCaster<dyn Database> {
+        |ptr| ptr.cast::<T>()
+    }
+}
+
+/// Restores the metadata for a database view to an erased database pointer.
+pub type DatabaseDownCaster<Db> = fn(NonNull<()>) -> NonNull<Db>;
+
+/// A trait object that can recover its view of a database.
+///
+/// # Safety
+///
+/// The returned function must turn a pointer to any database of the same
+/// concrete type as `self` into a pointer to that database as `Self`,
+/// preserving its address and provenance.
+pub unsafe trait DatabaseView {
+    fn downcaster(&self) -> DatabaseDownCaster<Self>;
+}
+
+// SAFETY: The blanket implementation for every concrete database uses
+// the compiler's coercion from that type to `dyn Database`.
+unsafe impl DatabaseView for dyn Database {
+    fn downcaster(&self) -> DatabaseDownCaster<Self> {
+        self.database_downcaster()
     }
 }
 
@@ -175,6 +197,7 @@ pub fn current_revision<Db: ?Sized + Database>(db: &Db) -> Revision {
 #[cfg(feature = "persistence")]
 mod persistence {
     use crate::plumbing::Ingredient;
+    use crate::table::Table;
     use crate::zalsa::Zalsa;
     use crate::{Database, IngredientIndex, Runtime};
 
@@ -199,7 +222,7 @@ mod persistence {
         where
             D: serde::Deserializer<'db>,
         {
-            DeserializeDatabase(self.zalsa_mut()).deserialize(deserializer)
+            DeserializeDatabase(self.zalsa_mut().into_inner()).deserialize(deserializer)
         }
     }
 
@@ -213,7 +236,7 @@ mod persistence {
     impl<'db> SerializeDatabase<'db> {
         /// Acquires exclusive storage access for the lifetime of the serializer.
         fn new(db: &'db mut dyn Database) -> Self {
-            let zalsa = db.zalsa_mut();
+            let zalsa = db.zalsa_mut().into_inner();
             Self {
                 runtime: zalsa.runtime(),
                 ingredients: SerializeIngredients(zalsa),
@@ -374,14 +397,9 @@ mod persistence {
             while let Some(index) = access.next_key::<u32>()? {
                 let index = IngredientIndex::new(index);
 
-                // Remove the ingredient temporarily, to avoid holding an overlapping mutable borrow
-                // to the ingredient as well as the database.
-                let mut ingredient = zalsa.take_ingredient(index);
-
-                // Deserialize the ingredient.
-                access.next_value_seed(DeserializeIngredient(&mut *ingredient, zalsa))?;
-
-                zalsa.replace_ingredient(index, ingredient);
+                // Keep cached ingredient indices valid even if deserialization fails or panics.
+                let (ingredient, runtime) = zalsa.lookup_ingredient_mut(index);
+                access.next_value_seed(DeserializeIngredient(ingredient, runtime.table_mut()))?;
             }
 
             Ok(())
@@ -399,7 +417,7 @@ mod persistence {
         }
     }
 
-    struct DeserializeIngredient<'db>(&'db mut dyn Ingredient, &'db mut Zalsa);
+    struct DeserializeIngredient<'db>(&'db mut dyn Ingredient, &'db mut Table);
 
     impl<'de> serde::de::DeserializeSeed<'de> for DeserializeIngredient<'_> {
         type Value = ();
@@ -410,9 +428,9 @@ mod persistence {
         {
             let deserializer = &mut <dyn erased_serde::Deserializer>::erase(deserializer);
 
-            self.0
-                .deserialize(self.1, deserializer)
-                .map_err(serde::de::Error::custom)
+            // SAFETY: `DeserializeIngredients` borrows the ingredient and its runtime
+            // together from the same database via `lookup_ingredient_mut`.
+            unsafe { self.0.deserialize(self.1, deserializer) }.map_err(serde::de::Error::custom)
         }
     }
 }

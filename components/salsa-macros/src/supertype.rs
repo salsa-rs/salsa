@@ -89,7 +89,7 @@ fn enum_impl(enum_item: syn::ItemEnum) -> syn::Result<TokenStream> {
     let salsa_struct_in_db = quote! {
         impl #impl_generics zalsa::SalsaStructInDb for #enum_name #type_generics
         #where_clause {
-            type MemoIngredientMap = zalsa::MemoIngredientIndices;
+            type MemoSlotLookup = zalsa::MultiIngredientLookup;
 
             const LEAF_TYPE_IDS: &'static [zalsa::TypeId] = {
                 // Get each variant's leaf type IDs as consts.
@@ -151,19 +151,6 @@ fn enum_impl(enum_item: syn::ItemEnum) -> syn::Result<TokenStream> {
                 {
                     None
                 }
-            }
-
-            #[inline]
-            unsafe fn memo_table(
-                zalsa: &zalsa::Zalsa,
-                id: zalsa::Id,
-                current_revision: zalsa::Revision,
-            ) -> zalsa::MemoTableWithTypes<'_> {
-                // Note that we need to use `dyn_memos` here, as the `Id` could map to any variant
-                // of the supertype enum.
-                //
-                // SAFETY: Guaranteed by caller.
-                unsafe { zalsa.table().dyn_memos(id, current_revision) }
             }
         }
     };

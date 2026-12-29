@@ -34,7 +34,7 @@ note: the lint level is defined here
    |
  1 | #![deny(deprecated, unused_must_use)]
    |                     ^^^^^^^^^^^^^^^
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 36 |     let _ = query(&db);
    |     +++++++
@@ -46,7 +46,7 @@ error: unused return value of `Input::method` that must be used
    |     ^^^^^^^^^^^^^^^^^
    |
    = note: use the method result
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 37 |     let _ = input.method(&db);
    |     +++++++
@@ -58,7 +58,7 @@ error: unused return value of `Input::associated` that must be used
    |     ^^^^^^^^^^^^^^^^^^^^^^
    |
    = note: use the associated function result
-help: use `let _ = ...` to ignore the resulting value
+help: if you wish to disregard this recommendation, use `let _ = ...` to ignore the value
    |
 38 |     let _ = Input::associated(&db);
    |     +++++++

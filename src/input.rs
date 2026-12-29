@@ -12,14 +12,14 @@ use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId, FromIdWithDb};
 use crate::ingredient::Ingredient;
+use crate::ingredient_cache::IngredientCache;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, Jar, ZalsaLocal};
-use crate::sync::Arc;
+use crate::plumbing;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
-use crate::zalsa_local::QueryEdge;
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
+use crate::zalsa_local::{QueryEdge, ZalsaLocal};
 use crate::{Durability, Id, Revision, Runtime};
 
 pub trait Configuration: Any {
@@ -63,6 +63,12 @@ pub trait Configuration: Any {
     #[cfg(not(feature = "persistence"))]
     type Durabilities: Send + Sync + fmt::Debug + IndexMut<usize, Output = Durability>;
 
+    /// Returns the shared cache for this input type's ingredient index.
+    /// Each lookup resolves the ingredient in the supplied database.
+    fn cache() -> &'static IngredientCache<IngredientImpl<Self>>
+    where
+        Self: Sized;
+
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields) -> Option<usize> {
         None
@@ -83,50 +89,40 @@ pub trait Configuration: Any {
         D: plumbing::serde::Deserializer<'de>;
 }
 
-pub struct JarImpl<C: Configuration> {
-    _phantom: std::marker::PhantomData<C>,
-}
-
-impl<C: Configuration> Default for JarImpl<C> {
-    fn default() -> Self {
-        Self {
-            _phantom: Default::default(),
-        }
-    }
-}
-
-impl<C: Configuration> Jar for JarImpl<C> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        struct_index: crate::zalsa::IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        let struct_ingredient: IngredientImpl<C> = IngredientImpl::new(struct_index);
-
-        std::iter::once(Box::new(struct_ingredient) as _)
-            .chain((0..C::FIELD_DEBUG_NAMES.len()).map(|field_index| {
-                Box::new(<FieldIngredientImpl<C>>::new(struct_index, field_index)) as _
-            }))
-            .collect()
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<C::Struct>()
-    }
-}
-
 pub struct IngredientImpl<C: Configuration> {
     ingredient_index: IngredientIndex,
     singleton: C::Singleton,
-    memo_table_types: Arc<MemoTableTypes>,
+    memo_table_types: MemoTableTypes,
     _phantom: std::marker::PhantomData<C::Struct>,
 }
 
+#[inline]
+pub fn new_input<C: Configuration>(
+    zalsas: Zalsas<'_>,
+    fields: C::Fields,
+    revisions: C::Revisions,
+    durabilities: C::Durabilities,
+) -> C::Struct {
+    C::cache()
+        .get(zalsas.zalsa())
+        .new_input(zalsas, fields, revisions, durabilities)
+}
+
 impl<C: Configuration> IngredientImpl<C> {
-    pub fn new(index: IngredientIndex) -> Self {
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+            for field in 0..C::FIELD_DEBUG_NAMES.len() {
+                zalsa.register_field(FieldIngredientImpl::<C>::new(index, field));
+            }
+        })
+    }
+
+    fn new(index: IngredientIndex) -> Self {
         Self {
             ingredient_index: index,
             singleton: Default::default(),
-            memo_table_types: Arc::new(MemoTableTypes::default()),
+            memo_table_types: MemoTableTypes::default(),
             _phantom: std::marker::PhantomData,
         }
     }
@@ -139,21 +135,21 @@ impl<C: Configuration> IngredientImpl<C> {
         table.get_raw(id)
     }
 
-    pub fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
-    pub fn new_input(
+    #[inline]
+    fn new_input(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        zalsas: Zalsas<'_>,
         fields: C::Fields,
         revisions: C::Revisions,
         durabilities: C::Durabilities,
     ) -> C::Struct {
         let id = self.singleton.with_scope(|| {
-            zalsa_local
-                .allocate(zalsa, self.ingredient_index, |_| Value::<C> {
+            ZalsaLocal::vacant_slot(zalsas, self.ingredient_index)
+                .insert(Value::<C> {
                     fields,
                     revisions,
                     durabilities,
@@ -162,14 +158,14 @@ impl<C: Configuration> IngredientImpl<C> {
                 .0
         });
 
-        FromIdWithDb::from_id(id, zalsa)
+        FromIdWithDb::from_id(id, zalsas.zalsa())
     }
 
     /// Change the value of the field `field_index` to a new value.
     ///
     /// # Parameters
     ///
-    /// * `runtime`, the salsa runtiem
+    /// * `runtime`, the Salsa runtime
     /// * `id`, id of the input struct
     /// * `field_index`, index of the field that will be changed
     /// * `durability`, durability of the new value. If omitted, uses the durability of the previous value.
@@ -178,8 +174,7 @@ impl<C: Configuration> IngredientImpl<C> {
     /// # Panics
     ///
     /// Panics if the field's current durability is [`Durability::NEVER_CHANGE`].
-    pub fn set_field<R>(
-        &mut self,
+    fn set_field<R>(
         runtime: &mut Runtime,
         id: C::Struct,
         field_index: usize,
@@ -190,8 +185,9 @@ impl<C: Configuration> IngredientImpl<C> {
 
         let data_raw = Self::data_raw(runtime.table(), id);
 
-        // SAFETY: We hold `&mut` on the runtime so no `&`-references can be active.
-        // Also, we don't access any other data from the table while `r` is active.
+        // SAFETY: The lookup checks the slot's type and bounds. Exclusive access
+        // to the runtime rules out outstanding borrows of the slot, and we don't
+        // access the table again while `data` is borrowed.
         let data = unsafe { &mut *data_raw };
 
         assert_ne!(
@@ -225,16 +221,11 @@ impl<C: Configuration> IngredientImpl<C> {
     /// Access field of an input.
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
-    pub fn field<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        id: C::Struct,
-        field_index: usize,
-    ) -> &'db C::Fields {
-        let field_ingredient_index = self.ingredient_index.successor(field_index);
+    pub fn field<'db>(zalsas: Zalsas<'db>, id: C::Struct, field_index: usize) -> &'db C::Fields {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let id = id.as_id();
-        let value = Self::data(zalsa, id);
+        let (ingredient_index, value) = zalsa.table().get_with_ingredient_index::<Value<C>>(id);
+        let field_ingredient_index = ingredient_index.successor(field_index);
         let durability = value.durabilities[field_index];
         let revision = value.revisions[field_index];
         zalsa_local.report_tracked_read_simple(
@@ -340,16 +331,20 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
         C::DEBUG_NAME
     }
 
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<C::Struct>())
+    }
+
     fn jar_kind(&self) -> JarKind {
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         &self.memo_table_types
     }
 
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
-        &mut self.memo_table_types
+    fn initialize_memo_types(&mut self, types: MemoTableTypes) {
+        self.memo_table_types.initialize(types);
     }
 
     /// Returns memory usage information about any inputs.
@@ -389,13 +384,13 @@ impl<C: Configuration> Ingredient for IngredientImpl<C> {
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -476,6 +471,9 @@ pub trait HasBuilder {
     type Builder;
 }
 
+// SAFETY: Input fields are only modified with exclusive access to the runtime.
+unsafe impl<C: Configuration> crate::table::SharedSlot for Value<C> {}
+
 // SAFETY: `Value<C>` is our private type branded over the unique configuration `C`.
 unsafe impl<C> Slot for Value<C>
 where
@@ -495,11 +493,6 @@ where
         // SAFETY: The caller provides an initialized slot and prevents reuse and deletion.
         unsafe { &raw const (*this).memos }
     }
-
-    #[inline(always)]
-    fn memos_mut(&mut self) -> &mut crate::table::memo::MemoTable {
-        &mut self.memos
-    }
 }
 
 #[cfg(feature = "persistence")]
@@ -513,6 +506,7 @@ mod persistence {
     use crate::Id;
     use crate::input::singleton::SingletonChoice;
     use crate::plumbing::Ingredient;
+    use crate::table::Table;
     use crate::table::memo::MemoTable;
     use crate::zalsa::Zalsa;
 
@@ -588,7 +582,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -620,7 +614,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((id, value)) = access.next_entry::<u64, DeserializeValue<C>>()? {
                 let id = Id::from_bits(id);
@@ -634,7 +628,7 @@ mod persistence {
                 };
 
                 // Force initialize the relevant page.
-                zalsa.table_mut().force_page::<Value<C>>(
+                table.force_page::<Value<C>>(
                     page_idx,
                     ingredient.ingredient_index(),
                     ingredient.memo_table_types(),
@@ -642,13 +636,14 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: We have a mutable reference to the database.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let allocated_id = ingredient.singleton.with_scope(|| unsafe {
-                    zalsa
-                        .table()
+                    table
                         .page(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                         .0
                 });
 

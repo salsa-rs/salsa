@@ -1,5 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::{RefCell, RefMut};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -25,9 +25,9 @@ use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
 use crate::sync::atomic::AtomicBool;
-use crate::table::{PageIndex, Slot, Table};
-use crate::tracked_struct::{Identity, IdentityHash};
-use crate::zalsa::{IngredientIndex, Zalsa};
+use crate::table::{PageIndex, Slot, Table, UninitSlot};
+use crate::tracked_struct::{Identity, IdentityMap};
+use crate::zalsa::{IngredientIndex, Zalsa, Zalsas};
 use crate::{Cancelled, Id, Revision};
 
 /// State that is specific to a single execution thread.
@@ -45,7 +45,7 @@ pub struct ZalsaLocal {
 
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
-    most_recent_pages: UnsafeCell<FxHashMap<IngredientIndex, PageIndex>>,
+    most_recent_pages: RefCell<FxHashMap<IngredientIndex, PageIndex>>,
 
     cancelled: CancellationToken,
 }
@@ -70,14 +70,16 @@ impl CancellationToken {
 
     #[inline]
     fn set_cancellation_disabled(&self, disabled: bool) -> bool {
-        let previous_disabled_bit = if disabled {
-            self.0.fetch_or(Self::DISABLED_MASK, Ordering::Relaxed)
-        } else {
-            self.0.fetch_and(!Self::DISABLED_MASK, Ordering::Relaxed)
-        };
-        previous_disabled_bit & Self::DISABLED_MASK != 0
+        // Only the owning database handle changes the disabled bit. Toggling
+        // just that bit preserves concurrent cancellation requests.
+        let was_disabled = self.0.load(Ordering::Relaxed) & Self::DISABLED_MASK != 0;
+        if was_disabled != disabled {
+            self.0.fetch_xor(Self::DISABLED_MASK, Ordering::Relaxed);
+        }
+        was_disabled
     }
 
+    #[inline]
     fn should_trigger_local_cancellation(&self) -> bool {
         self.0.load(Ordering::Relaxed) == Self::CANCELLED_MASK
     }
@@ -91,7 +93,7 @@ impl ZalsaLocal {
     pub(crate) fn new() -> Self {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
-            most_recent_pages: UnsafeCell::new(FxHashMap::default()),
+            most_recent_pages: RefCell::new(FxHashMap::default()),
             cancelled: CancellationToken::default(),
         }
     }
@@ -103,80 +105,54 @@ impl ZalsaLocal {
             .for_each(|(ingredient, page)| table.record_unfilled_page(ingredient, page));
     }
 
-    /// Allocate a new id in `table` for the given ingredient
-    /// storing `value`. Remembers the most recent page from this
-    /// thread and attempts to reuse it.
-    pub(crate) fn allocate<'db, T: Slot>(
-        &self,
-        zalsa: &'db Zalsa,
+    /// Reserve the next slot for `ingredient`. Reserving another slot on the
+    /// same handle before inserting or dropping this one panics.
+    #[inline]
+    pub(crate) fn vacant_slot<T: Slot>(
+        zalsas: Zalsas<'_>,
         ingredient: IngredientIndex,
-        mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
-        // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
-        // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
+    ) -> VacantSlot<'_, T> {
+        let (zalsa, local) = zalsas.into_tuple();
 
-        // Fast-path, we already have an unfilled page available.
-        if let Some(&page) = most_recent_pages.get(&ingredient) {
-            let page_ref = zalsa.table().page::<T>(page);
-
-            // SAFETY: `ZalsaLocal` is `!Sync`, and we only insert a page into `most_recent_pages`
-            // if it was allocated by our thread, so we are the unique writer.
-            match unsafe { page_ref.allocate(page, value) } {
-                Ok((id, value)) => return (id, value),
-                Err(v) => value = v,
-            }
+        // Growing the map or allocating a page can call back into Salsa through
+        // the global allocator. Keep the borrow until the slot is published.
+        let mut pages = local.most_recent_pages.borrow_mut();
+        let slot = pages
+            .get(&ingredient)
+            .and_then(|&index| zalsa.table().page::<T>(index).next_slot(index))
+            .unwrap_or_else(|| Self::vacant_slot_cold(zalsa, &mut pages, ingredient));
+        VacantSlot {
+            slot,
+            _pages: pages,
         }
-
-        self.allocate_cold(zalsa, ingredient, value)
     }
 
     #[cold]
     #[inline(never)]
-    pub(crate) fn allocate_cold<'db, T: Slot>(
-        &self,
+    fn vacant_slot_cold<'db, T: Slot>(
         zalsa: &'db Zalsa,
+        pages: &mut FxHashMap<IngredientIndex, PageIndex>,
         ingredient: IngredientIndex,
-        mut value: impl FnOnce(Id) -> T,
-    ) -> (Id, &'db T) {
+    ) -> UninitSlot<'db, T> {
         let memo_types = || {
             zalsa
                 .lookup_ingredient(ingredient)
                 .memo_table_types()
-                .clone()
+                .shared()
         };
 
-        // SAFETY: `ZalsaLocal` is `!Sync`, and we never expose a reference to this field,
-        // so we have exclusive access.
-        let most_recent_pages = unsafe { &mut *self.most_recent_pages.get() };
-
-        // Find the most recent page, pushing a page if needed
-        let mut page = *most_recent_pages.entry(ingredient).or_insert_with(|| {
+        let index = pages.entry(ingredient).or_insert_with(|| {
             zalsa
                 .table()
                 .fetch_or_push_page::<T>(ingredient, memo_types)
         });
 
         loop {
-            // Try to allocate an entry on that page
-            let page_ref = zalsa.table().page::<T>(page);
-
-            // SAFETY: `ZalsaLocal` is `!Sync`, and we only insert a page into `most_recent_pages`
-            // if it was allocated by our thread, so we are the unique writer.
-            match unsafe { page_ref.allocate(page, value) } {
-                // If successful, return
-                Ok((id, value)) => return (id, value),
-
-                // Otherwise, create a new page and try again.
-                //
-                // Note that we could try fetching a page again, but as we just filled one up
-                // it is unlikely that there is a non-full one available.
-                Err(v) => {
-                    value = v;
-                    page = zalsa.table().push_page::<T>(ingredient, memo_types());
-                    most_recent_pages.insert(ingredient, page);
-                }
+            let page = zalsa.table().page::<T>(*index);
+            if let Some(slot) = page.next_slot(*index) {
+                return slot;
             }
+            *index = zalsa.table().push_page::<T>(ingredient, memo_types());
         }
     }
 
@@ -312,12 +288,7 @@ impl ZalsaLocal {
 
     /// Record a dependency on a fetched memo.
     #[inline(always)]
-    pub(crate) fn report_tracked_read(
-        &self,
-        input: DatabaseKeyIndex,
-        revisions: &QueryRevisions,
-        cycle_heads: &CycleHeads,
-    ) {
+    pub(crate) fn report_tracked_read(&self, input: DatabaseKeyIndex, revisions: &QueryRevisions) {
         crate::tracing::debug!(
             "report_tracked_read(input={:?}, durability={:?}, changed_at={:?})",
             input,
@@ -325,7 +296,15 @@ impl ZalsaLocal {
             revisions.changed_at
         );
 
-        self.with_active_query_mut(|query| query.add_read(input, revisions, cycle_heads));
+        self.with_active_query_mut(|query| {
+            if revisions.may_be_provisional() {
+                query.add_provisional_read(input, revisions);
+            } else if cfg!(feature = "accumulator") {
+                query.add_read(input, revisions, empty_cycle_heads());
+            } else {
+                query.add_read_simple(input, revisions.durability, revisions.changed_at);
+            }
+        });
     }
 
     /// Register that the active query reads the given input.
@@ -366,26 +345,17 @@ impl ZalsaLocal {
         self.with_active_query_mut(|query| query.add_untracked_read(current_revision));
     }
 
-    /// Assign the new tracked struct an identity and look for an ID from the previous execution.
-    #[track_caller]
-    pub(crate) fn identify_tracked_struct(
+    /// Temporarily borrow the tracked identities of the active query.
+    #[inline]
+    pub(crate) fn with_tracked_struct_ids<R>(
         &self,
-        key: IdentityHash,
-    ) -> (Stamp, Identity, Option<Id>) {
+        f: impl UnwindSafe + FnOnce(&mut IdentityMap, DatabaseKeyIndex) -> R,
+    ) -> Option<(Stamp, R)> {
         self.with_active_query_mut(|query| {
-            let identity = Identity::new(key, query.disambiguate(key));
-            let existing_id = query.tracked_struct_ids_mut().reuse(&identity);
-            (query.stamp(), identity, existing_id)
+            let key = query.database_key_index;
+            let value = f(query.tracked_struct_ids_mut(), key);
+            (query.stamp(), value)
         })
-        .expect("cannot create a tracked struct disambiguator outside of a tracked function")
-    }
-
-    #[track_caller]
-    pub(crate) fn store_tracked_struct_id(&self, identity: Identity, id: Id) {
-        self.with_active_query_mut(|query| {
-            query.tracked_struct_ids_mut().insert(identity, id);
-        })
-        .expect("cannot store a tracked struct ID outside of a tracked function");
     }
 
     #[inline]
@@ -399,7 +369,7 @@ impl ZalsaLocal {
     }
 
     #[inline]
-    pub fn should_trigger_local_cancellation(&self) -> bool {
+    pub(crate) fn should_trigger_local_cancellation(&self) -> bool {
         self.cancelled.should_trigger_local_cancellation()
     }
 
@@ -424,6 +394,25 @@ impl ZalsaLocal {
 //   inconsistent state
 // - neither can `query_stack` as we require the closures accessing it to be `UnwindSafe`
 impl std::panic::RefUnwindSafe for ZalsaLocal {}
+
+/// Exclusive access to the next slot on a page. Dropping the reservation
+/// without inserting leaves the slot available for the next allocation.
+pub(crate) struct VacantSlot<'db, T: Slot> {
+    slot: UninitSlot<'db, T>,
+    _pages: RefMut<'db, FxHashMap<IngredientIndex, PageIndex>>,
+}
+
+impl<'db, T: Slot> VacantSlot<'db, T> {
+    pub(crate) fn id(&self) -> Id {
+        self.slot.id()
+    }
+
+    pub(crate) fn insert(self, value: T) -> (Id, &'db T) {
+        // SAFETY: This handle owns the page for writing. The cache borrow
+        // prevents another reservation between selecting the ID and publishing it.
+        unsafe { self.slot.insert(value) }
+    }
+}
 
 /// Summarizes "all the inputs that a query used" and "all the outputs it has written to".
 #[derive(Debug)]
@@ -521,6 +510,7 @@ impl QueryRevisionsExtra {
     /// accumulate nor participate in a cycle. Moving them out unconditionally would drop (and
     /// free) the empty containers owned by the reusable query stack frame on every query
     /// completion, even though the result is discarded right away.
+    #[inline]
     pub fn new(
         #[cfg(feature = "accumulator")] accumulated: &mut AccumulatedMap,
         mut tracked_struct_ids: ThinVec<(Identity, Id)>,
@@ -732,6 +722,16 @@ impl QueryRevisions {
             Some(_) => InputAccumulatedValues::Any,
             None => self.accumulated_inputs.load(),
         }
+    }
+
+    /// True if this may be a provisional cycle-iteration result.
+    #[inline]
+    pub(crate) fn may_be_provisional(&self) -> bool {
+        // Relaxed is OK here, because `verified_final` is only ever mutated in one direction (from
+        // `false` to `true`), and changing it to `true` on memos with cycle heads where it was
+        // ever `false` is purely an optimization; if we read an out-of-date `false`, it just means
+        // we might go validate it again unnecessarily.
+        !self.verified_final.load(Ordering::Relaxed)
     }
 
     /// Returns a reference to the `CycleHeads` for this query.
@@ -983,7 +983,21 @@ where
 
 impl OriginAndExtra {
     #[inline]
-    pub(crate) fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
+    pub(crate) fn new(
+        input_outputs: impl ExactSizeIterator<Item = QueryEdge>,
+        untracked_read: bool,
+        extra: QueryRevisionsExtra,
+    ) -> Self {
+        let kind = if untracked_read {
+            DerivedOriginKind::DerivedUntracked
+        } else {
+            DerivedOriginKind::Derived
+        };
+        Self::new_derived_with_kind(input_outputs, kind, extra)
+    }
+
+    #[inline]
+    fn derived<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
         I: ExactSizeIterator<Item = QueryEdge>,
     {
@@ -991,7 +1005,7 @@ impl OriginAndExtra {
     }
 
     #[inline]
-    pub(crate) fn derived_untracked<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
+    fn derived_untracked<I>(input_outputs: I, extra: QueryRevisionsExtra) -> Self
     where
         I: ExactSizeIterator<Item = QueryEdge>,
     {
@@ -1630,8 +1644,9 @@ impl QueryEdge {
     }
 
     const fn id(self) -> Id {
-        // SAFETY: `index` came from a valid `Id` in `QueryEdge::input`.
-        unsafe { Id::from_index(self.index) }.with_generation(self.generation)
+        // SAFETY: Every edge takes its index from a valid `Id`, and packing
+        // preserves all 32 bits of the index.
+        unsafe { Id::from_index_unchecked(self.index) }.with_generation(self.generation)
     }
 }
 
@@ -1919,6 +1934,11 @@ impl<'me> ActiveQueryGuard<'me> {
         self.with_frame_mut(|frame| frame.add_previous_result_read(previous))
     }
 
+    #[inline]
+    pub(crate) fn has_cycle_heads(&self) -> bool {
+        self.with_frame_mut(|frame| !frame.cycle_heads().is_empty())
+    }
+
     pub(crate) fn take_cycle_heads(&mut self) -> CycleHeads {
         self.with_frame_mut(ActiveQuery::take_cycle_heads)
     }
@@ -1980,7 +2000,7 @@ pub(crate) struct DetachedQuery<'me> {
 }
 
 impl DetachedQuery<'_> {
-    pub(crate) fn input_outputs(&self) -> &crate::hash::FxIndexSet<QueryEdge> {
+    pub(crate) fn input_outputs(&self) -> &[QueryEdge] {
         self.input_outputs.input_outputs()
     }
 
@@ -2027,7 +2047,10 @@ pub(crate) mod persistence {
     use crate::{Durability, Revision};
 
     impl OriginAndExtra {
-        pub(crate) fn new(origin: PersistentQueryOrigin, extra: QueryRevisionsExtra) -> Self {
+        fn from_persistent_origin(
+            origin: PersistentQueryOrigin,
+            extra: QueryRevisionsExtra,
+        ) -> Self {
             match origin {
                 PersistentQueryOrigin::Assigned(key) => match extra.0 {
                     Some(extra) => Self::assigned_with_extra(key, extra),
@@ -2182,7 +2205,10 @@ pub(crate) mod persistence {
             Ok(QueryRevisions {
                 changed_at: revisions.changed_at,
                 durability: revisions.durability,
-                origin_and_extra: OriginAndExtra::new(revisions.origin, revisions.extra),
+                origin_and_extra: OriginAndExtra::from_persistent_origin(
+                    revisions.origin,
+                    revisions.extra,
+                ),
                 #[cfg(feature = "accumulator")]
                 accumulated_inputs: Default::default(), // TODO: Support serializing accumulators
                 verified_final: revisions.verified_final,
@@ -2264,6 +2290,14 @@ mod tests {
                 .revisions
                 .is_derived_untracked()
         );
+    }
+
+    #[test]
+    fn query_edge_round_trips_largest_index() {
+        let key = key(231, Id::INDEX_LIMIT - 1, 41);
+        let packed = PackedQueryEdge::new(QueryEdge::input(key)).unwrap();
+        assert_eq!(packed.edge().key(), key);
+        assert_eq!(QueryEdge::output(key).key(), key);
     }
 
     #[test]
@@ -2485,8 +2519,7 @@ mod tests {
     }
 
     fn key(ingredient: u32, index: u32, generation: u32) -> DatabaseKeyIndex {
-        // SAFETY: Test inputs are valid `Id` indices.
-        let id = unsafe { Id::from_index(index) }.with_generation(generation);
+        let id = Id::from_index(index).with_generation(generation);
 
         DatabaseKeyIndex::new(IngredientIndex::new(ingredient), id)
     }

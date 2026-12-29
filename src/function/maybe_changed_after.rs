@@ -1,7 +1,7 @@
 #[cfg(feature = "accumulator")]
 use crate::accumulator::accumulated_map::InputAccumulatedValues;
+use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, ProvisionalStatus};
-use crate::database::RawDatabase;
 use crate::function::memo::{ErasedMemo, MemoHeader};
 use crate::function::sync::{ClaimGuard, ClaimResult};
 use crate::function::{Configuration, IngredientImpl, Reentrancy, SyncTable};
@@ -9,9 +9,9 @@ use crate::table::memo::MemoSlot;
 use std::sync::atomic::Ordering;
 
 use crate::key::DatabaseKeyIndex;
-use crate::zalsa::{Zalsa, ZalsaDatabase};
+use crate::zalsa::{Zalsa, Zalsas};
 use crate::zalsa_local::{QueryEdgeKind, QueryEdges, QueryOriginRef, QueryRevisions, ZalsaLocal};
-use crate::{Cancelled, Id, Revision};
+use crate::{Cancelled, Database, Id, Revision};
 
 /// Result of memo validation.
 #[derive(Debug, Copy, Clone)]
@@ -89,17 +89,17 @@ where
         id: Id,
         revision: Revision,
     ) -> VerifyResult {
-        let (zalsa, zalsa_local) = db.zalsas();
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, id);
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
+        let db = QueryDb::new(db);
+        let zalsa = db.zalsa();
+        db.zalsas().unwind_if_revision_cancelled();
 
         // The slot is stable across retries, but its contents can change while
         // we wait for another thread to release the claim.
-        let memo_slot = self.memo_slot(zalsa, id, memo_ingredient_index);
-        let database_key_index = self.database_key_index(id);
+        let memo_slot = self.memo_slot(zalsa, id);
         loop {
             crate::tracing::debug!(
-                "{database_key_index:?}: maybe_changed_after(revision = {revision:?})"
+                "{database_key_index:?}: maybe_changed_after(revision = {revision:?})",
+                database_key_index = self.database_key_index(id)
             );
 
             // Check if we have a verified version: this is the hot path.
@@ -108,21 +108,24 @@ where
                 return VerifyResult::changed();
             };
 
-            if let Some(result) = memo.header().maybe_changed_after_hot(
+            let header = memo.header();
+            if self.shallow_verify_final_memo(
                 zalsa,
-                database_key_index,
-                revision,
+                id,
+                header,
                 #[cfg(feature = "detailed-trace")]
                 memo.has_value(),
             ) {
-                return result;
+                return if header.revisions.changed_at > revision {
+                    VerifyResult::changed()
+                } else {
+                    VerifyResult::unchanged_for_memo(&header.revisions)
+                };
             }
 
             if let Some(result) = self.maybe_changed_after_cold(
-                zalsa,
-                zalsa_local,
-                db,
-                database_key_index,
+                &db,
+                self.database_key_index(id),
                 revision,
                 &memo_slot,
             ) {
@@ -133,9 +136,7 @@ where
 
     fn maybe_changed_after_cold(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
-        db: &C::DbView,
+        db: &QueryDb<'_, C::DbView>,
         database_key_index: DatabaseKeyIndex,
         revision: Revision,
         memo_slot: &MemoSlot<'_>,
@@ -149,31 +150,28 @@ where
             },
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn inner<'db>(
             sync_table: &'db SyncTable,
-            zalsa: &'db Zalsa,
-            zalsa_local: &'db ZalsaLocal,
-            db: RawDatabase<'db>,
+            db: &QueryDb<'db, dyn Database>,
             memo_slot: &MemoSlot<'db>,
             database_key_index: DatabaseKeyIndex,
             revision: Revision,
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
+            let zalsas = db.zalsas();
             let claim_guard = match sync_table.try_claim(
-                zalsa,
-                zalsa_local,
+                zalsas,
                 database_key_index.key_index(),
                 Reentrancy::Deny,
             ) {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(blocked_on) => {
-                    let _ = blocked_on.block_on(zalsa);
+                    let _ = blocked_on.block_on(zalsas.zalsa());
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle { .. } => {
                     return ColdResult::Verified(maybe_changed_after_cold_cycle(
-                        zalsa_local,
+                        zalsas.local(),
                         database_key_index,
                         cycle_recovery_strategy,
                     ));
@@ -223,9 +221,7 @@ where
 
         match inner(
             &self.sync_table,
-            zalsa,
-            zalsa_local,
-            db.into(),
+            &db.as_dyn_database(),
             memo_slot,
             database_key_index,
             revision,
@@ -261,57 +257,58 @@ where
             }
         }
     }
-}
 
-impl MemoHeader {
-    fn maybe_changed_after_hot(
+    /// Try to reuse a final memo without claiming the query. Only advancing
+    /// `verified_at` needs the key for the validation event and tracked outputs.
+    #[inline]
+    pub(super) fn shallow_verify_final_memo(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
-        revision: Revision,
+        id: Id,
+        header: &MemoHeader,
         #[cfg(feature = "detailed-trace")] has_value: bool,
-    ) -> Option<VerifyResult> {
-        let can_shallow_update = self.shallow_verify_memo(
+    ) -> bool {
+        let update = header.shallow_verify_memo(
             zalsa,
-            database_key_index,
+            #[cfg(feature = "detailed-trace")]
+            self.database_key_index(id),
             #[cfg(feature = "detailed-trace")]
             has_value,
         );
-        if can_shallow_update.yes() && !self.may_be_provisional() {
-            self.update_shallow(zalsa, database_key_index, can_shallow_update);
 
-            Some(if self.revisions.changed_at > revision {
-                VerifyResult::changed()
-            } else {
-                VerifyResult::unchanged_for_memo(&self.revisions)
-            })
-        } else {
-            None
+        if !update.yes() || header.may_be_provisional() {
+            return false;
         }
-    }
 
+        if update != ShallowUpdate::Verified {
+            header.update_shallow(zalsa, self.database_key_index(id), update);
+        }
+        true
+    }
+}
+
+impl MemoHeader {
     /// Returns whether this memo is still valid in the current revision.
     pub(super) fn verify_memo(
         &self,
-        db: crate::database::RawDatabase<'_>,
+        db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
-        let zalsa = claim_guard.zalsa();
-        let zalsa_local = claim_guard.zalsa_local();
+        let zalsa = db.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         let can_shallow_update = self.shallow_verify_memo(
             zalsa,
+            #[cfg(feature = "detailed-trace")]
             database_key_index,
             #[cfg(feature = "detailed-trace")]
             has_value,
         );
         if can_shallow_update.yes()
             && self.validate_may_be_provisional(
-                zalsa,
-                zalsa_local,
+                db.zalsas(),
                 database_key_index,
                 #[cfg(feature = "detailed-trace")]
                 has_value,
@@ -331,18 +328,17 @@ impl MemoHeader {
         }
     }
 
-    /// `Some` if the memo's value and `changed_at` time is still valid in this revision.
+    /// Checks whether the memo is current or can be verified by durability alone.
     /// Does only a shallow O(1) check, doesn't walk the dependencies.
     ///
     /// In general, a provisional memo (from cycle iteration) does not verify. Since we don't
-    /// eagerly finalize all provisional memos in cycle iteration, we have to lazily check here
-    /// (via `validate_provisional`) whether a may-be-provisional memo should actually be verified
-    /// final, because its cycle heads are all now final.
+    /// eagerly finalize all provisional memos in cycle iteration, the caller with a claim
+    /// checks whether the memo's cycle heads are all now final before applying the update.
     #[inline]
     pub(super) fn shallow_verify_memo(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
+        #[cfg(feature = "detailed-trace")] database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> ShallowUpdate {
         #[cfg(feature = "detailed-trace")]
@@ -358,7 +354,12 @@ impl MemoHeader {
             return ShallowUpdate::Verified;
         }
 
-        self.shallow_verify_memo_cold(zalsa, database_key_index, verified_at)
+        self.shallow_verify_memo_cold(
+            zalsa,
+            #[cfg(feature = "detailed-trace")]
+            database_key_index,
+            verified_at,
+        )
     }
 
     #[cold]
@@ -366,10 +367,11 @@ impl MemoHeader {
     fn shallow_verify_memo_cold(
         &self,
         zalsa: &Zalsa,
-        database_key_index: DatabaseKeyIndex,
+        #[cfg(feature = "detailed-trace")] database_key_index: DatabaseKeyIndex,
         verified_at: Revision,
     ) -> ShallowUpdate {
         let last_changed = zalsa.last_changed_revision(self.revisions.durability);
+        #[cfg(feature = "detailed-trace")]
         crate::tracing::trace!(
             "{database_key_index:?}: check_durability({database_key_index:#?}, last_changed={:?} <= verified_at={:?}) = {:?}",
             last_changed,
@@ -384,8 +386,7 @@ impl MemoHeader {
         }
     }
 
-    #[inline]
-    pub(super) fn update_shallow(
+    fn update_shallow(
         &self,
         zalsa: &Zalsa,
         database_key_index: DatabaseKeyIndex,
@@ -405,8 +406,7 @@ impl MemoHeader {
     #[inline]
     fn validate_may_be_provisional(
         &self,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
+        zalsas: Zalsas<'_>,
         database_key_index: DatabaseKeyIndex,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> bool {
@@ -420,6 +420,7 @@ impl MemoHeader {
             return true;
         }
 
+        let zalsa = zalsas.zalsa();
         // A pending write can cancel a fixpoint iteration without advancing the revision.
         // Provisional results from the abandoned execution must not be reused.
         if self.revisions.iteration().cancellation_count() != zalsa.runtime().cancellation_count() {
@@ -439,13 +440,7 @@ impl MemoHeader {
             &self.revisions,
             verified_at,
             cycle_heads,
-        ) || validate_same_iteration(
-            zalsa,
-            zalsa_local,
-            database_key_index,
-            verified_at,
-            cycle_heads,
-        )
+        ) || validate_same_iteration(zalsas, database_key_index, verified_at, cycle_heads)
     }
 
     /// VerifyResult::Unchanged if the memo's value and `changed_at` time is up-to-date in the
@@ -457,12 +452,12 @@ impl MemoHeader {
     /// outputs have changed.
     fn deep_verify_memo(
         &self,
-        db: crate::database::RawDatabase<'_>,
+        db: &QueryDb<'_, dyn Database>,
         claim_guard: &ClaimGuard<'_>,
         cycle_recovery_strategy: CycleRecoveryStrategy,
         #[cfg(feature = "detailed-trace")] has_value: bool,
     ) -> VerifyResult {
-        let zalsa = claim_guard.zalsa();
+        let zalsa = db.zalsa();
         let database_key_index = claim_guard.database_key_index();
 
         match self.origin() {
@@ -503,14 +498,8 @@ impl MemoHeader {
 
                 let verified_at = self.verified_at.load();
 
-                let result = deep_verify_edges(
-                    db,
-                    zalsa,
-                    &self.revisions,
-                    verified_at,
-                    edges,
-                    database_key_index,
-                );
+                let result =
+                    deep_verify_edges(db, &self.revisions, verified_at, edges, database_key_index);
 
                 if result.is_unchanged() {
                     self.mark_as_verified(zalsa, database_key_index);
@@ -571,8 +560,7 @@ fn maybe_changed_after_cold_cycle(
 }
 
 fn deep_verify_edges(
-    db: crate::database::RawDatabase,
-    zalsa: &Zalsa,
+    db: &QueryDb<'_, dyn Database>,
     #[allow(unused)] old_revisions: &QueryRevisions,
     old_verified_at: Revision,
     edges: QueryEdges<'_>,
@@ -591,7 +579,7 @@ fn deep_verify_edges(
         match edge.kind() {
             QueryEdgeKind::Input => {
                 let dependency_index = edge.key();
-                let input_result = dependency_index.maybe_changed_after(db, zalsa, old_verified_at);
+                let input_result = dependency_index.maybe_changed_after(db, old_verified_at);
 
                 match input_result {
                     VerifyResult::Changed => {
@@ -623,7 +611,7 @@ fn deep_verify_edges(
                 // by this function cannot be read until this function is marked green,
                 // so even if we mark them as valid here, the function will re-execute
                 // and overwrite the contents.
-                dependency_index.mark_validated_output(zalsa, database_key_index);
+                dependency_index.mark_validated_output(db.zalsa(), database_key_index);
             }
         }
     }
@@ -700,12 +688,12 @@ fn validate_provisional(
 /// same cycle(s) that we are still executing. If so, it is valid for reuse. This avoids
 /// runaway re-execution of the same queries within a fixpoint iteration.
 fn validate_same_iteration(
-    zalsa: &Zalsa,
-    zalsa_local: &ZalsaLocal,
+    zalsas: Zalsas<'_>,
     memo_database_key_index: DatabaseKeyIndex,
     memo_verified_at: Revision,
     cycle_heads: &CycleHeads,
 ) -> bool {
+    let (zalsa, zalsa_local) = zalsas.into_tuple();
     crate::tracing::trace!("validate_same_iteration({memo_database_key_index:?})",);
 
     // This is an optimization to avoid unnecessary re-execution within the same revision.

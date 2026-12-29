@@ -93,7 +93,7 @@ macro_rules! setup_interned_struct {
         ]
     ) => {
         $(#[$attr])*
-        #[derive(Copy, Clone, PartialEq, Eq, Hash)]
+        #[derive(Copy, Clone, PartialEq, Eq, Hash, ::salsa::SalsaValue)]
         $vis struct $Struct< $($db_lt_arg)? >(
             $Id,
             std::marker::PhantomData<fn() -> &$interior_lt ()>
@@ -108,17 +108,14 @@ macro_rules! setup_interned_struct {
             type $Configuration = $StructWithStatic;
 
             impl<$($db_lt_arg)?> $zalsa::HasJar for $Struct<$($db_lt_arg)?> {
-                type Jar = $zalsa_struct::JarImpl<$Configuration>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Configuration>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$StructWithStatic>()
-            }
+            $zalsa::register_jar! { <$StructWithStatic as $zalsa::HasJar>::JAR }
 
             #[allow(unused_lifetimes)]
             fn _assert_fields_are_salsa_values<$db_lt>() {
-                use $zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
+                use $zalsa::SalsaValueFallback as _;
                 $($assert_fields_are_salsa_values)*
             }
             let _ = _assert_fields_are_salsa_values;
@@ -157,6 +154,7 @@ macro_rules! setup_interned_struct {
 
             // SAFETY: The generated assertions above prove every field can be
             // retained after erasing the database lifetime.
+            // `ingredient` uses the cache with the supplied storage.
             unsafe impl $zalsa::interned::Configuration for $StructWithStatic {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
@@ -166,11 +164,22 @@ macro_rules! setup_interned_struct {
                 const PERSIST: bool = $persist;
 
                 $(
-                    const REVISIONS: ::core::num::NonZeroUsize = ::core::num::NonZeroUsize::new($revisions).unwrap();
+                    const REVISIONS: ::core::num::NonZeroUsize = ::core::num::NonZeroUsize::new($revisions)
+                        .expect("`revisions` must be greater than zero");
                 )?
+
+                type Revisions = $zalsa::interned::RevisionArray<
+                    { $zalsa::interned::history_len(<Self as $zalsa::interned::Configuration>::REVISIONS) },
+                    { $zalsa::interned::needs_box(<Self as $zalsa::interned::Configuration>::REVISIONS) },
+                >;
 
                 type Fields<'a> = $StructDataIdent<'a>;
                 type Struct<'db> = $Struct< $($db_lt_arg)? >;
+
+                #[inline]
+                fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
+                    <$Configuration>::ingredient(zalsa)
+                }
 
                 $(
                     fn heap_size(value: &Self::Fields<'_>) -> Option<usize> {
@@ -178,42 +187,27 @@ macro_rules! setup_interned_struct {
                     }
                 )?
 
-                fn serialize<S: $zalsa::serde::Serializer>(
-                    fields: &Self::Fields<'_>,
-                    serializer: S,
-                ) -> ::std::result::Result<S::Ok, S::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $($serialize_fn(fields, serializer))?
-                        } else {
-                            panic!("attempted to serialize value not marked with `persist` attribute")
-                        }
+                $(
+                    fn serialize<S: $zalsa::serde::Serializer>(
+                        fields: &Self::Fields<'_>,
+                        serializer: S,
+                    ) -> ::std::result::Result<S::Ok, S::Error> {
+                        $serialize_fn(fields, serializer)
                     }
-                }
 
-                fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                    deserializer: D,
-                ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $($deserialize_fn(deserializer))?
-                        } else {
-                            panic!("attempted to deserialize value not marked with `persist` attribute")
-                        }
+                    fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
+                        $deserialize_fn(deserializer)
                     }
-                }
+                )?
             }
 
             impl $Configuration {
                 pub fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
+                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> = $zalsa::IngredientCache::new();
 
-                    // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
-                    // `IngredientImpl<$Configuration>`.
-                    unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
-                    }
+                    CACHE.get(zalsa)
                 }
             }
 
@@ -231,10 +225,6 @@ macro_rules! setup_interned_struct {
                 }
             }
 
-            unsafe impl< $($db_lt_arg)? > Send for $Struct< $($db_lt_arg)? > {}
-
-            unsafe impl< $($db_lt_arg)? > Sync for $Struct< $($db_lt_arg)? > {}
-
             $zalsa::macro_if! { $generate_debug_impl =>
                 impl< $($db_lt_arg)? > ::std::fmt::Debug for $Struct< $($db_lt_arg)? > {
                     fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -244,17 +234,16 @@ macro_rules! setup_interned_struct {
             }
 
             impl< $($db_lt_arg)? > $zalsa::SalsaStructInDb for $Struct< $($db_lt_arg)? > {
-                type MemoIngredientMap = $zalsa::MemoIngredientSingletonIndex;
+                type MemoSlotLookup = $zalsa::SingleIngredientLookup<$zalsa_struct::Value<$Configuration>>;
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                    aux.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>().into()
+                    aux.lookup_jar_by_type::<Self>().into()
                 }
 
                 fn entries(
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                    let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
                     <$Configuration>::ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 
@@ -265,16 +254,6 @@ macro_rules! setup_interned_struct {
                     } else {
                         $zalsa::None
                     }
-                }
-
-                #[inline]
-                unsafe fn memo_table(
-                    zalsa: &$zalsa::Zalsa,
-                    id: $zalsa::Id,
-                    current_revision: $zalsa::Revision,
-                ) -> $zalsa::MemoTableWithTypes<'_> {
-                    // SAFETY: Guaranteed by caller.
-                    unsafe { zalsa.table().memos::<$zalsa_struct::Value<$Configuration>>(id, current_revision) }
                 }
             }
 
@@ -299,9 +278,6 @@ macro_rules! setup_interned_struct {
                 }
             }
 
-
-            unsafe impl< $($db_lt_arg)? > $zalsa::SalsaValue for $Struct< $($db_lt_arg)? > {}
-
             impl<$db_lt> $Struct< $($db_lt_arg)? >  {
                 pub fn $new_fn<$Db, $($indexed_ty: $zalsa::Lookup<$field_ty> + ::std::hash::Hash,)*>(db: &$db_lt $Db,  $($field_id: $indexed_ty),*) -> Self
                 where
@@ -311,9 +287,8 @@ macro_rules! setup_interned_struct {
                         $field_ty: $zalsa::HashEqLike<$indexed_ty>,
                     )*
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $Configuration::ingredient(zalsa).intern(zalsa, zalsa_local,
-                        StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default()))
+                    let key = StructKey::<$db_lt>($($field_id,)* ::std::marker::PhantomData::default());
+                    $zalsa_struct::intern::<$Configuration, _>(db.zalsas(), key)
                 }
 
                 $(

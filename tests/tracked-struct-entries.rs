@@ -23,6 +23,20 @@ mod deleted {
         input.enabled(db).then(|| Entity::new(db, 22))
     }
 
+    #[cfg(feature = "salsa_unstable")]
+    #[test]
+    fn inspecting_a_stale_entry_does_not_prevent_deletion() {
+        let mut db = salsa::DatabaseImpl::default();
+        let input = Input::new(&db, true);
+        assert!(maybe_entity(&db, input).is_some());
+        input.set_enabled(&mut db).to(false);
+
+        let entry = Entity::ingredient(&db).entries(db.zalsa()).next().unwrap();
+        assert!(entry.try_value().is_none());
+        assert!(maybe_entity(&db, input).is_none());
+        assert_eq!(Entity::ingredient(&db).entries(db.zalsa()).count(), 0);
+    }
+
     #[test]
     fn deleted_tracked_structs_are_not_enumerated() {
         let mut db = salsa::DatabaseImpl::default();

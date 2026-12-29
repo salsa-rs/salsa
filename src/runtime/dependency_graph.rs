@@ -62,19 +62,20 @@ impl DependencyGraph {
     /// Preconditions:
     /// * No path from `to_id` to `from_id`
     ///   (i.e., `me.depends_on(to_id, from_id)` is false)
-    /// * `held_mutex` is a read lock (or stronger) on `database_key`
-    pub(super) fn block_on<QueryMutexGuard>(
+    /// * `query_mutex_guard` holds the lock for `database_key`.
+    pub(super) fn block_on(
         mut me: MutexGuard<'_, Self>,
         from_id: ThreadId,
         database_key: DatabaseKeyIndex,
         to_id: ThreadId,
-        query_mutex_guard: QueryMutexGuard,
+        query_mutex_guard: SyncGuard<'_>,
     ) -> WaitResult {
         let cvar = std::pin::pin!(EdgeCondvar::default());
         let cvar = cvar.as_ref();
-        // SAFETY: We are blocking until the result is removed from `DependencyGraph::wait_results`
-        // at which point the `edge` won't signal the condvar anymore.
-        // As such we are keeping the cond var alive until the reference in the edge drops.
+        // SAFETY: Dropping `SyncGuard` releases the query lock without running user code.
+        // We keep `cvar` pinned until we see the result. `unblock_runtime` removes the
+        // edge and notifies `cvar` before releasing the graph lock, so the edge is gone
+        // by the time we can observe the result.
         unsafe { me.add_edge(from_id, database_key, to_id, cvar) };
 
         // Release the mutex that prevents `database_key`
@@ -96,8 +97,7 @@ impl DependencyGraph {
     ///
     /// # Safety
     ///
-    /// The caller needs to keep the referent of `cvar` alive until the corresponding
-    /// [`Self::wait_results`] entry has been inserted.
+    /// The caller must keep `cvar` alive and pinned until the edge is dropped.
     unsafe fn add_edge(
         &mut self,
         from_id: ThreadId,
@@ -108,7 +108,7 @@ impl DependencyGraph {
         assert_ne!(from_id, to_id);
         debug_assert!(!self.edges.contains_key(&from_id));
         debug_assert!(!self.depends_on(to_id, from_id));
-        // SAFETY: The caller is responsible for ensuring that the `EdgeGuard` outlives the `Edge`.
+        // SAFETY: The caller keeps `cvar` alive and pinned for the lifetime of the edge.
         let edge = unsafe { edge::Edge::new(to_id, cvar) };
         self.edges.insert(from_id, edge);
         self.query_dependents

@@ -85,15 +85,13 @@ macro_rules! setup_input_struct {
             use $zalsa::input as $zalsa_struct;
 
             type $Configuration = $Struct;
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> = $zalsa::IngredientCache::new();
 
             impl $zalsa::HasJar for $Struct {
-                type Jar = $zalsa_struct::JarImpl<$Configuration>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Configuration>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$Struct>()
-            }
+            $zalsa::register_jar! { <$Struct as $zalsa::HasJar>::JAR }
 
             impl $zalsa_struct::Configuration for $Configuration {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
@@ -113,6 +111,11 @@ macro_rules! setup_input_struct {
 
                 type Revisions = [$zalsa::Revision; $N];
                 type Durabilities = [$zalsa::Durability; $N];
+
+                #[inline]
+                fn cache() -> &'static $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<Self>> {
+                    &$CACHE
+                }
 
                 $(
                     fn heap_size(value: &Self::Fields) -> Option<usize> {
@@ -149,26 +152,7 @@ macro_rules! setup_input_struct {
 
             impl $Configuration {
                 pub fn ingredient(db: &dyn $zalsa::Database) -> &$zalsa_struct::IngredientImpl<Self> {
-                    Self::ingredient_(db.zalsa())
-                }
-
-                fn ingredient_(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<Self> {
-                    static CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Configuration>> =
-                        $zalsa::IngredientCache::new();
-
-                    // SAFETY: The ingredient at offset 0 in `JarImpl<$Configuration>` has type
-                    // `IngredientImpl<$Configuration>`.
-                    unsafe {
-                        CACHE.get_or_create::<$zalsa_struct::JarImpl<$Configuration>, 0>(zalsa)
-                    }
-                }
-
-                pub fn ingredient_mut(zalsa_mut: &mut $zalsa::Zalsa) -> (&mut $zalsa_struct::IngredientImpl<Self>, &mut $zalsa::Runtime) {
-                    zalsa_mut.new_revision();
-                    let index = zalsa_mut.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
-                    let (ingredient, runtime) = zalsa_mut.lookup_ingredient_mut(index);
-                    let ingredient = ingredient.assert_type_mut::<$zalsa_struct::IngredientImpl<Self>>();
-                    (ingredient, runtime)
+                    $CACHE.get(db.zalsa())
                 }
             }
 
@@ -195,18 +179,17 @@ macro_rules! setup_input_struct {
             }
 
             impl $zalsa::SalsaStructInDb for $Struct {
-                type MemoIngredientMap = $zalsa::MemoIngredientSingletonIndex;
+                type MemoSlotLookup = $zalsa::SingleIngredientLookup<$zalsa_struct::Value<$Configuration>>;
                 const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$Struct>()];
 
                 fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                    aux.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>().into()
+                    aux.lookup_jar_by_type::<Self>().into()
                 }
 
                 fn entries(
                     zalsa: &$zalsa::Zalsa
                 ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                    let ingredient_index = zalsa.lookup_jar_by_type::<$zalsa_struct::JarImpl<$Configuration>>();
-                    <$Configuration>::ingredient_(zalsa).entries(zalsa).map(|entry| entry.key())
+                    $CACHE.get(zalsa).entries(zalsa).map(|entry| entry.key())
                 }
 
                 #[inline]
@@ -216,16 +199,6 @@ macro_rules! setup_input_struct {
                     } else {
                         $zalsa::None
                     }
-                }
-
-                #[inline]
-                unsafe fn memo_table(
-                    zalsa: &$zalsa::Zalsa,
-                    id: $zalsa::Id,
-                    current_revision: $zalsa::Revision,
-                ) -> $zalsa::MemoTableWithTypes<'_> {
-                    // SAFETY: Guaranteed by caller.
-                    unsafe { zalsa.table().memos::<$zalsa_struct::Value<$Configuration>>(id, current_revision) }
                 }
             }
 
@@ -271,10 +244,8 @@ macro_rules! setup_input_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let (zalsa, zalsa_local) = db.zalsas();
-                        let fields = $Configuration::ingredient_(zalsa).field(
-                            zalsa,
-                            zalsa_local,
+                        let fields = $zalsa_struct::IngredientImpl::<$Configuration>::field(
+                            db.zalsas(),
                             self,
                             $field_index,
                         );
@@ -293,13 +264,10 @@ macro_rules! setup_input_struct {
                         // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                         $Db: ?Sized + $zalsa::Database,
                     {
-                        let zalsa = db.zalsa_mut();
-                        let (ingredient, revision) = $Configuration::ingredient_mut(zalsa);
-                        $zalsa::input::SetterImpl::new(
-                            revision,
+                        $zalsa::input::SetterImpl::<$Configuration, _, _>::new(
+                            db.zalsa_mut(),
                             self,
                             $field_index,
-                            ingredient,
                             |fields, f| ::std::mem::replace(&mut fields.$field_index, f),
                         )
                     }
@@ -312,7 +280,7 @@ macro_rules! setup_input_struct {
                         $Db: ?Sized + salsa::Database,
                     {
                         let zalsa = db.zalsa();
-                        $Configuration::ingredient_(zalsa).get_singleton_input(zalsa)
+                        $CACHE.get(zalsa).get_singleton_input(zalsa)
                     }
 
                     #[track_caller]
@@ -334,7 +302,7 @@ macro_rules! setup_input_struct {
                 {
                     $zalsa::with_attached_database(|db| {
                         let zalsa = db.zalsa();
-                        let fields = $Configuration::ingredient_(zalsa).leak_fields(zalsa, this);
+                        let fields = $CACHE.get(zalsa).leak_fields(zalsa, this);
                         let mut f = f.debug_struct(stringify!($Struct));
                         let f = f.field("[salsa id]", &$zalsa::AsId::as_id(&this));
                         $(
@@ -363,11 +331,10 @@ macro_rules! setup_input_struct {
                     // FIXME(rust-lang/rust#65991): The `db` argument *should* have the type `dyn Database`
                     $Db: ?Sized + ::salsa::Database
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    let current_revision = zalsa.current_revision();
-                    let ingredient = $Configuration::ingredient_(zalsa);
+                    let zalsas = db.zalsas();
+                    let current_revision = zalsas.zalsa().current_revision();
                     let (fields, revision, durabilities) = builder::builder_into_inner(self, current_revision);
-                    ingredient.new_input(zalsa, zalsa_local, fields, revision, durabilities)
+                    $zalsa_struct::new_input::<$Configuration>(zalsas, fields, revision, durabilities)
                 }
             }
 

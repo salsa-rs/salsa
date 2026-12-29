@@ -16,6 +16,11 @@ note: method defined here
  2 | pub struct MyInput {
  3 |     field: u32,
    |     ^^^^^
+   |
+  ::: components/salsa-macro-rules/src/setup_input_struct.rs
+   |
+   |             impl $Struct {
+   |
 help: consider mutably borrowing here
    |
 10 |     input.set_field(&mut 22);

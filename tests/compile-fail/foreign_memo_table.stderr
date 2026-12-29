@@ -1,0 +1,18 @@
+error[E0277]: the trait bound `ForeignLookup: salsa::memo_ingredient_indices::MemoSlotLookup` is not satisfied
+  --> tests/compile-fail/foreign_memo_table.rs:19:27
+   |
+19 |     type MemoSlotLookup = ForeignLookup;
+   |                           ^^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `salsa::memo_ingredient_indices::MemoSlotLookup` is not implemented for `ForeignLookup`
+  --> tests/compile-fail/foreign_memo_table.rs:16:1
+   |
+16 | struct ForeignLookup(&'static Zalsa);
+   | ^^^^^^^^^^^^^^^^^^^^
+note: required by a bound in `salsa::plumbing::SalsaStructInDb::MemoSlotLookup`
+  --> src/salsa_struct.rs
+   |
+   | pub trait SalsaStructInDb: Sized {
+   |     /// Selects how Salsa finds the memo slot for a key of this type.
+   |     type MemoSlotLookup: MemoSlotLookup;
+   |                          ^^^^^^^^^^^^^^ required by this bound in `SalsaStructInDb::MemoSlotLookup`

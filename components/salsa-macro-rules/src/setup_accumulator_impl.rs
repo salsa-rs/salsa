@@ -12,7 +12,6 @@ macro_rules! setup_accumulator_impl {
             $zalsa:ident,
             $zalsa_struct:ident,
             $CACHE:ident,
-            $ingredient:ident,
         ]
     ) => {
         #[allow(clippy::all)]
@@ -22,22 +21,13 @@ macro_rules! setup_accumulator_impl {
             use salsa::plumbing::accumulator as $zalsa_struct;
 
             impl $zalsa::HasJar for $Struct {
-                type Jar = $zalsa_struct::JarImpl<$Struct>;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::Struct;
+                const JAR: $zalsa::Jar = $zalsa_struct::IngredientImpl::<$Struct>::jar();
             }
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$Struct>()
-            }
+            $zalsa::register_jar! { <$Struct as $zalsa::HasJar>::JAR }
 
-            fn $ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa_struct::IngredientImpl<$Struct> {
-                static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Struct>> =
-                    $zalsa::IngredientCache::new();
-
-                // SAFETY: The ingredient at offset 0 in `JarImpl<$Struct>` has type
-                // `IngredientImpl<$Struct>`.
-                unsafe { $CACHE.get_or_create::<$zalsa_struct::JarImpl<$Struct>, 0>(zalsa) }
-            }
+            static $CACHE: $zalsa::IngredientCache<$zalsa_struct::IngredientImpl<$Struct>> =
+                $zalsa::IngredientCache::new();
 
             impl $zalsa::Accumulator for $Struct {
                 const DEBUG_NAME: &'static str = stringify!($Struct);
@@ -46,8 +36,7 @@ macro_rules! setup_accumulator_impl {
                 where
                     Db: ?Sized + $zalsa::Database,
                 {
-                    let (zalsa, zalsa_local) = db.zalsas();
-                    $ingredient(zalsa).push(zalsa_local, self);
+                    $zalsa_struct::IngredientImpl::push(db.zalsas(), &$CACHE, self);
                 }
             }
         };

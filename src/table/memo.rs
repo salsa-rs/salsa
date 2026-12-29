@@ -29,7 +29,7 @@ pub(crate) type ToDynMemo = fn(NonNull<DummyMemo>) -> NonNull<dyn Memo>;
 ///
 /// A page is a block of slots for one ingredient. Each slot has its own
 /// `MemoTable`. When Salsa allocates a page, it clones the ingredient's
-/// `Arc<MemoTableTypes>`. Insertion, lookup and page destruction use the
+/// shared slice of registered memo types. Insertion, lookup and page destruction use the
 /// page's `Arc`. Slot reuse and memory reporting use the ingredient's `Arc`.
 /// Both must point to the same immutable list for the lifetime of the page.
 #[derive(Default)]
@@ -88,24 +88,11 @@ pub struct MemoEntryType {
 
 impl MemoEntryType {
     #[inline]
-    pub fn of<M: Memo>() -> Self {
+    pub(crate) fn of<M: Memo>() -> Self {
         Self {
             type_id: TypeId::of::<M>(),
             to_dyn_fn: Self::to_dyn_fn::<M>(),
         }
-    }
-
-    fn to_dummy<M: Memo>(memo: NonNull<M>) -> NonNull<DummyMemo> {
-        memo.cast()
-    }
-
-    /// Restores a concrete pointer previously erased by [`MemoEntryType::to_dummy`].
-    ///
-    /// # Safety
-    ///
-    /// `memo` must have been produced by [`MemoEntryType::to_dummy`] from a live, aligned `M`.
-    unsafe fn from_dummy<M: Memo>(memo: NonNull<DummyMemo>) -> NonNull<M> {
-        memo.cast()
     }
 
     pub(crate) const fn to_dyn_fn<M: Memo>() -> ToDynMemo {
@@ -144,22 +131,32 @@ impl Memo for DummyMemo {
     }
 }
 
+/// A page stores both the pointer and the length of its ingredient's
+/// immutable type list, so memo lookup need not load a separate vector header.
 #[derive(Default)]
 pub struct MemoTableTypes {
-    types: Vec<MemoEntryType>,
+    types: crate::sync::Arc<[MemoEntryType]>,
 }
 
 impl MemoTableTypes {
-    pub(crate) fn set(
-        &mut self,
-        memo_ingredient_index: MemoIngredientIndex,
-        memo_type: MemoEntryType,
-    ) {
-        self.types
-            .insert(memo_ingredient_index.as_usize(), memo_type);
+    pub(crate) fn new(types: impl Iterator<Item = MemoEntryType>) -> Self {
+        Self {
+            types: types.collect(),
+        }
     }
 
-    pub fn len(&self) -> usize {
+    pub(crate) fn initialize(&mut self, types: Self) {
+        assert!(self.types.is_empty(), "memo types already registered");
+        *self = types;
+    }
+
+    pub(crate) fn shared(&self) -> Self {
+        Self {
+            types: self.types.clone(),
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.types.len()
     }
 
@@ -217,10 +214,6 @@ impl<'a> MemoSlot<'a> {
         }
     }
 
-    pub(crate) fn index(&self) -> MemoIngredientIndex {
-        self.memo_ingredient_index
-    }
-
     /// Loads the current memo and checks its registered type.
     #[inline]
     pub(crate) fn get<M: Memo>(&self) -> Option<&'a M> {
@@ -239,11 +232,16 @@ impl<'a> MemoSlot<'a> {
 }
 
 impl<'a> MemoTableWithTypes<'a> {
+    /// Transfer ownership to the table and return the new pointer and any
+    /// displaced allocation. Readers can still borrow the displaced memo
+    /// until the end of the revision.
+    #[inline]
+    #[must_use]
     pub(crate) fn insert<M: Memo>(
         self,
         memo_ingredient_index: MemoIngredientIndex,
-        memo: NonNull<M>,
-    ) -> Option<NonNull<M>> {
+        memo: Box<M>,
+    ) -> (NonNull<M>, Option<NonNull<M>>) {
         let index = memo_ingredient_index.as_usize();
         let type_ = &self.types.types[index];
 
@@ -252,10 +250,10 @@ impl<'a> MemoTableWithTypes<'a> {
             type_assert_failed(memo_ingredient_index);
         }
 
-        let old_memo = self.store(index, MemoEntryType::to_dummy(memo));
-
-        // SAFETY: We asserted that the type is correct above.
-        NonNull::new(old_memo).map(|old_memo| unsafe { MemoEntryType::from_dummy(old_memo) })
+        // Publish only after checking the type. No Box may alias a published memo.
+        let memo = NonNull::from(Box::leak(memo));
+        let old_memo = self.store(index, memo.cast());
+        (memo, NonNull::new(old_memo).map(NonNull::cast))
     }
 
     /// Returns a pointer to the memo at the given index, if one has been inserted.
@@ -277,8 +275,7 @@ impl<'a> MemoTableWithTypes<'a> {
             type_assert_failed(memo_ingredient_index);
         }
 
-        // SAFETY: We asserted that the type is correct above.
-        Some(unsafe { MemoEntryType::from_dummy(memo) })
+        Some(memo.cast())
     }
 
     /// Returns a type-erased view with the slot's registered type metadata.

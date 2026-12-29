@@ -13,12 +13,30 @@ use crate::xform::{ChangeLt, ChangeSelfPath};
 pub(crate) fn tracked_impl(
     args: proc_macro::TokenStream,
     item: syn::ItemImpl,
+    input: &proc_macro::TokenStream,
 ) -> syn::Result<TokenStream> {
-    let hygiene = Hygiene::from2(&item);
+    // An ordinary method can mention a name used indirectly by a macro
+    // inside a tracked method. Keep reserving names from the entire impl,
+    // including the bodies we leave unparsed.
+    let hygiene = Hygiene::from1(input);
     let _: Nothing = syn::parse(args)?;
     let m = Macro { hygiene };
     let generated = m.try_generate(item)?;
     Ok(generated)
+}
+
+pub(crate) fn is_tracked_attr(attr: &syn::Attribute) -> bool {
+    if attr.path().segments.len() != 2 {
+        return false;
+    }
+
+    let seg0 = &attr.path().segments[0];
+    let seg1 = &attr.path().segments[1];
+
+    seg0.ident == "salsa"
+        && seg1.ident == "tracked"
+        && seg0.arguments.is_empty()
+        && seg1.arguments.is_empty()
 }
 
 struct Macro {
@@ -76,7 +94,7 @@ impl Macro {
 
         let Some(mut salsa_tracked_attr) = fn_item
             .attrs
-            .extract_if(.., |attr| self.is_tracked_attr(attr))
+            .extract_if(.., |attr| is_tracked_attr(attr))
             .next()
         else {
             return Ok(());
@@ -89,7 +107,14 @@ impl Macro {
             _ => None,
         };
         let mut change = ChangeSelfPath::new(self_ty, trait_);
-        change.visit_impl_item_fn_mut(fn_item);
+        if impl_item.trait_.is_some() {
+            // Qualify associated types like `Self::Output` with the original trait.
+            change.visit_impl_item_fn_mut(fn_item);
+        } else {
+            // The generated inner impl has the same `Self` as the inherent impl.
+            // Only the signature is also used outside that impl.
+            change.visit_signature_mut(&mut fn_item.sig);
+        }
 
         let mut args: FnArgs = match &salsa_tracked_attr.meta {
             syn::Meta::Path(..) => Default::default(),
@@ -283,20 +308,6 @@ impl Macro {
             input_tys,
             output_ty,
         })
-    }
-
-    fn is_tracked_attr(&self, attr: &syn::Attribute) -> bool {
-        if attr.path().segments.len() != 2 {
-            return false;
-        }
-
-        let seg0 = &attr.path().segments[0];
-        let seg1 = &attr.path().segments[1];
-
-        seg0.ident == "salsa"
-            && seg1.ident == "tracked"
-            && seg0.arguments.is_empty()
-            && seg1.arguments.is_empty()
     }
 
     fn extract_db_lifetime<'syn>(

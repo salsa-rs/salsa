@@ -1,9 +1,10 @@
 //! Public API facades for the implementation details of [`Zalsa`] and [`ZalsaLocal`].
 use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
 use std::panic::RefUnwindSafe;
 
 use crate::sync::{Arc, Condvar, Mutex};
-use crate::zalsa::{ErasedJar, HasJar, Zalsa, ZalsaDatabase};
+use crate::zalsa::{HasJar, Jar, Zalsa, ZalsaDatabase, ZalsaMut};
 use crate::zalsa_local::{self, ZalsaLocal};
 use crate::{Database, Event, EventKind};
 
@@ -18,8 +19,9 @@ pub struct StorageHandle<Db> {
     /// This could be stored in Zalsa but it makes things marginally cleaner to keep it separate.
     coordinate: CoordinateDrop,
 
-    /// We store references to `Db`
-    phantom: PhantomData<fn() -> Db>,
+    // Keep `Db` invariant. Cached downcasters in this storage require
+    // the exact concrete database type they were created for.
+    phantom: PhantomData<fn(Db) -> Db>,
 }
 
 impl<Db> Clone for StorageHandle<Db> {
@@ -47,10 +49,10 @@ impl<Db: Database> StorageHandle<Db> {
 
     fn with_jars(
         event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
-        jars: Vec<ErasedJar>,
+        jars: Vec<Jar>,
     ) -> Self {
         Self {
-            zalsa_impl: Arc::new(Zalsa::new::<Db>(event_callback, jars)),
+            zalsa_impl: Arc::new(Zalsa::new(event_callback, jars)),
             coordinate: CoordinateDrop(Arc::new(Coordinate {
                 clones: Mutex::new(1),
                 cvar: Default::default(),
@@ -72,11 +74,66 @@ impl<Db: Database> StorageHandle<Db> {
 ///
 /// # Safety
 ///
-/// The `storage` and `storage_mut` fields must both return a reference to the same
+/// The `storage` and `storage_mut` methods must both return a reference to the same
 /// storage field which must be owned by `self`.
 pub unsafe trait HasStorage: Database + Sized {
     fn storage(&self) -> &Storage<Self>;
     fn storage_mut(&mut self) -> &mut Storage<Self>;
+
+    // Resolve `StorageField` here so it stays private and the caller can't shadow
+    // its path independently of the trait the macro implements.
+    #[doc(hidden)]
+    #[inline(always)]
+    fn storage_from_field(field: &impl StorageField<Self>) -> &Storage<Self> {
+        StorageField::get(field)
+    }
+
+    #[doc(hidden)]
+    #[inline(always)]
+    fn storage_from_field_mut(field: &mut impl StorageField<Self>) -> &mut Storage<Self> {
+        StorageField::get_mut(field)
+    }
+}
+
+/// A field that can provide the storage for a `#[salsa::db]` struct.
+///
+/// # Safety
+///
+/// `get` and `get_mut` must always borrow the same `Storage<Db>` owned by `self`.
+/// The generated [`HasStorage`] implementation relies on this for exclusive access.
+#[diagnostic::on_unimplemented(
+    message = "the `storage` field must have type `salsa::Storage<{Db}>` or `ManuallyDrop<salsa::Storage<{Db}>>`",
+    label = "found `{Self}`"
+)]
+pub unsafe trait StorageField<Db> {
+    fn get(&self) -> &Storage<Db>;
+    fn get_mut(&mut self) -> &mut Storage<Db>;
+}
+
+// SAFETY: Both methods borrow the storage itself.
+unsafe impl<Db> StorageField<Db> for Storage<Db> {
+    #[inline(always)]
+    fn get(&self) -> &Storage<Db> {
+        self
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Storage<Db> {
+        self
+    }
+}
+
+// SAFETY: Both deref implementations on `ManuallyDrop` borrow its single owned value.
+unsafe impl<Db> StorageField<Db> for ManuallyDrop<Storage<Db>> {
+    #[inline(always)]
+    fn get(&self) -> &Storage<Db> {
+        std::ops::Deref::deref(self)
+    }
+
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Storage<Db> {
+        std::ops::DerefMut::deref_mut(self)
+    }
 }
 
 /// Concrete implementation of the [`Database`] trait with local state that can be used to drive computations.
@@ -195,7 +252,7 @@ impl<Db: Database> Storage<Db> {
 ///
 /// This type can be created with the [`Storage::builder`] function.
 pub struct StorageBuilder<Db> {
-    jars: Vec<ErasedJar>,
+    jars: Vec<Jar>,
     event_callback: Option<Box<dyn Fn(crate::Event) + Send + Sync + 'static>>,
     _db: PhantomData<Db>,
 }
@@ -226,7 +283,7 @@ impl<Db: Database> StorageBuilder<Db> {
     ///
     /// Manual ingredient registration is necessary when the `inventory` feature is disabled.
     pub fn ingredient<I: HasJar>(mut self) -> Self {
-        self.jars.push(ErasedJar::erase::<I>());
+        self.jars.push(I::JAR);
         self
     }
 
@@ -239,15 +296,16 @@ impl<Db: Database> StorageBuilder<Db> {
     }
 }
 
-#[allow(clippy::undocumented_unsafe_blocks)] // TODO(#697) document safety
+// SAFETY: `HasStorage` guarantees that both accessors borrow the same storage
+// owned by `self`. `cancel_others` waits for exclusive access before returning.
 unsafe impl<T: HasStorage> ZalsaDatabase for T {
     #[inline(always)]
     fn zalsa(&self) -> &Zalsa {
         &self.storage().handle.zalsa_impl
     }
 
-    fn zalsa_mut(&mut self) -> &mut Zalsa {
-        self.storage_mut().cancel_others()
+    fn zalsa_mut(&mut self) -> ZalsaMut<'_> {
+        ZalsaMut::new(self.storage_mut().cancel_others())
     }
 
     #[inline(always)]

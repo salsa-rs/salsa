@@ -83,7 +83,9 @@ impl Macro {
     fn try_fn(&self, item: syn::ItemFn) -> syn::Result<TokenStream> {
         let ValidFn { db_ident, db_path } = self.validity_check(&item)?;
 
-        let attrs = &item.attrs;
+        // The wrapper takes outer attributes, even when the original
+        // attribute was written inside the function body.
+        let attrs = item.attrs.iter().map(|attr| &attr.meta);
         let fn_name = &item.sig.ident;
         let vis = &item.vis;
         let db_lt = db_lifetime::db_lifetime(&item.sig.generics);
@@ -132,7 +134,7 @@ impl Macro {
 
         let zalsa = self.hygiene.ident("zalsa");
         let Configuration = self.hygiene.scoped_ident(fn_name, "Configuration");
-        let InternedData = self.hygiene.scoped_ident(fn_name, "InternedData");
+        let SalsaStruct = self.hygiene.scoped_ident(fn_name, "SalsaStruct");
         let FN_CACHE = self.hygiene.scoped_ident(fn_name, "FN_CACHE");
         let INTERN_CACHE = self.hygiene.scoped_ident(fn_name, "INTERN_CACHE");
         let inner = &inner_fn.sig.ident;
@@ -192,16 +194,14 @@ impl Macro {
         let persist = self.args.persist();
 
         let assert_output_is_salsa_value_or_static = if requires_salsa_value {
-            crate::salsa_value::assert_salsa_value_or_static(&db_lt, &zalsa, &output_ty)
+            crate::salsa_value::assert_salsa_value_or_static(&db_lt, &output_ty)
         } else {
             quote! {}
         };
-        let assert_interned_inputs_are_salsa_values = if requires_salsa_value {
+        let assert_interned_inputs_are_salsa_values = if requires_salsa_value && needs_interner {
             interned_input_tys
                 .iter()
-                .map(|input_ty| {
-                    crate::salsa_value::assert_salsa_value_field(&db_lt, &zalsa, input_ty, false)
-                })
+                .map(|input_ty| crate::salsa_value::assert_salsa_value_field(&db_lt, input_ty))
                 .collect()
         } else {
             quote! {}
@@ -214,7 +214,7 @@ impl Macro {
         Ok(crate::debug::dump_tokens(
             fn_name,
             quote![salsa::plumbing::setup_tracked_fn! {
-                attrs: [#(#attrs),*],
+                attrs: [#(#[#attrs]),*],
                 vis: #vis,
                 fn_name: #fn_name,
                 db_lt: #db_lt,
@@ -243,7 +243,7 @@ impl Macro {
                 unused_names: [
                     #zalsa,
                     #Configuration,
-                    #InternedData,
+                    #SalsaStruct,
                     #FN_CACHE,
                     #INTERN_CACHE,
                     #inner,
@@ -281,22 +281,16 @@ impl Macro {
                 quote!(((#cycle_initial))),
                 quote!(Fixpoint),
             )),
-            (None, None, None) => Ok((
-                quote!((salsa::plumbing::unexpected_cycle_recovery!)),
-                quote!((salsa::plumbing::unexpected_cycle_initial!)),
-                quote!(Panic),
-            )),
+            (None, None, None) => Ok((quote!(()), quote!(()), quote!(Panic))),
             (Some(_), None, None) => Err(syn::Error::new_spanned(
                 self.args.cycle_fn.as_ref().unwrap(),
                 "must provide `cycle_initial` along with `cycle_fn`",
             )),
-            (None, Some(cycle_initial), None) => Ok((
-                quote!((salsa::plumbing::unexpected_cycle_recovery!)),
-                quote!(((#cycle_initial))),
-                quote!(Fixpoint),
-            )),
+            (None, Some(cycle_initial), None) => {
+                Ok((quote!(()), quote!(((#cycle_initial))), quote!(Fixpoint)))
+            }
             (None, None, Some(cycle_result)) => Ok((
-                quote!((salsa::plumbing::unexpected_cycle_recovery!)),
+                quote!(()),
                 quote!(((#cycle_result))),
                 quote!(FallbackImmediate),
             )),

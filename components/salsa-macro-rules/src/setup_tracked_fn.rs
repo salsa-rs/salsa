@@ -52,7 +52,7 @@ macro_rules! setup_tracked_fn {
         // Equality check strategy function
         values_equal: {$($values_equal:tt)+},
 
-        // If true, the input needs an interner (because it has >1 argument).
+        // Queries with zero or multiple arguments besides the database need an interner.
         needs_interner: $needs_interner:tt,
 
         // The function used to implement `C::heap_size`.
@@ -82,7 +82,7 @@ macro_rules! setup_tracked_fn {
         unused_names: [
             $zalsa:ident,
             $Configuration:ident,
-            $InternedData:ident,
+            $SalsaStruct:ident,
             $FN_CACHE:ident,
             $INTERN_CACHE:ident,
             $inner:ident,
@@ -95,24 +95,7 @@ macro_rules! setup_tracked_fn {
             $db: &$db_lt dyn $Db,
             $($input_id: $input_ty,)*
         ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
-            use ::salsa::plumbing as $zalsa;
-
-            $zalsa::attach_query($db, |zalsa, zalsa_local| {
-                let result = $zalsa::macro_if! {
-                    if $needs_interner {
-                        {
-                            let key = $fn_name::intern_ingredient_(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*));
-                            $fn_name::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, key)
-                        }
-                    } else {
-                        {
-                            $fn_name::fn_ingredient_($db, zalsa).fetch($db, zalsa, zalsa_local, $zalsa::AsId::as_id(&($($input_id),*)))
-                        }
-                    }
-                };
-
-                $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
-            })
+            $fn_name::__salsa_fetch($db, $($input_id,)*)
         }
 
         // The module needs be last in the macro expansion in order to make the tracked
@@ -129,87 +112,40 @@ macro_rules! setup_tracked_fn {
 
             struct $Configuration;
 
-            $zalsa::register_jar! {
-                $zalsa::ErasedJar::erase::<$fn_name>()
+            impl $zalsa::HasJar for $fn_name {
+                const JAR: $zalsa::Jar = $zalsa::macro_if! {
+                    if $needs_interner {
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar_with_interner::<Self>()
+                    } else {
+                        $zalsa::function::IngredientImpl::<$Configuration>::jar::<Self>()
+                    }
+                };
             }
 
-            impl $zalsa::HasJar for $fn_name {
-                type Jar = $fn_name;
-                const KIND: $zalsa::JarKind = $zalsa::JarKind::TrackedFn;
-            }
+            $zalsa::register_jar! { <$fn_name as $zalsa::HasJar>::JAR }
 
             static $FN_CACHE: $zalsa::IngredientCache<$zalsa::function::IngredientImpl<$Configuration>> =
                 $zalsa::IngredientCache::new();
 
+            // `f(db, file)` stores its memo on `file`. For `f(db, file, offset)`,
+            // the memo lives on the interned `(file, offset)` pair.
             $zalsa::macro_if! {
                 if $needs_interner {
                     #[allow(unused_lifetimes)]
                     fn _assert_interned_inputs_are_salsa_values<$db_lt>() {
-                        use $zalsa::{SalsaValueDispatch, SalsaValueFallback as _};
+                        use $zalsa::SalsaValueFallback as _;
                         $($assert_interned_inputs_are_salsa_values)*
                     }
                     let _ = _assert_interned_inputs_are_salsa_values;
 
-                    #[derive(Copy, Clone)]
-                    struct $InternedData<$db_lt>(
-                        ::salsa::Id,
-                        ::std::marker::PhantomData<fn() -> &$db_lt ()>,
-                    );
+                    type $SalsaStruct<$db_lt> = $zalsa::function::InternedArguments<$db_lt, $Configuration>;
 
                     static $INTERN_CACHE: $zalsa::IngredientCache<$zalsa::interned::IngredientImpl<$Configuration>> =
                         $zalsa::IngredientCache::new();
 
-                    impl $zalsa::SalsaStructInDb for $InternedData<'_> {
-                        type MemoIngredientMap = $zalsa::MemoIngredientSingletonIndex;
-                        const LEAF_TYPE_IDS: &'static [$zalsa::TypeId] = &[$zalsa::TypeId::of::<$InternedData>()];
-
-                        fn lookup_ingredient_index(aux: &$zalsa::Zalsa) -> $zalsa::IngredientIndices {
-                            $zalsa::IngredientIndices::empty()
-                        }
-
-                        fn entries(
-                            zalsa: &$zalsa::Zalsa
-                        ) -> impl Iterator<Item = $zalsa::DatabaseKeyIndex> + '_ {
-                            let ingredient_index = zalsa.lookup_jar_by_type::<$fn_name>().successor(0);
-                            <$Configuration>::intern_ingredient(zalsa).entries(zalsa).map(|entry| entry.key())
-                        }
-
-                        #[inline]
-                        fn cast(id: $zalsa::Id, type_id: ::core::any::TypeId) -> Option<Self> {
-                            if type_id == ::core::any::TypeId::of::<$InternedData>() {
-                                Some($InternedData(id, ::core::marker::PhantomData))
-                            } else {
-                                None
-                            }
-                        }
-
-                        #[inline]
-                        unsafe fn memo_table(
-                            zalsa: &$zalsa::Zalsa,
-                            id: $zalsa::Id,
-                            current_revision: $zalsa::Revision,
-                        ) -> $zalsa::MemoTableWithTypes<'_> {
-                            // SAFETY: Guaranteed by caller.
-                            unsafe { zalsa.table().memos::<$zalsa::interned::Value<$Configuration>>(id, current_revision) }
-                        }
-                    }
-
-                    impl $zalsa::AsId for $InternedData<'_> {
-                        #[inline]
-                        fn as_id(&self) -> ::salsa::Id {
-                            self.0
-                        }
-                    }
-
-                    impl $zalsa::FromId for $InternedData<'_> {
-                        #[inline]
-                        fn from_id(id: ::salsa::Id) -> Self {
-                            Self(id, ::core::marker::PhantomData)
-                        }
-                    }
-
                     // SAFETY: The generated assertions above prove every field
                     // can be retained after erasing the database lifetime.
+                    // `ingredient` returns the argument interner from the supplied storage.
                     unsafe impl $zalsa::interned::Configuration for $Configuration {
                         const LOCATION: $zalsa::Location = $zalsa::Location {
                             file: file!(),
@@ -218,37 +154,32 @@ macro_rules! setup_tracked_fn {
                         const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::",)? stringify!($fn_name), "::interned_arguments");
                         const PERSIST: bool = $persist;
 
+                        type Revisions = $zalsa::interned::DefaultRevisions;
                         type Fields<$db_lt> = ($($interned_input_ty),*);
+                        type Struct<$db_lt> = $SalsaStruct<$db_lt>;
 
-                        type Struct<$db_lt> = $InternedData<$db_lt>;
-
-                        fn serialize<S: $zalsa::serde::Serializer>(
-                            fields: &Self::Fields<'_>,
-                            serializer: S,
-                        ) -> ::std::result::Result<S::Ok, S::Error> {
-                            $zalsa::macro_if! {
-                                if $persist {
-                                    $zalsa::serde::Serialize::serialize(fields, serializer)
-                                } else {
-                                    panic!("attempted to serialize value not marked with `persist` attribute")
-                                }
-                            }
+                        #[inline]
+                        fn ingredient(zalsa: &$zalsa::Zalsa) -> &$zalsa::interned::IngredientImpl<Self> {
+                            $INTERN_CACHE.get(zalsa)
                         }
 
-                        fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                            deserializer: D,
-                        ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
-                            $zalsa::macro_if! {
-                                if $persist {
-                                    $zalsa::serde::Deserialize::deserialize(deserializer)
-                                } else {
-                                    panic!("attempted to deserialize value not marked with `persist` attribute")
-                                }
+                        $zalsa::macro_if! { $persist =>
+                            fn serialize<S: $zalsa::serde::Serializer>(
+                                fields: &Self::Fields<'_>,
+                                serializer: S,
+                            ) -> ::std::result::Result<S::Ok, S::Error> {
+                                $zalsa::serde::Serialize::serialize(fields, serializer)
+                            }
+
+                            fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                                deserializer: D,
+                            ) -> ::std::result::Result<Self::Fields<'static>, D::Error> {
+                                $zalsa::serde::Deserialize::deserialize(deserializer)
                             }
                         }
                     }
                 } else {
-                    type $InternedData<$db_lt> = ($($interned_input_ty),*);
+                    type $SalsaStruct<$db_lt> = ($($interned_input_ty),*);
 
                     $zalsa::macro_if! { $persist =>
                         const fn query_input_is_persistable<T>()
@@ -264,57 +195,12 @@ macro_rules! setup_tracked_fn {
                 }
             }
 
-            impl $Configuration {
-                fn fn_ingredient(db: &dyn $Db) -> &$zalsa::function::IngredientImpl<$Configuration> {
-                    let zalsa = db.zalsa();
-                    Self::fn_ingredient_(db, zalsa)
-                }
-
-                #[inline]
-                fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
-                    // SAFETY: The ingredient at offset 0 in `$fn_name` has type
-                    // `function::IngredientImpl<$Configuration>`.
-                    unsafe {
-                        $FN_CACHE.get_or_create::<$fn_name, 0>(zalsa)
-                    }
-                    .get_or_init(|| *<dyn $Db as $Db>::zalsa_register_downcaster(db))
-                }
-
-                pub fn fn_ingredient_mut(db: &mut dyn $Db) -> &mut $zalsa::function::IngredientImpl<Self> {
-                    let view = *<dyn $Db as $Db>::zalsa_register_downcaster(db);
-                    let zalsa_mut = db.zalsa_mut();
-                    let index = zalsa_mut.lookup_jar_by_type::<$fn_name>();
-                    let (ingredient, _) = zalsa_mut.lookup_ingredient_mut(index);
-                    let ingredient = ingredient.assert_type_mut::<$zalsa::function::IngredientImpl<Self>>();
-                    ingredient.get_or_init(|| view);
-                    ingredient
-                }
-
-                $zalsa::macro_if! { $needs_interner =>
-                    fn intern_ingredient(
-                        zalsa: &$zalsa::Zalsa,
-                    ) -> &$zalsa::interned::IngredientImpl<$Configuration> {
-                        Self::intern_ingredient_(zalsa)
-                    }
-
-                    #[inline]
-                    fn intern_ingredient_<'z>(
-                        zalsa: &'z $zalsa::Zalsa
-                    ) -> &'z $zalsa::interned::IngredientImpl<$Configuration> {
-                        // SAFETY: When an interner is needed, the ingredient at offset 1 in
-                        // `$fn_name` has type `interned::IngredientImpl<$Configuration>`.
-                        unsafe {
-                            $INTERN_CACHE.get_or_create::<$fn_name, 1>(zalsa)
-                        }
-                    }
-                }
-            }
-
             $($assert_output_is_salsa_value_or_static)*
 
             // SAFETY: The generated assertion above proves the output is either
             // a `SalsaValue` or the same `'static` type for every database lifetime.
             // `unsafe(non_salsa_values)` makes this guarantee the caller's responsibility.
+            // `ingredient_for` looks up this function in the supplied storage.
             unsafe impl $zalsa::function::Configuration for $Configuration {
                 const LOCATION: $zalsa::Location = $zalsa::Location {
                     file: file!(),
@@ -322,10 +208,11 @@ macro_rules! setup_tracked_fn {
                 };
                 const DEBUG_NAME: &'static str = concat!($(stringify!($self_ty), "::", )? stringify!($fn_name));
                 const PERSIST: bool = $persist;
+                const CAPACITY: usize = $capacity;
 
                 type DbView = dyn $Db;
 
-                type SalsaStruct<$db_lt> = $InternedData<$db_lt>;
+                type SalsaStruct<$db_lt> = $SalsaStruct<$db_lt>;
 
                 type Input<$db_lt> = ($($interned_input_ty),*);
 
@@ -334,6 +221,11 @@ macro_rules! setup_tracked_fn {
                 type Eviction = $Eviction;
 
                 const CYCLE_STRATEGY: $zalsa::CycleRecoveryStrategy = $zalsa::CycleRecoveryStrategy::$cycle_recovery_strategy;
+
+                #[inline]
+                fn ingredient_for(zalsa: &$zalsa::Zalsa) -> &$zalsa::function::IngredientImpl<Self> {
+                    $FN_CACHE.get(zalsa)
+                }
 
                 $($values_equal)+
 
@@ -349,125 +241,61 @@ macro_rules! setup_tracked_fn {
                     $inner($db, $($input_id),*)
                 }
 
-                fn cycle_initial<$db_lt>(
-                    db: &$db_lt Self::DbView,
-                    id: ::salsa::Id,
-                    last_provisional_value: Option<&Self::Output<$db_lt>>,
-                    ($($input_id),*): ($($interned_input_ty),*)
-                ) -> Self::Output<$db_lt> {
-                    $crate::setup_cycle_initial_body! {
-                        $cycle_recovery_strategy,
-                        ($($cycle_recovery_initial)*),
-                        (db, id, last_provisional_value $(, $input_id)*)
-                    }
+                $zalsa::macro_if! {
+                    iftt ($($cycle_recovery_initial)*) {
+                        fn cycle_initial<$db_lt>(
+                            db: &$db_lt Self::DbView,
+                            id: ::salsa::Id,
+                            last_provisional_value: Option<&Self::Output<$db_lt>>,
+                            ($($input_id),*): ($($interned_input_ty),*)
+                        ) -> Self::Output<$db_lt> {
+                            $crate::setup_cycle_initial_body! {
+                                $cycle_recovery_strategy,
+                                ($($cycle_recovery_initial)*),
+                                (db, id, last_provisional_value $(, $input_id)*)
+                            }
+                        }
+                    } else {}
                 }
 
-                fn recover_from_cycle<$db_lt>(
-                    db: &$db_lt dyn $Db,
-                    cycle: &::salsa::Cycle,
-                    last_provisional_value: &Self::Output<$db_lt>,
-                    value: Self::Output<$db_lt>,
-                    ($($input_id),*): ($($interned_input_ty),*)
-                ) -> Self::Output<$db_lt> {
-                    $($cycle_recovery_fn)*(db, cycle, last_provisional_value, value, $($input_id),*)
+                $zalsa::macro_if! {
+                    iftt ($($cycle_recovery_fn)*) {
+                        fn recover_from_cycle<$db_lt>(
+                            db: &$db_lt dyn $Db,
+                            cycle: &::salsa::Cycle,
+                            last_provisional_value: &Self::Output<$db_lt>,
+                            value: Self::Output<$db_lt>,
+                            ($($input_id),*): ($($interned_input_ty),*)
+                        ) -> Self::Output<$db_lt> {
+                            $($cycle_recovery_fn)*(db, cycle, last_provisional_value, value, $($input_id),*)
+                        }
+                    } else {}
                 }
 
                 fn id_to_input<$db_lt>(zalsa: &$db_lt $zalsa::Zalsa, key: ::salsa::Id) -> Self::Input<$db_lt> {
                     $zalsa::macro_if! {
                         if $needs_interner {
-                            $Configuration::intern_ingredient_(zalsa).data(zalsa, key).clone()
+                            let ingredient = <Self as $zalsa::interned::Configuration>::ingredient(zalsa);
+                            ingredient.data(zalsa, key).clone()
                         } else {
                             $zalsa::FromIdWithDb::from_id(key, zalsa)
                         }
                     }
                 }
 
-                fn serialize<S: $zalsa::serde::Serializer>(
-                    value: &Self::Output<'_>,
-                    serializer: S,
-                ) -> ::std::result::Result<S::Ok, S::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $zalsa::serde::Serialize::serialize(value, serializer)
-                        } else {
-                            panic!("attempted to serialize value not marked with `persist` attribute")
-                        }
-                    }
-                }
-
-                fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
-                    deserializer: D,
-                ) -> ::std::result::Result<Self::Output<'static>, D::Error> {
-                    $zalsa::macro_if! {
-                        if $persist {
-                            $zalsa::serde::Deserialize::deserialize(deserializer)
-                        } else {
-                            panic!("attempted to deserialize value not marked with `persist` attribute")
-                        }
-                    }
-                }
-            }
-
-            impl $zalsa::Jar for $fn_name {
-                fn create_ingredients(
-                    zalsa: &mut $zalsa::Zalsa,
-                    first_index: $zalsa::IngredientIndex,
-                ) -> Vec<Box<dyn $zalsa::Ingredient>> {
-                    let struct_index: $zalsa::IngredientIndices = $zalsa::macro_if! {
-                        if $needs_interner {
-                            first_index.successor(0).into()
-                        } else {
-                            // Note that struct ingredients are created before tracked functions,
-                            // so this cannot panic.
-                            <$InternedData as $zalsa::SalsaStructInDb>::lookup_ingredient_index(zalsa)
-                        }
-                    };
-
-                    $zalsa::macro_if! { $needs_interner =>
-                        let mut intern_ingredient = <$zalsa::interned::IngredientImpl<$Configuration>>::new(
-                            first_index.successor(0)
-                        );
+                $zalsa::macro_if! { $persist =>
+                    fn serialize<S: $zalsa::serde::Serializer>(
+                        value: &Self::Output<'_>,
+                        serializer: S,
+                    ) -> ::std::result::Result<S::Ok, S::Error> {
+                        $zalsa::serde::Serialize::serialize(value, serializer)
                     }
 
-                    let intern_ingredient_memo_types = $zalsa::macro_if! {
-                        if $needs_interner {
-                            Some($zalsa::Ingredient::memo_table_types_mut(&mut intern_ingredient))
-                        } else {
-                            None
-                        }
-                    };
-                    // SAFETY: We call with the correct memo types.
-                    let memo_ingredient_indices = unsafe {
-                        $zalsa::NewMemoIngredientIndices::create(
-                            zalsa,
-                            struct_index,
-                            first_index,
-                            $zalsa::function::MemoEntryType::of::<$zalsa::function::Memo<$Configuration>>(),
-                            intern_ingredient_memo_types,
-                        )
-                    };
-
-                    let fn_ingredient = <$zalsa::function::IngredientImpl<$Configuration>>::new(
-                        first_index,
-                        memo_ingredient_indices,
-                        $capacity,
-                    );
-                    $zalsa::macro_if! {
-                        if $needs_interner {
-                            vec![
-                                Box::new(fn_ingredient),
-                                Box::new(intern_ingredient),
-                            ]
-                        } else {
-                            vec![
-                                Box::new(fn_ingredient),
-                            ]
-                        }
+                    fn deserialize<'de, D: $zalsa::serde::Deserializer<'de>>(
+                        deserializer: D,
+                    ) -> ::std::result::Result<Self::Output<'static>, D::Error> {
+                        $zalsa::serde::Deserialize::deserialize(deserializer)
                     }
-                }
-
-                fn id_struct_type_id() -> $zalsa::TypeId {
-                    $zalsa::TypeId::of::<$InternedData<'static>>()
                 }
             }
 
@@ -480,14 +308,16 @@ macro_rules! setup_tracked_fn {
                         use ::salsa::plumbing as $zalsa;
                         let key = $zalsa::macro_if! {
                             if $needs_interner {{
-                                let (zalsa, zalsa_local) = $db.zalsas();
-                                $Configuration::intern_ingredient(zalsa).intern_id(zalsa, zalsa_local, ($($input_id),*))
+                                let inputs = ($($input_id),*);
+                                $zalsa::interned::intern_id::<$Configuration, _>(
+                                    $db.zalsas(), inputs,
+                                )
                             }} else {
                                 $zalsa::AsId::as_id(&($($input_id),*))
                             }
                         };
 
-                        $Configuration::fn_ingredient($db).accumulated_by::<A>($db, key)
+                        $zalsa::function::IngredientImpl::<$Configuration>::accumulated_by::<A>($db, key)
                     }
                 }
 
@@ -498,7 +328,7 @@ macro_rules! setup_tracked_fn {
                         value: $output_ty,
                     ) {
                         let key = $zalsa::AsId::as_id(&($($input_id),*));
-                        $Configuration::fn_ingredient($db).specify_and_record(
+                        $zalsa::function::IngredientImpl::<$Configuration>::specify_and_record(
                             $db,
                             key,
                             value,
@@ -514,22 +344,29 @@ macro_rules! setup_tracked_fn {
                     /// will block until that snapshot is dropped -- if that snapshot
                     /// is owned by the current thread, this could trigger deadlock.
                     fn $setter(db: &mut dyn $Db, value: usize) {
-                        $Configuration::fn_ingredient_mut(db).set_capacity(value);
+                        $zalsa::function::IngredientImpl::<$Configuration>::set_capacity(db, value);
                     }
                 )?
 
-                $zalsa::macro_if! { $needs_interner =>
-                    #[inline]
-                    fn intern_ingredient_(
-                        zalsa: &$zalsa::Zalsa,
-                    ) -> &$zalsa::interned::IngredientImpl<$Configuration> {
-                        $Configuration::intern_ingredient_(zalsa)
-                    }
-                }
-
                 #[inline]
-                fn fn_ingredient_<'z>(db: &dyn $Db, zalsa: &'z $zalsa::Zalsa) -> &'z $zalsa::function::IngredientImpl<$Configuration> {
-                    $Configuration::fn_ingredient_(db, zalsa)
+                #[allow(clippy::needless_lifetimes)]
+                #[doc(hidden)]
+                fn __salsa_fetch<$db_lt>(
+                    $db: &$db_lt dyn $Db,
+                    $($input_id: $input_ty,)*
+                ) -> ::salsa::plumbing::return_mode_ty!(($return_mode, __), $db_lt, $output_ty) {
+                    $zalsa::attach_query($db, |db| {
+                        let key = $zalsa::macro_if! {
+                            if $needs_interner {{
+                                let inputs = ($($input_id),*);
+                                $zalsa::interned::intern_id::<$Configuration, _>(db.zalsas(), inputs)
+                            }} else {
+                                $zalsa::AsId::as_id(&($($input_id),*))
+                            }
+                        };
+                        let result = $zalsa::function::fetch::<$Configuration>(db, key);
+                        $zalsa::return_mode_expression!(($return_mode, __), $output_ty, result,)
+                    })
                 }
             }
         };
@@ -549,7 +386,7 @@ macro_rules! setup_cycle_initial_body {
         $($callback)*($db, $id $(, $input)*)
     }};
 
-    // Fixpoint initializers and the unexpected-cycle handler do.
+    // Fixpoint initializers receive the previous provisional value.
     (
         $strategy:ident,
         ($($callback:tt)*),

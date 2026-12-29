@@ -1,8 +1,8 @@
 use crate::accumulator::accumulated_map::{AccumulatedMap, InputAccumulatedValues};
 use crate::accumulator::{self};
+use crate::attach::QueryDb;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
-use crate::zalsa::ZalsaDatabase;
 use crate::zalsa_local::QueryOriginRef;
 use crate::{DatabaseKeyIndex, Id};
 
@@ -12,11 +12,13 @@ where
 {
     /// Helper used by `accumulate` functions. Computes the results accumulated by `database_key_index`
     /// and its inputs.
-    pub fn accumulated_by<'db, A>(&self, db: &'db C::DbView, key: Id) -> Vec<&'db A>
+    pub fn accumulated_by<A>(db: &C::DbView, key: Id) -> Vec<&A>
     where
         A: accumulator::Accumulator,
     {
-        let (zalsa, zalsa_local) = db.zalsas();
+        let db = QueryDb::new(db);
+        let ingredient = Self::from_db(&db);
+        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
 
         // NOTE: We don't have a precise way to track accumulated values at present,
         // so we report any read of them as an untracked read.
@@ -37,9 +39,9 @@ where
         let mut output = vec![];
 
         // First ensure the result is up to date
-        self.fetch(db, zalsa, zalsa_local, key);
+        ingredient.fetch(&db, key);
 
-        let db_key = self.database_key_index(key);
+        let db_key = ingredient.database_key_index(key);
         let mut visited: FxHashSet<DatabaseKeyIndex> = FxHashSet::default();
         let mut stack: Vec<DatabaseKeyIndex> = vec![db_key];
 
@@ -64,7 +66,7 @@ where
             // Extend `output` with any values accumulated by `k`.
             // SAFETY: `db` owns the `ingredient`
             let (accumulated_map, input) =
-                unsafe { ingredient.accumulated(db.into(), k.key_index()) };
+                unsafe { ingredient.accumulated(db.view().into(), k.key_index()) };
             if let Some(accumulated_map) = accumulated_map {
                 accumulated_map.extend_with_accumulated(accumulator.index(), &mut output);
             }
@@ -111,9 +113,7 @@ where
         db: &'db C::DbView,
         key: Id,
     ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (zalsa, zalsa_local) = db.zalsas();
-        // NEXT STEP: stash and refactor `fetch` to return an `&Memo` so we can make this work
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, key);
+        let (memo, _) = self.refresh_memo(&QueryDb::new(db), key);
         (
             memo.header.revisions.accumulated(),
             memo.header.revisions.accumulated_inputs.load(),

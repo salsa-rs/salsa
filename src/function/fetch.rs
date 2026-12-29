@@ -1,3 +1,4 @@
+use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp};
 use crate::function::eviction::EvictionPolicy;
 use crate::function::execute::complete_cycle_query;
@@ -5,41 +6,39 @@ use crate::function::memo::Memo;
 use crate::function::sync::ClaimResult;
 use crate::function::{Configuration, IngredientImpl, Reentrancy};
 use crate::table::memo::MemoSlot;
-use crate::zalsa::{MemoIngredientIndex, Zalsa};
-use crate::zalsa_local::ZalsaLocal;
+use crate::zalsa::Zalsa;
 use crate::{Cancelled, DatabaseKeyIndex, Id};
+
+/// Fetch the memo for `id` in the database that supplied the query view.
+#[inline]
+pub fn fetch<'db, C: Configuration>(db: &QueryDb<'db, C::DbView>, id: Id) -> &'db C::Output<'db> {
+    IngredientImpl::<C>::from_db(db).fetch(db, id)
+}
 
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
     #[inline]
-    pub fn fetch<'db>(
+    pub(super) fn fetch<'db>(
         &'db self,
-        db: &'db C::DbView,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
     ) -> &'db C::Output<'db> {
-        zalsa.unwind_if_revision_cancelled(zalsa_local);
-
-        let database_key_index = self.database_key_index(id);
+        let zalsas = db.zalsas();
+        zalsas.unwind_if_revision_cancelled();
 
         #[cfg(feature = "detailed-trace")]
-        let _span = crate::tracing::debug_span!("fetch", query = ?database_key_index).entered();
+        let _span =
+            crate::tracing::debug_span!("fetch", query = ?self.database_key_index(id)).entered();
 
-        let memo = self.refresh_memo(db, zalsa, zalsa_local, id);
-
-        // SAFETY: We just refreshed the memo so it is guaranteed to contain a value now.
-        let memo_value = unsafe { memo.value().unwrap_unchecked() };
+        let (memo, memo_value) = self.refresh_memo(db, id);
 
         self.eviction.record_use(id);
 
-        zalsa_local.report_tracked_read(
-            database_key_index,
-            &memo.header.revisions,
-            memo.header.cycle_heads(),
-        );
+        zalsas
+            .local()
+            .report_tracked_read(self.database_key_index(id), &memo.header.revisions);
 
         memo_value
     }
@@ -47,36 +46,40 @@ where
     #[inline(always)]
     pub(super) fn refresh_memo<'db>(
         &'db self,
-        db: &'db C::DbView,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
-    ) -> &'db Memo<C> {
+    ) -> (&'db Memo<C>, &'db C::Output<'db>) {
+        let zalsa = db.zalsa();
         // Resolve the table once, but reload the pointer after acquiring the claim.
         // Keep retries out of the first probe so a hit can return directly.
-        let slot = self.memo_slot(zalsa, id, self.memo_ingredient_index(zalsa, id));
+        let slot = self.memo_slot(zalsa, id);
 
-        if let Some(memo) = self.fetch_hot(zalsa, id, &slot) {
-            return memo;
+        if let Some(result) = self.fetch_hot(zalsa, id, &slot) {
+            return result;
         }
-        self.refresh_memo_cold(db, zalsa, zalsa_local, id, &slot)
+        // Pass a copy so the compiler can defer spilling the `QueryDb`
+        // to the stack until we know the cache missed.
+        let memo = self.refresh_memo_cold(db.copy(), id, &slot);
+        (
+            memo,
+            memo.value().expect("a refreshed memo must have a value"),
+        )
     }
 
+    #[cold]
     fn refresh_memo_cold<'db>(
         &'db self,
-        db: &'db C::DbView,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        db: QueryDb<'db, C::DbView>,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
         loop {
-            if let Some(memo) = self.fetch_cold(zalsa, zalsa_local, db, id, slot) {
+            if let Some(memo) = self.fetch_cold(&db, id, slot) {
                 return memo;
             }
 
             // A different thread may have finished the query while we waited.
-            if let Some(memo) = self.fetch_hot(zalsa, id, slot) {
+            if let Some((memo, _)) = self.fetch_hot(db.zalsa(), id, slot) {
                 return memo;
             }
         }
@@ -88,58 +91,37 @@ where
         zalsa: &'db Zalsa,
         id: Id,
         slot: &MemoSlot<'db>,
-    ) -> Option<&'db Memo<C>> {
+    ) -> Option<(&'db Memo<C>, &'db C::Output<'db>)> {
         let memo = slot.get::<Memo<C>>()?;
+        let value = memo.value()?;
 
-        memo.value.as_ref()?;
-
-        let database_key_index = self.database_key_index(id);
-
-        let can_shallow_update = memo.header.shallow_verify_memo(
+        self.shallow_verify_final_memo(
             zalsa,
-            database_key_index,
+            id,
+            &memo.header,
             #[cfg(feature = "detailed-trace")]
             true,
-        );
-
-        if can_shallow_update.yes() && !memo.header.may_be_provisional() {
-            memo.header
-                .update_shallow(zalsa, database_key_index, can_shallow_update);
-
-            Some(memo)
-        } else {
-            None
-        }
+        )
+        .then_some((memo, value))
     }
 
     fn fetch_cold<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        db: &'db C::DbView,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
         slot: &MemoSlot<'db>,
     ) -> Option<&'db Memo<C>> {
+        let zalsas = db.zalsas();
         let database_key_index = self.database_key_index(id);
         // Try to claim this query: if someone else has claimed it already, go back and start again.
-        let claim_guard = match self
-            .sync_table
-            .try_claim(zalsa, zalsa_local, id, Reentrancy::Allow)
-        {
+        let claim_guard = match self.sync_table.try_claim(zalsas, id, Reentrancy::Allow) {
             ClaimResult::Claimed(guard) => guard,
             ClaimResult::Running(blocked_on) => {
-                let _ = blocked_on.block_on(zalsa);
+                let _ = blocked_on.block_on(zalsas.zalsa());
                 return None;
             }
             ClaimResult::Cycle { .. } => {
-                return Some(self.fetch_cold_cycle(
-                    zalsa,
-                    zalsa_local,
-                    db,
-                    id,
-                    database_key_index,
-                    slot.index(),
-                ));
+                return Some(self.fetch_cold_cycle(db, id, database_key_index, slot));
             }
         };
 
@@ -149,7 +131,7 @@ where
         if let Some(old_memo) = opt_old_memo
             && old_memo.value.is_some()
             && old_memo.header.verify_memo(
-                db.into(),
+                &db.as_dyn_database(),
                 &claim_guard,
                 C::CYCLE_STRATEGY,
                 #[cfg(feature = "detailed-trace")]
@@ -166,13 +148,12 @@ where
     #[inline(never)]
     fn fetch_cold_cycle<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        db: &'db C::DbView,
+        db: &QueryDb<'db, C::DbView>,
         id: Id,
         database_key_index: DatabaseKeyIndex,
-        memo_ingredient_index: MemoIngredientIndex,
+        slot: &MemoSlot<'db>,
     ) -> &'db Memo<C> {
+        let (zalsa, zalsa_local) = db.zalsas().into_tuple();
         // no provisional value; create/insert/return initial provisional value
         match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
@@ -188,14 +169,12 @@ where
                 // check if there's a provisional value for this query
                 // Note we don't `validate_may_be_provisional` the memo here as we want to reuse an
                 // existing provisional memo if it exists
-                let last_provisional_memo = self
-                    .get_memo_from_table_for(zalsa, id, memo_ingredient_index)
-                    .filter(|memo| {
-                        memo.header.verified_at.load() == zalsa.current_revision()
-                            && memo.header.may_be_provisional()
-                            && memo.header.revisions.iteration().cancellation_count()
-                                == cancellation_count
-                    });
+                let last_provisional_memo = slot.get::<Memo<C>>().filter(|memo| {
+                    memo.header.verified_at.load() == zalsa.current_revision()
+                        && memo.header.may_be_provisional()
+                        && memo.header.revisions.iteration().cancellation_count()
+                            == cancellation_count
+                });
                 if let Some(memo) = last_provisional_memo {
                     let revisions = &memo.header.revisions;
                     // Don't replace a poisoned memo from this execution with a new initial value.
@@ -238,7 +217,7 @@ where
                     active_query.report_previous_result_read(&previous.header.revisions);
                 }
                 let initial_value = C::cycle_initial(
-                    db,
+                    db.view(),
                     id,
                     last_provisional_memo.and_then(Memo::value),
                     C::id_to_input(zalsa, id),
@@ -256,7 +235,6 @@ where
                     zalsa,
                     id,
                     Memo::new(Some(initial_value), zalsa.current_revision(), revisions),
-                    memo_ingredient_index,
                 )
             }
         }

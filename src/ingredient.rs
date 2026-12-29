@@ -4,39 +4,29 @@ use std::fmt;
 use crate::database::RawDatabase;
 use crate::function::{FunctionIngredientRef, VerifyResult};
 use crate::hash::{FxHashSet, FxIndexSet};
-use crate::sync::Arc;
 use crate::table::Table;
 use crate::table::memo::MemoTableTypes;
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa, transmute_data_mut_ptr, transmute_data_ptr};
+use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Id, Revision};
-
-/// A "jar" is a group of ingredients that are added atomically.
-///
-/// Each type implementing jar can be added to the database at most once.
-pub trait Jar: Any {
-    /// Create the ingredients given the index of the first one.
-    ///
-    /// All subsequent ingredients will be assigned contiguous indices.
-    fn create_ingredients(
-        zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>>;
-
-    /// This returns the [`TypeId`] of the ID struct, that is, the struct that wraps `salsa::Id`
-    /// and carry the name of the jar.
-    fn id_struct_type_id() -> TypeId;
-}
 
 pub struct Location {
     pub file: &'static str,
     pub line: u32,
 }
 
+/// An ingredient addressed by its parent struct and field index.
+pub(crate) trait FieldIngredient: Ingredient {}
+
 pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     fn debug_name(&self) -> &'static str;
     fn location(&self) -> &'static Location;
     fn jar_kind(&self) -> JarKind;
+
+    /// The handle type for slots owned by this ingredient, if any.
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        None
+    }
 
     /// Has the value for `input` in this ingredient changed after `revision`?
     ///
@@ -89,7 +79,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
     /// revision, but was NOT output in the current revision.
     ///
     /// This hook is used to clear out the stale value so others cannot read it.
-    fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex, stale_output_key: Id) {
+    ///
+    /// # Safety
+    /// The receiver must be the ingredient for this stale output in `zalsa`.
+    /// The output must actually be stale for this executor.
+    unsafe fn remove_stale_output(
+        &self,
+        zalsa: &Zalsa,
+        executor: DatabaseKeyIndex,
+        stale_output_key: Id,
+    ) {
         let _ = (zalsa, executor, stale_output_key);
         unreachable!("only tracked struct ingredients can have stale outputs")
     }
@@ -122,14 +121,12 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         );
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes>;
+    fn memo_table_types(&self) -> &MemoTableTypes;
 
-    /// Used to register memo types during database initialization.
-    ///
-    /// Once a page clones this `Arc`, the ingredient must keep pointing to the
-    /// same type table for the page's lifetime. `Arc::get_mut` prevents changing
-    /// the shared table, but this reference also permits replacing the `Arc`.
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes>;
+    /// Called after all jars are registered, before allocating any pages.
+    fn initialize_memo_types(&mut self, _types: MemoTableTypes) {
+        unreachable!("this ingredient does not allocate pages")
+    }
 
     fn fmt_index(&self, index: Id, fmt: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt_index(self.debug_name(), index, fmt)
@@ -223,11 +220,16 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         unimplemented!("called `serialize` on ingredient where `should_serialize` returns `false`")
     }
 
-    /// Deserialize the ingredient.
+    /// Restore the ingredient and its entries in the database's table.
+    ///
+    /// # Safety
+    ///
+    /// `table` must belong to the same database as this ingredient. Interned
+    /// ingredients retain pointers to the slots allocated during deserialization.
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        _zalsa: &mut Zalsa,
+        _table: &mut Table,
         _deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         unimplemented!(
@@ -237,55 +239,21 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
 }
 
 impl dyn Ingredient {
-    /// Equivalent to the `downcast` method on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
-    pub fn assert_type<T: Any>(&self) -> &T {
-        assert_eq!(
-            self.type_id(),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: We know that the underlying data pointer
-        // refers to a value of type T because of the `TypeId` check above.
-        unsafe { transmute_data_ptr(self) }
+    /// Downcast an ingredient, panicking if the registered type differs.
+    pub(crate) fn assert_type<T: Any>(&self) -> &T {
+        (self as &dyn Any).downcast_ref().unwrap_or_else(|| {
+            panic!(
+                "ingredient `{self:?}` is not of type `{}`",
+                std::any::type_name::<T>()
+            )
+        })
     }
 
-    /// Equivalent to the `downcast` methods on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
-    ///
-    /// # Safety
-    ///
-    /// The contained value must be of type `T`.
-    pub unsafe fn assert_type_unchecked<T: Any>(&self) -> &T {
-        debug_assert_eq!(
-            self.type_id(),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: Guaranteed by caller.
-        unsafe { transmute_data_ptr(self) }
-    }
-
-    /// Equivalent to the `downcast` method on `Any`.
-    ///
-    /// Because we do not have dyn-downcasting support, we need this workaround.
-    pub fn assert_type_mut<T: Any>(&mut self) -> &mut T {
-        assert_eq!(
-            Any::type_id(self),
-            TypeId::of::<T>(),
-            "ingredient `{self:?}` is not of type `{}`",
-            std::any::type_name::<T>()
-        );
-
-        // SAFETY: We know that the underlying data pointer
-        // refers to a value of type T because of the `TypeId` check above.
-        unsafe { transmute_data_mut_ptr(self) }
+    /// Downcast an ingredient, panicking if the registered type differs.
+    pub(crate) fn assert_type_mut<T: Any>(&mut self) -> &mut T {
+        (self as &mut dyn Any)
+            .downcast_mut()
+            .unwrap_or_else(|| panic!("ingredient is not of type `{}`", std::any::type_name::<T>()))
     }
 }
 

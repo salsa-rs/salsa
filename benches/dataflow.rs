@@ -220,6 +220,28 @@ fn converge_diverge_nested(bencher: divan::Bencher) {
         });
 }
 
+/// Execute a cold chain of queries that support fixpoint iteration but never enter a cycle.
+/// Starting from `x0 = 0`, each assignment adds one to the previous value.
+/// Reading the last variable executes one use and one definition query per assignment.
+#[divan::bench(name = "benches::dataflow::acyclic_fixpoint_chain")]
+fn acyclic_fixpoint_chain(bencher: divan::Bencher) {
+    const STEPS: usize = 16;
+    bencher
+        .with_inputs(|| {
+            let db = salsa::DatabaseImpl::new();
+            let initial = Definition::new(&db, None, 0);
+            let mut last = Use::new(&db, vec![initial]);
+            for _ in 0..STEPS {
+                let next = Definition::new(&db, Some(last), 1);
+                last = Use::new(&db, vec![next]);
+            }
+            (db, last)
+        })
+        .bench_local_refs(|(db, last)| {
+            assert_eq!(infer_use(db, *last), Type::Values(Box::from([STEPS])));
+        });
+}
+
 /// A use reached by an initial assignment `x = 0` and 512 loop assignments
 /// `x = x + 0`, all reading the same use. The type stabilizes at `{0}`
 /// regardless of the number of assignments.

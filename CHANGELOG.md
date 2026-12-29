@@ -7,6 +7,79 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.7...salsa-v0.29.0) - 2026-12-16
+
+### Added
+
+- support #[repr(packed)] on interned handles ([#1460](https://github.com/salsa-rs/salsa/pull/1460))
+
+### Fixed
+
+- borrow only the memo table during eviction ([#1543](https://github.com/salsa-rs/salsa/pull/1543))
+- reject reserved indices when constructing Salsa IDs ([#1542](https://github.com/salsa-rs/salsa/pull/1542))
+- initialize tracked field revisions before allocating a slot ([#1541](https://github.com/salsa-rs/salsa/pull/1541))
+- avoid racing with readers when reusing tracked struct slots ([#1540](https://github.com/salsa-rs/salsa/pull/1540))
+- keep exhausted interned slots out of the LRU ([#1539](https://github.com/salsa-rs/salsa/pull/1539))
+- avoid borrowing neighboring slots during memo lookup ([#1538](https://github.com/salsa-rs/salsa/pull/1538))
+- prevent storage nonce reuse after exhaustion ([#1537](https://github.com/salsa-rs/salsa/pull/1537))
+- keep interner maps and slots in the same database ([#1535](https://github.com/salsa-rs/salsa/pull/1535))
+- keep raw ingredients off tracked query types ([#1529](https://github.com/salsa-rs/salsa/pull/1529))
+- [**breaking**] validate retained types in SalsaValue, tracked, and interned macros ([#1519](https://github.com/salsa-rs/salsa/pull/1519))
+- [**breaking**] restrict storage field types in #[salsa::db] ([#1520](https://github.com/salsa-rs/salsa/pull/1520))
+- preserve the interned LRU when slot reuse panics ([#1518](https://github.com/salsa-rs/salsa/pull/1518))
+- preserve ingredient indices by deserializing in place ([#1521](https://github.com/salsa-rs/salsa/pull/1521))
+- [**breaking**] let interned handles inherit Send and Sync from their ID ([#1517](https://github.com/salsa-rs/salsa/pull/1517))
+- prevent older Salsa runtimes from picking up incompatible macro rules ([#1499](https://github.com/salsa-rs/salsa/pull/1499))
+- key LRU entries by slot so reused slots don't evict live memos ([#1467](https://github.com/salsa-rs/salsa/pull/1467))
+- reject memo insertion at an unregistered query index ([#1456](https://github.com/salsa-rs/salsa/pull/1456))
+
+### Other
+
+- recognize the QNX cfg from inventory on Rust 1.95 ([#1536](https://github.com/salsa-rs/salsa/pull/1536))
+- store interner revision histories in fixed-size arrays ([#1531](https://github.com/salsa-rs/salsa/pull/1531))
+- move tracked function jar construction out of the macro ([#1530](https://github.com/salsa-rs/salsa/pull/1530))
+- skip slot reuse checks for immortal interners ([#1528](https://github.com/salsa-rs/salsa/pull/1528))
+- share the interned key implementation across tracked queries ([#1527](https://github.com/salsa-rs/salsa/pull/1527))
+- generate only the cycle handlers a tracked query supplies ([#1526](https://github.com/salsa-rs/salsa/pull/1526))
+- skip parsing untracked method bodies in tracked impls ([#1522](https://github.com/salsa-rs/salsa/pull/1522))
+- use trait defaults for non-persistent tracked queries ([#1525](https://github.com/salsa-rs/salsa/pull/1525))
+- skip parsing tracked free function bodies ([#1523](https://github.com/salsa-rs/salsa/pull/1523))
+- inline the common path for query completion ([#1515](https://github.com/salsa-rs/salsa/pull/1515))
+- move provisional read handling out of the tracked read hot path ([#1514](https://github.com/salsa-rs/salsa/pull/1514))
+- move query stack growth into a cold function ([#1510](https://github.com/salsa-rs/salsa/pull/1510))
+- move cycle retries into a separate stack frame ([#1509](https://github.com/salsa-rs/salsa/pull/1509))
+- avoid hashing small sets of query edges ([#1508](https://github.com/salsa-rs/salsa/pull/1508))
+- add a fast path for acyclic query completion ([#1506](https://github.com/salsa-rs/salsa/pull/1506))
+- execute an acyclic chain of queries with fixpoint recovery ([#1507](https://github.com/salsa-rs/salsa/pull/1507))
+- store tracked struct disambiguators in the identity map ([#1502](https://github.com/salsa-rs/salsa/pull/1502))
+- cache only the database cast function in query ingredients ([#1501](https://github.com/salsa-rs/salsa/pull/1501))
+- store a shared slice of memo types on each page ([#1500](https://github.com/salsa-rs/salsa/pull/1500))
+- skip redundant atomic writes in nested cycle guards ([#1492](https://github.com/salsa-rs/salsa/pull/1492))
+- keep interner shard lookup fields together ([#1493](https://github.com/salsa-rs/salsa/pull/1493))
+- group the function ingredient fields read on memo hits ([#1490](https://github.com/salsa-rs/salsa/pull/1490))
+- defer key construction during shallow memo verification ([#1489](https://github.com/salsa-rs/salsa/pull/1489))
+- enable smallvec/union to shrink interner revision queues ([#1498](https://github.com/salsa-rs/salsa/pull/1498))
+- check the inline memo tag before testing for an empty table ([#1497](https://github.com/salsa-rs/salsa/pull/1497))
+- interleave memo hits, interner hits, and field reads in one revision ([#1495](https://github.com/salsa-rs/salsa/pull/1495))
+- skip ingredient lookups when reading input and tracked fields ([#1494](https://github.com/salsa-rs/salsa/pull/1494))
+- cache the current thread ID for query claims and events ([#1491](https://github.com/salsa-rs/salsa/pull/1491))
+- simplify reporting final memo reads to the parent query ([#1484](https://github.com/salsa-rs/salsa/pull/1484))
+- mark the memo refresh retry loop cold ([#1487](https://github.com/salsa-rs/salsa/pull/1487))
+- outline the panic in interned slot validation ([#1488](https://github.com/salsa-rs/salsa/pull/1488))
+- outline the read-lock retry loop for tracked structs ([#1485](https://github.com/salsa-rs/salsa/pull/1485))
+- inline the cancellation flag getters ([#1486](https://github.com/salsa-rs/salsa/pull/1486))
+- simplify cycle head validation within a fixpoint iteration ([#1479](https://github.com/salsa-rs/salsa/pull/1479))
+- skip the duplicate cycle check for transferred queries ([#1478](https://github.com/salsa-rs/salsa/pull/1478))
+- skip collecting an empty set in `diff_outputs` ([#1477](https://github.com/salsa-rs/salsa/pull/1477))
+- reuse the memo slot in `maybe_changed_after` ([#1476](https://github.com/salsa-rs/salsa/pull/1476))
+- share accumulator propagation between execution and validation ([#1475](https://github.com/salsa-rs/salsa/pull/1475))
+- pass `&QueryRevisions` through to `add_read` ([#1473](https://github.com/salsa-rs/salsa/pull/1473))
+- fix typos in the database plumbing chapter ([#1466](https://github.com/salsa-rs/salsa/pull/1466))
+- Make `salsa-macro*` requirements exact ([#1463](https://github.com/salsa-rs/salsa/pull/1463))
+- store the first memo pointer inline in the memo table ([#1430](https://github.com/salsa-rs/salsa/pull/1430))
+- skip ingredient lookups for identity fields on tracked structs ([#1459](https://github.com/salsa-rs/salsa/pull/1459))
+- skip ingredient lookups when reading interned fields ([#1457](https://github.com/salsa-rs/salsa/pull/1457))
+
 ## [0.28.7](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.6...salsa-v0.28.7) - 2026-11-28
 
 ### Added

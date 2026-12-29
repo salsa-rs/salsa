@@ -4,9 +4,9 @@ use self::dependency_graph::DependencyGraph;
 use crate::durability::Durability;
 use crate::function::{SyncGuard, SyncOwner};
 use crate::key::DatabaseKeyIndex;
-use crate::sync::Mutex;
 use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use crate::sync::thread::{self, ThreadId};
+use crate::sync::thread::ThreadId;
+use crate::sync::{Mutex, current_thread_id};
 use crate::table::Table;
 use crate::zalsa::Zalsa;
 use crate::{Cancelled, Event, EventKind, Revision};
@@ -245,6 +245,7 @@ impl Runtime {
         }
     }
 
+    #[inline]
     pub(crate) fn load_cancellation_flag(&self) -> bool {
         self.revision_cancelled.load(Ordering::Acquire)
     }
@@ -311,7 +312,7 @@ impl Runtime {
         other_id: ThreadId,
         query_mutex_guard: SyncGuard<'a>,
     ) -> BlockResult<'a> {
-        let thread_id = thread::current().id();
+        let thread_id = current_thread_id();
         // Cycle in the same thread.
         if thread_id == other_id {
             return BlockResult::Cycle;
@@ -428,7 +429,7 @@ impl Runtime {
         DependencyGraph::transfer_lock(
             dg,
             query,
-            thread::current().id(),
+            current_thread_id(),
             new_owner_key,
             new_owner_id,
             guard,

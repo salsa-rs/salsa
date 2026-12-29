@@ -1,12 +1,10 @@
-#![allow(clippy::undocumented_unsafe_blocks)] // TODO(#697) document safety
-
 use std::any::TypeId;
+use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 #[cfg(feature = "salsa_unstable")]
 use std::mem;
 use std::ops::Index;
-use std::{fmt, iter};
 
 use crossbeam_queue::SegQueue;
 use thin_vec::ThinVec;
@@ -15,16 +13,15 @@ use tracked_field::FieldIngredientImpl;
 use crate::function::VerifyResult;
 use crate::hash::{FxHashMap, FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId};
-use crate::ingredient::{Ingredient, Jar};
+use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::{AtomicRevision, OptionalAtomicRevision};
 use crate::runtime::Stamp;
 use crate::salsa_struct::SalsaStructInDb;
-use crate::sync::Arc;
 use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{Durability, Event, EventKind, Id, Revision};
 
@@ -41,6 +38,8 @@ pub mod tracked_field;
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
+///
+/// `ingredient_for` must resolve the registered ingredient in the supplied storage.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
 
@@ -74,6 +73,8 @@ pub unsafe trait Configuration: Sized + 'static {
     type Revisions: Send + Sync + Index<usize, Output = AtomicRevision>;
 
     type Struct<'db>: Copy + FromId + AsId;
+
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     fn untracked_fields(fields: &Self::Fields<'_>) -> impl Hash;
 
@@ -129,49 +130,6 @@ pub fn update_field<T>(
     true
 }
 
-pub struct JarImpl<C>
-where
-    C: Configuration,
-{
-    phantom: PhantomData<C>,
-}
-
-impl<C: Configuration> Default for JarImpl<C> {
-    fn default() -> Self {
-        Self {
-            phantom: Default::default(),
-        }
-    }
-}
-
-impl<C: Configuration> Jar for JarImpl<C> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        struct_index: crate::zalsa::IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        let struct_ingredient = <IngredientImpl<C>>::new(struct_index);
-
-        let tracked_field_ingredients =
-            C::TRACKED_FIELD_INDICES
-                .iter()
-                .copied()
-                .map(|tracked_index| {
-                    Box::new(<FieldIngredientImpl<C>>::new(
-                        tracked_index,
-                        struct_index.successor(tracked_index),
-                    )) as _
-                });
-
-        iter::once(Box::new(struct_ingredient) as _)
-            .chain(tracked_field_ingredients)
-            .collect()
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<C::Struct<'static>>()
-    }
-}
-
 pub trait TrackedStructInDb: SalsaStructInDb {
     /// Converts the identifier for this tracked struct into a `DatabaseKeyIndex`.
     fn database_key_index(zalsa: &Zalsa, id: Id) -> DatabaseKeyIndex;
@@ -203,13 +161,12 @@ where
     /// Store freed ids
     free_list: SegQueue<Id>,
 
-    memo_table_types: Arc<MemoTableTypes>,
+    memo_table_types: MemoTableTypes,
 }
 
 /// Defines the identity of a tracked struct.
-/// This is the key to a hashmap that is (initially)
-/// stored in the [`ActiveQuery`](`crate::active_query::ActiveQuery`)
-/// struct and later moved to the [`Memo`](`crate::function::memo::Memo`).
+/// The active query maps each identity to an ID. The memo retains the
+/// identity and ID pairs to seed the map on the next execution.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Copy, Clone)]
 #[cfg_attr(feature = "persistence", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct Identity {
@@ -266,7 +223,16 @@ pub struct IdentityHash {
     hash: u64,
 }
 
-/// A map from tracked struct [`Identity`] to their final [`Id`].
+/// Assigns disambiguators and maps tracked struct identities to their IDs.
+///
+/// When a query creates a tracked struct, Salsa hashes its identity fields.
+/// The first struct with a given [`IdentityHash`] gets disambiguator 0, the
+/// next gets 1, and so on. The entry for disambiguator 0 holds the counter.
+///
+/// When the query runs again in a new revision, Salsa seeds the map with the
+/// previous identities and IDs. The counters start at 0, so if the query
+/// recreates the structs with a given identity hash in the same relative
+/// order, each gets the same disambiguator as before.
 #[derive(Default, Debug)]
 pub(crate) struct IdentityMap {
     table: FxHashMap<Identity, TrackedEntry>,
@@ -276,36 +242,44 @@ impl IdentityMap {
     /// Seeds the identity map with the IDs from a previous revision.
     pub(crate) fn seed(&mut self, source: &[(Identity, Id)]) {
         for &(key, id) in source {
-            self.insert_entry(key, id, false);
+            self.table.insert(
+                key,
+                TrackedEntry {
+                    id: Some(id),
+                    ..Default::default()
+                },
+            );
         }
     }
 
-    // Mark all tracked structs in the map as created by the current query.
-    pub(crate) fn mark_all_active(&mut self, items: impl IntoIterator<Item = (Identity, Id)>) {
-        for (key, id) in items {
-            self.insert_entry(key, id, true);
-        }
-    }
-
-    /// Insert a tracked struct identity into the map with the given ID.
-    pub(crate) fn insert(&mut self, key: Identity, id: Id) -> Option<Id> {
-        self.insert_entry(key, id, true)
-    }
-
-    fn insert_entry(&mut self, key: Identity, id: Id, active: bool) -> Option<Id> {
-        self.table
-            .insert(key, TrackedEntry { id, active })
-            .map(|previous| previous.id)
-    }
-
-    /// Reuses an existing identity if it already exists in the map, marking it as active.
-    ///
-    /// Returns the existing ID, or `None` if no ID for the given identity exists.
-    pub(crate) fn reuse(&mut self, key: &Identity) -> Option<Id> {
-        self.table.get_mut(key).map(|entry| {
+    /// Keep the previous iteration's active IDs and reserve their disambiguators.
+    pub(crate) fn mark_all_active(&mut self, items: &[(Identity, Id)]) {
+        for &(key, id) in items {
+            let entry = self.table.entry(key).or_default();
+            entry.id = Some(id);
             entry.active = true;
-            entry.id
-        })
+            let first = Identity {
+                disambiguator: Disambiguator(0),
+                ..key
+            };
+            self.table.entry(first).or_default().next_disambiguator += 1;
+        }
+    }
+
+    /// Reserve the next identity and look up its ID from the previous execution.
+    #[inline]
+    fn identify(&mut self, key: IdentityHash) -> (Identity, Option<Id>) {
+        let mut identity = Identity::new(key, Disambiguator(0));
+        let mut entry = self.table.entry_ref(&identity).or_default();
+        let next = entry.next_disambiguator;
+        entry.next_disambiguator += 1;
+        if next != 0 {
+            identity.disambiguator = Disambiguator(next);
+            entry = self.table.entry_ref(&identity).or_default();
+        }
+        debug_assert!(!entry.active, "identity {identity:?} already reserved");
+        entry.active = true;
+        (identity, entry.id)
     }
 
     /// Returns `true` if the given tracked struct key was created in the current query execution.
@@ -313,7 +287,8 @@ impl IdentityMap {
         self.table
             .iter()
             .find(|(identity, entry)| {
-                entry.id == key.key_index() && identity.ingredient_index() == key.ingredient_index()
+                entry.id == Some(key.key_index())
+                    && identity.ingredient_index() == key.ingredient_index()
             })
             .is_some_and(|(_, entry)| entry.active)
     }
@@ -323,20 +298,30 @@ impl IdentityMap {
     /// The first entry contains the identity and IDs of any tracked structs that were
     /// created by the current execution of the query, while the second entry contains any
     /// tracked structs that were created in a previous execution but not the current one.
+    ///
+    /// Most queries have no tracked IDs. Keep the drain loop and stale ID sort in a
+    /// separate function so the empty check can inline into query completion.
     #[expect(clippy::type_complexity)]
+    #[inline]
     pub(crate) fn drain(&mut self) -> (ThinVec<(Identity, Id)>, Vec<(Identity, Id)>) {
         if self.table.is_empty() {
             return (ThinVec::new(), Vec::new());
         }
 
+        self.drain_nonempty()
+    }
+
+    #[expect(clippy::type_complexity)]
+    fn drain_nonempty(&mut self) -> (ThinVec<(Identity, Id)>, Vec<(Identity, Id)>) {
         let mut stale = Vec::new();
         let mut active = ThinVec::with_capacity(self.table.len());
 
         for (identity, entry) in self.table.drain() {
+            let Some(id) = entry.id else { continue };
             if entry.active {
-                active.push((identity, entry.id));
+                active.push((identity, id));
             } else {
-                stale.push((identity, entry.id));
+                stale.push((identity, id));
             }
         }
 
@@ -358,17 +343,64 @@ impl IdentityMap {
     }
 }
 
-/// A tracked struct entry stored in an [`IdentityMap`].
-#[derive(Debug)]
-struct TrackedEntry {
-    /// The current ID of the tracked struct.
-    id: Id,
+/// A tracked struct identity reserved in the active query. Updating or allocating
+/// the struct can run user code, so the entry holds no borrow of the query stack.
+/// Dropping it keeps the previous ID, if any, and leaves the disambiguator reserved.
+#[must_use]
+struct TrackedStructEntry {
+    identity: Identity,
+    existing_id: Option<Id>,
+    #[cfg(debug_assertions)]
+    query_key: DatabaseKeyIndex,
+}
 
-    /// Whether or not this tracked struct was created by the current query.
-    ///
-    /// Entries where `active` is `false` represent tracked structs that were created
-    /// by a previous execution of the query, but not in the current one, and hence can
-    /// be collected.
+impl TrackedStructEntry {
+    #[inline]
+    #[track_caller]
+    fn reserve(zalsa_local: &ZalsaLocal, key: IdentityHash) -> (Stamp, Self) {
+        zalsa_local
+            .with_tracked_struct_ids(|ids, _query_key| {
+                let (identity, existing_id) = ids.identify(key);
+                Self {
+                    identity,
+                    existing_id,
+                    #[cfg(debug_assertions)]
+                    query_key: _query_key,
+                }
+            })
+            .expect("cannot create a tracked struct disambiguator outside of a tracked function")
+    }
+
+    /// Record a new or replacement ID in the query that reserved the identity.
+    #[inline]
+    #[track_caller]
+    fn insert(self, zalsa_local: &ZalsaLocal, id: Id) {
+        zalsa_local
+            .with_tracked_struct_ids(|ids, _query_key| {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(_query_key, self.query_key);
+                // Nested creations may have grown the table since reservation.
+                ids.table
+                    .get_mut(&self.identity)
+                    .expect("identity was reserved when creating this tracked struct")
+                    .id = Some(id);
+            })
+            .expect("cannot store a tracked struct ID outside of a tracked function");
+    }
+}
+
+/// A tracked struct entry stored in an [`IdentityMap`].
+#[derive(Debug, Default)]
+struct TrackedEntry {
+    /// The ID to reuse or the newly allocated ID. A reserved identity can
+    /// lack an ID, for example while allocating the struct or after a panic.
+    id: Option<Id>,
+
+    /// Next disambiguator for this identity hash, stored only in entry zero.
+    next_disambiguator: u32,
+
+    /// Whether the query reserved this identity or kept it from an earlier
+    /// iteration. Only active entries with an ID become outputs.
     active: bool,
 }
 
@@ -377,25 +409,15 @@ pub struct Value<C>
 where
     C: Configuration,
 {
-    /// The revision when this tracked struct was last updated.
-    /// This field also acts as a kind of "lock" over the `value` field. Once it is equal
-    /// to `Some(current_revision)`, the fields are locked and
-    /// cannot change further. This makes it safe to give out `&`-references
-    /// so long as they do not live longer than the current revision
-    /// (which is assured by tying their lifetime to the lifetime of an `&`-ref
-    /// to the database).
+    /// The revision in which this slot was last updated or read-locked.
     ///
-    /// The struct is updated from an older revision `R0` to the current revision `R1`
-    /// when the struct is first accessed in `R1`, whether that be because the original
-    /// query re-created the struct (i.e., by user calling `Struct::new`) or because
-    /// the struct was read from. (Structs may not be recreated in the new revision if
-    /// the inputs to the query have not changed.)
+    /// This also acts as a read/write lock for the fields and memo table.
     ///
-    /// When re-creating the struct, the field is temporarily set to `None`.
-    /// This is signal that there is an active `&mut` modifying the other fields:
-    /// even reading from those fields in that situation would create UB.
-    /// This `None` value should never be observable by users unless they have
-    /// leaked a reference across threads somehow.
+    /// * `Some(current_revision)` allows shared borrows until the revision ends.
+    /// * `Some(older_revision)` means the slot can still be updated or deleted.
+    ///   Readers must atomically advance `updated_at` to the current revision
+    ///   before borrowing.
+    /// * `None` means a writer has claimed the slot or the slot has been deleted.
     updated_at: OptionalAtomicRevision,
 
     /// The durability minimum durability of all inputs consumed
@@ -429,61 +451,33 @@ where
 #[cfg_attr(feature = "persistence", serde(transparent))]
 pub struct Disambiguator(u32);
 
-#[derive(Default, Debug)]
-pub(crate) struct DisambiguatorMap {
-    // we use a non-hasher hashmap here as our key contains its own hash (in a sense)
-    // so we use the raw entry api instead to avoid the overhead of hashing unnecessarily
-    map: hashbrown::HashMap<IdentityHash, Disambiguator, ()>,
-}
-
-impl DisambiguatorMap {
-    pub(crate) fn disambiguate(&mut self, key: IdentityHash) -> Disambiguator {
-        use hashbrown::hash_map::RawEntryMut;
-
-        let entry = self.map.raw_entry_mut().from_hash(key.hash, |k| *k == key);
-        let disambiguator = match entry {
-            RawEntryMut::Occupied(occupied) => occupied.into_mut(),
-            RawEntryMut::Vacant(vacant) => {
-                vacant
-                    .insert_with_hasher(key.hash, key, Disambiguator(0), |k| k.hash)
-                    .1
-            }
-        };
-        let result = *disambiguator;
-        disambiguator.0 += 1;
-        result
-    }
-
-    pub(crate) fn seed<'a>(&mut self, identities: impl Iterator<Item = &'a Identity>) {
-        for identity in identities {
-            self.disambiguate(IdentityHash {
-                ingredient_index: identity.ingredient_index,
-                hash: identity.hash,
-            });
-        }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.map.clear()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
+#[inline]
+pub fn new_struct<'db, C: Configuration>(
+    zalsas: Zalsas<'db>,
+    fields: C::Fields<'db>,
+) -> C::Struct<'db> {
+    C::ingredient_for(zalsas.zalsa()).new_struct(zalsas, fields)
 }
 
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    /// Create a tracked struct ingredient. Generated by the `#[tracked]` macro,
-    /// not meant to be called directly by end-users.
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+            for &field in C::TRACKED_FIELD_INDICES {
+                zalsa.register_field(FieldIngredientImpl::<C>::new(field, index.successor(field)));
+            }
+        })
+    }
+
     fn new(index: IngredientIndex) -> Self {
         Self {
             ingredient_index: index,
             phantom: PhantomData,
             free_list: Default::default(),
-            memo_table_types: Arc::new(MemoTableTypes::default()),
+            memo_table_types: MemoTableTypes::default(),
         }
     }
 
@@ -492,40 +486,31 @@ where
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
-    pub fn new_struct<'db>(
+    fn new_struct<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         mut fields: C::Fields<'db>,
     ) -> C::Struct<'db> {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let identity_hash = IdentityHash {
             ingredient_index: self.ingredient_index,
             hash: crate::hash::hash(&C::untracked_fields(&fields)),
         };
 
-        let (current_deps, identity, existing_id) =
-            zalsa_local.identify_tracked_struct(identity_hash);
+        let (current_deps, entry) = TrackedStructEntry::reserve(zalsa_local, identity_hash);
 
-        if let Some(id) = existing_id {
-            // The struct already exists in the intern map.
+        if let Some(id) = entry.existing_id {
             crate::tracing::trace!(
                 "Reuse tracked struct {id:?}",
                 id = self.database_key_index(id)
             );
 
-            // SAFETY: The `id` was present in the interned map, so the value must be initialized.
-            let update_result = unsafe { self.update(zalsa, id, &current_deps, fields) };
-
-            fields = match update_result {
-                // Overwrite the previous ID if we are reusing the old slot with new fields.
+            fields = match self.update(zalsa, id, &current_deps, fields) {
                 Ok(updated_id) if updated_id != id => {
-                    zalsa_local.store_tracked_struct_id(identity, updated_id);
+                    entry.insert(zalsa_local, updated_id);
                     return FromId::from_id(updated_id);
                 }
-
-                // The id has not changed.
                 Ok(id) => return FromId::from_id(id),
-
                 // Failed to perform the update, we are forced to allocate a new slot.
                 Err(fields) => fields,
             };
@@ -533,32 +518,26 @@ where
 
         // We failed to perform the update, or this is a new tracked struct, so allocate a new entry
         // in the struct map.
-        let id = self.allocate(zalsa, zalsa_local, &current_deps, fields);
+        let id = self.allocate(zalsas, &current_deps, fields);
         crate::tracing::trace!(
             "Allocated new tracked struct {key:?}",
             key = self.database_key_index(id)
         );
-        zalsa_local.store_tracked_struct_id(identity, id);
+        entry.insert(zalsa_local, id);
         FromId::from_id(id)
     }
 
     fn allocate<'db>(
         &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         current_deps: &Stamp,
         fields: C::Fields<'db>,
     ) -> Id {
+        let zalsa = zalsas.zalsa();
         let current_revision = zalsa.current_revision();
-        let value = |_| Value {
-            updated_at: OptionalAtomicRevision::new(Some(current_revision)),
-            durability: current_deps.durability,
-            revisions: C::new_revisions(current_deps.changed_at),
 
-            // SAFETY: Guaranteed by `Configuration` and retained only in this tracked value.
-            fields: unsafe { std::mem::transmute::<C::Fields<'db>, C::Fields<'static>>(fields) },
-            memos: MemoTable::default(),
-        };
+        // SAFETY: Guaranteed by `Configuration` and retained only in this tracked value.
+        let fields = unsafe { std::mem::transmute::<C::Fields<'db>, C::Fields<'static>>(fields) };
 
         while let Some(id) = self.free_list.pop() {
             // Increment the ID generation before reusing it, as if we have allocated a new
@@ -575,36 +554,60 @@ where
                 continue;
             };
 
-            // SAFETY: `data_raw` is a live-unaliased pointer
-            let data_raw = unsafe { &mut *Self::data_raw(zalsa.table(), id) };
-            debug_assert!(
-                data_raw.updated_at.load().is_none(),
-                "free list entry for `{id:?}` does not have `None` for `updated_at`"
-            );
+            let data = Self::data_raw(zalsa.table(), id);
 
-            // Overwrite the free-list entry. Use `*foo = ` because the entry
-            // has been previously initialized and we want to free the old contents.
-            *data_raw = value(id);
+            // SAFETY: Deletion cleared the memos and left the slot write-locked.
+            // We have exclusive access to the fields and durability, but readers
+            // can still load `updated_at` and the field revisions atomically.
+            unsafe {
+                let Value {
+                    ref updated_at,
+                    ref mut durability,
+                    ref revisions,
+                    fields: ref mut slot_fields,
+                    memos: _,
+                } = *data;
+                debug_assert!(
+                    updated_at.load().is_none(),
+                    "free list entry for `{id:?}` does not have `None` for `updated_at`"
+                );
+
+                *slot_fields = fields;
+                *durability = current_deps.durability;
+                for i in 0..C::TRACKED_FIELD_INDICES.len() {
+                    revisions[i].store(current_deps.changed_at);
+                }
+
+                updated_at.swap(Some(current_revision));
+            }
             return id;
         }
 
-        let (id, _) = zalsa_local.allocate::<Value<C>>(zalsa, self.ingredient_index, value);
+        // `new_revisions` can allocate another tracked struct. Run it before
+        // the page selects a slot so the nested allocation cannot take it.
+        let revisions = C::new_revisions(current_deps.changed_at);
+        let value = Value {
+            updated_at: OptionalAtomicRevision::new(Some(current_revision)),
+            durability: current_deps.durability,
+            revisions,
+            fields,
+            memos: MemoTable::default(),
+        };
+        let (id, _) =
+            ZalsaLocal::vacant_slot::<Value<C>>(zalsas, self.ingredient_index).insert(value);
 
         id
     }
 
-    /// Get mutable access to the data for `id` -- this holds a write lock for the duration
-    /// of the returned value.
+    /// Update the slot for `id` under a write lock. If the slot was already updated
+    /// or read-locked in this revision, return `Ok(id)` without changing its fields.
     ///
     /// # Panics
     ///
-    /// * If the value is not present in the map.
-    /// * If the value is already updated in this revision.
-    ///
-    /// # Safety
-    ///
-    /// The value at the given `id` must be initialized.
-    unsafe fn update<'db>(
+    /// * If `id` is out of bounds or the slot does not have type `Value<C>`.
+    /// * If the slot is deleted or write-locked.
+    /// * If another thread changes the lock while we acquire it.
+    fn update<'db>(
         &'db self,
         zalsa: &'db Zalsa,
         mut id: Id,
@@ -623,7 +626,7 @@ where
         // query and that query can only be running in one thread at a time.
         //
         // We *can* observe `Some(current_revision)` however, which means that this
-        // tracked struct is already updated for this revision in two ways.
+        // tracked struct has already been updated or read-locked in this revision.
         // In that case we should not modify or touch it because there may be
         // `&`-references to its contents floating around.
         //
@@ -673,9 +676,8 @@ where
                 return Err(fields);
             }
 
-            // Acquire the write-lock. This can only fail if there is a parallel thread
-            // reading from this same `id`, which can only happen if the user has leaked it.
-            // Tsk tsk.
+            // Acquiring the write lock can fail if another thread read-locks this
+            // slot between the load and the swap.
             // SAFETY: `updated_at` is never exclusively borrowed, so borrowing it is sound
             let swapped = unsafe { (*data_raw).updated_at.swap(None) };
             if last_updated_at != swapped {
@@ -721,11 +723,11 @@ where
                 .expect("already verified that generation is not maximum");
         }
 
+        // SAFETY: We have acquired the write lock by swapping `None` into `updated_at`
         let durability = unsafe { &mut (*data_raw).durability };
         if current_deps.durability < *durability {
-            let new_revisions = C::new_revisions(current_deps.changed_at);
             for i in 0..C::TRACKED_FIELD_INDICES.len() {
-                revisions[i].store(new_revisions[i].load());
+                revisions[i].store(current_deps.changed_at);
             }
         }
         *durability = current_deps.durability;
@@ -740,25 +742,21 @@ where
         Ok(id)
     }
 
-    /// Fetch the data for a given id created by this ingredient from the table,
-    /// -giving it the appropriate type.
+    /// Locate the slot without borrowing any fields that a writer may be changing.
     fn data_raw(table: &Table, id: Id) -> *mut Value<C> {
         table.get_raw(id)
     }
 
-    /// # Safety
-    ///
-    /// `data` must point to a live `Value<C>` in a database borrowed for `'db`,
-    /// and `current_revision` must be that database's current revision.
-    unsafe fn lock_fields<'db>(
-        data: *const Value<C>,
-        current_revision: Revision,
-    ) -> &'db C::Fields<'db> {
-        // SAFETY: `data` is a valid pointer
-        acquire_read_lock(unsafe { &(*data).updated_at }, current_revision);
-        // SAFETY: `data` is valid, the read lock keeps its fields immutable,
-        // and `Configuration` guarantees lifetime restoration is valid.
-        unsafe { std::mem::transmute::<&C::Fields<'static>, &C::Fields<'_>>(&(*data).fields) }
+    /// Lock before borrowing any fields. The same database borrow supplies the
+    /// slot, the revision that pins it, and the lifetime of the result.
+    #[inline]
+    fn read_lock(zalsa: &Zalsa, id: Id) -> (IngredientIndex, &Value<C>) {
+        let (index, data) = zalsa.table().get_raw_with_ingredient_index::<Value<C>>(id);
+        // SAFETY: The table checks the slot's type and initialization. Even during
+        // reuse, writers leave the atomic in place and update it atomically.
+        acquire_read_lock(unsafe { &(*data).updated_at }, zalsa.current_revision());
+        // SAFETY: The read lock prevents writes and reuse for this revision.
+        (index, unsafe { &*data })
     }
 
     /// Deletes the given entities. This is used after a query `Q` executes and we can compare
@@ -782,6 +780,7 @@ where
 
         // We want to set `updated_at` to `None`, signalling that other field values
         // cannot be read. The current value should be `Some(R0)` for some older revision.
+        // SAFETY: `updated_at` is never exclusively borrowed, so borrowing it is sound
         match unsafe { (*data).updated_at.swap(None) } {
             None => {
                 panic!("cannot delete write-locked id `{id:?}`; value leaked across threads");
@@ -843,30 +842,20 @@ where
     /// Note that this function returns the entire tuple of value fields.
     /// The caller is responsible for selecting the appropriate element.
     pub fn tracked_field<'db>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
+        zalsas: Zalsas<'db>,
         s: C::Struct<'db>,
         relative_tracked_index: usize,
     ) -> &'db C::Fields<'db> {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let id = AsId::as_id(&s);
-        let field_ingredient_index = self.ingredient_index.successor(relative_tracked_index);
-        let data = Self::data_raw(zalsa.table(), id);
-
-        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
-        let fields = unsafe { Self::lock_fields(data, zalsa.current_revision()) };
-
-        // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `revisions` will not be able to alias
-        let field_changed_at = unsafe { (&(*data).revisions)[relative_tracked_index].load() };
-
-        // SAFETY: We just acquired the read lock (in `Self::fields`), so accessing `durability` will not be able to alias
+        let (ingredient_index, value) = Self::read_lock(zalsa, id);
+        let field_ingredient_index = ingredient_index.successor(relative_tracked_index);
         zalsa_local.report_tracked_read_simple(
             DatabaseKeyIndex::new(field_ingredient_index, id),
-            unsafe { (*data).durability },
-            field_changed_at,
+            value.durability,
+            value.revisions[relative_tracked_index].load(),
         );
-
-        fields
+        value.fields()
     }
 
     /// Access to this untracked field.
@@ -875,27 +864,35 @@ where
     /// The caller is responsible for selecting the appropriate element.
     pub fn untracked_field<'db>(zalsa: &'db Zalsa, s: C::Struct<'db>) -> &'db C::Fields<'db> {
         let id = AsId::as_id(&s);
-        let data = Self::data_raw(zalsa.table(), id);
 
         // Note that we do not need to add a dependency on the tracked struct
         // as IDs that are reused increment their generation, invalidating any
         // dependent queries directly.
-        // SAFETY: `data` comes from `zalsa`'s table and `zalsa` is borrowed for `'db`.
-        unsafe { Self::lock_fields(data, zalsa.current_revision()) }
+        Self::read_lock(zalsa, id).1.fields()
     }
 
-    /// Returns all data corresponding to the tracked struct.
+    /// Enumerate live entries without read-locking their fields.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        let current_revision = zalsa.current_revision();
+        Self::live_slots(zalsa).map(move |(id, slot, updated_at)| StructEntry {
+            key: self.database_key_index(id),
+            // SAFETY: `live_slots` observed the initialized slot's revision with an
+            // acquire load. A current slot cannot be updated or reused until this
+            // database borrow ends. Older slots may still have their fields replaced.
+            value: (updated_at == current_revision).then(|| unsafe { &*slot }),
+        })
+    }
+
+    fn live_slots(zalsa: &Zalsa) -> impl Iterator<Item = (Id, *const Value<C>, Revision)> + '_ {
         zalsa
             .table()
-            .slots_of::<Value<C>>()
-            .filter(|(_, value)| {
+            .raw_slots_of::<Value<C>>()
+            .filter_map(|(id, slot)| {
                 // Deleted values remain allocated for reuse with `updated_at == None`.
-                value.updated_at.load().is_some()
-            })
-            .map(|(id, value)| StructEntry {
-                value,
-                key: self.database_key_index(id),
+                // SAFETY: The slot is initialized. Even during updates and reuse, writers
+                // leave the atomic in place. Borrow only that field to check the revision.
+                let updated_at = unsafe { &(*slot).updated_at }.load()?;
+                Some((id, slot, updated_at))
             })
     }
 }
@@ -906,7 +903,7 @@ where
     C: Configuration,
 {
     #[cfg_attr(not(feature = "salsa_unstable"), allow(dead_code))]
-    value: &'db Value<C>,
+    value: Option<&'db Value<C>>,
     key: DatabaseKeyIndex,
 }
 
@@ -920,12 +917,20 @@ where
     }
 
     /// Returns the tracked struct.
+    ///
+    /// This does not validate the producing query. Reading fields through the
+    /// returned handle can read-lock a stale slot and prevent an update.
     pub fn as_struct(&self) -> C::Struct<'_> {
         FromId::from_id(self.key.key_index())
     }
 
+    /// Returns the stored value if the slot was already updated or read-locked
+    /// in the current revision when this entry was enumerated.
+    ///
+    /// Inspecting a stale slot must leave the producer free to update or delete it.
+    /// To see a value produced later in this revision, enumerate the entries again.
     #[cfg(feature = "salsa_unstable")]
-    pub fn value(&self) -> &'db Value<C> {
+    pub fn try_value(&self) -> Option<&'db Value<C>> {
         self.value
     }
 }
@@ -981,7 +986,7 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
@@ -998,16 +1003,20 @@ where
         C::DEBUG_NAME
     }
 
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<C::Struct<'static>>())
+    }
+
     fn jar_kind(&self) -> JarKind {
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         &self.memo_table_types
     }
 
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
-        &mut self.memo_table_types
+    fn initialize_memo_types(&mut self, types: MemoTableTypes) {
+        self.memo_table_types.initialize(types);
     }
 
     /// Returns memory usage information about any tracked structs.
@@ -1016,11 +1025,11 @@ where
         &self,
         db: &dyn crate::Database,
     ) -> Option<Vec<crate::database::SlotInfo>> {
-        let memory_usage = self
-            .entries(db.zalsa())
+        let memory_usage = Self::live_slots(db.zalsa())
             // SAFETY: Each value's memos were inserted using this ingredient's
-            // type list. The caller guarantees exclusive database access.
-            .map(|entry| unsafe { entry.value.memory_usage(&self.memo_table_types) })
+            // type list. The caller guarantees exclusive database access, so the
+            // initialized slots cannot be updated or reused during reporting.
+            .map(|(_, slot, _)| unsafe { (*slot).memory_usage(&self.memo_table_types) })
             .collect();
 
         Some(memory_usage)
@@ -1031,13 +1040,9 @@ where
     }
 
     fn should_serialize(&self, zalsa: &Zalsa) -> bool {
-        C::PERSIST
-            && zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                // Serialization has exclusive database access, so any value that is not
-                // write-locked is live, even if it has not been verified in this revision.
-                .any(|(_, value)| value.updated_at.load().is_some())
+        // Serialization has exclusive database access, so any value that is not
+        // write-locked is live, even if it has not been verified in this revision.
+        C::PERSIST && self.entries(zalsa).next().is_some()
     }
 
     #[cfg(feature = "persistence")]
@@ -1046,20 +1051,21 @@ where
         zalsa: &'db Zalsa,
         f: &mut dyn FnMut(&dyn erased_serde::Serialize),
     ) {
-        f(&persistence::SerializeIngredient {
-            zalsa,
-            _ingredient: self,
-        })
+        f(&persistence::SerializeIngredient(|| {
+            // SAFETY: The caller keeps storage exclusive until the callback returns.
+            // Each slot is initialized and cannot change during serialization.
+            Self::live_slots(zalsa).map(|(id, slot, _)| (id, unsafe { &*slot }))
+        }))
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -1096,6 +1102,13 @@ where
 
 #[inline]
 fn acquire_read_lock(updated_at: &OptionalAtomicRevision, current_revision: Revision) {
+    if updated_at.load() != Some(current_revision) {
+        acquire_read_lock_slow(updated_at, current_revision);
+    }
+}
+
+#[cold]
+fn acquire_read_lock_slow(updated_at: &OptionalAtomicRevision, current_revision: Revision) {
     loop {
         match updated_at.load() {
             None => panic!(
@@ -1169,11 +1182,6 @@ where
         // SAFETY: The caller provides an initialized slot and prevents reuse and deletion.
         unsafe { &raw const (*this).memos }
     }
-
-    #[inline(always)]
-    fn memos_mut(&mut self) -> &mut crate::table::memo::MemoTable {
-        &mut self.memos
-    }
 }
 
 #[cfg(test)]
@@ -1181,99 +1189,107 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disambiguate_map_works() {
-        let mut d = DisambiguatorMap::default();
-        // set up all 4 permutations of differing field values
-        let h1 = IdentityHash {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-        };
-        let h2 = IdentityHash {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-        };
-        let h3 = IdentityHash {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-        };
-        let h4 = IdentityHash {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-        };
-        assert_eq!(d.disambiguate(h1), Disambiguator(0));
-        assert_eq!(d.disambiguate(h1), Disambiguator(1));
-        assert_eq!(d.disambiguate(h2), Disambiguator(0));
-        assert_eq!(d.disambiguate(h2), Disambiguator(1));
-        assert_eq!(d.disambiguate(h3), Disambiguator(0));
-        assert_eq!(d.disambiguate(h3), Disambiguator(1));
-        assert_eq!(d.disambiguate(h4), Disambiguator(0));
-        assert_eq!(d.disambiguate(h4), Disambiguator(1));
+    fn disambiguators_are_per_ingredient_and_hash() {
+        let mut map = IdentityMap::default();
+        let keys = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(ingredient, hash)| IdentityHash {
+            ingredient_index: IngredientIndex::new(ingredient),
+            hash,
+        });
+        let mut expected = Vec::new();
+        for n in 0..2 {
+            for key in keys {
+                let identity = Identity::new(key, Disambiguator(n));
+                let id = Id::from_bits(expected.len() as u64 + 1);
+                assert_eq!(map.identify(key), (identity, None));
+                expected.push((key, identity, id));
+            }
+        }
+
+        let mut map = IdentityMap::default();
+        for &(_, identity, id) in &expected {
+            map.seed(&[(identity, id)]);
+        }
+        for (key, identity, id) in expected {
+            assert_eq!(map.identify(key), (identity, Some(id)));
+        }
     }
 
     #[test]
-    fn identity_map_works() {
-        let mut d = IdentityMap::default();
-        // set up all 8 permutations of differing field values
-        let i1 = Identity {
+    fn iteration_reserves_active_identities_and_reuses_the_next_stale_id() {
+        let hash = IdentityHash {
             ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-            disambiguator: Disambiguator(0),
+            hash: 17,
         };
-        let i2 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-            disambiguator: Disambiguator(0),
-        };
-        let i3 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-            disambiguator: Disambiguator(0),
-        };
-        let i4 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-            disambiguator: Disambiguator(0),
-        };
-        let i5 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 0,
-            disambiguator: Disambiguator(1),
-        };
-        let i6 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 0,
-            disambiguator: Disambiguator(1),
-        };
-        let i7 = Identity {
-            ingredient_index: IngredientIndex::new(0),
-            hash: 1,
-            disambiguator: Disambiguator(1),
-        };
-        let i8 = Identity {
-            ingredient_index: IngredientIndex::new(1),
-            hash: 1,
-            disambiguator: Disambiguator(1),
-        };
-        // SAFETY: We don't use the IDs within salsa internals so this is fine
-        unsafe {
-            assert_eq!(d.insert(i1, Id::from_index(0)), None);
-            assert_eq!(d.insert(i2, Id::from_index(1)), None);
-            assert_eq!(d.insert(i3, Id::from_index(2)), None);
-            assert_eq!(d.insert(i4, Id::from_index(3)), None);
-            assert_eq!(d.insert(i5, Id::from_index(4)), None);
-            assert_eq!(d.insert(i6, Id::from_index(5)), None);
-            assert_eq!(d.insert(i7, Id::from_index(6)), None);
-            assert_eq!(d.insert(i8, Id::from_index(7)), None);
+        let ids = [0, 1, 2, 3].map(|n| {
+            (
+                Identity::new(hash, Disambiguator(n)),
+                Id::from_bits(u64::from(n) + 1),
+            )
+        });
+        let mut map = IdentityMap::default();
 
-            assert_eq!(d.reuse(&i1), Some(Id::from_index(0)));
-            assert_eq!(d.reuse(&i2), Some(Id::from_index(1)));
-            assert_eq!(d.reuse(&i3), Some(Id::from_index(2)));
-            assert_eq!(d.reuse(&i4), Some(Id::from_index(3)));
-            assert_eq!(d.reuse(&i5), Some(Id::from_index(4)));
-            assert_eq!(d.reuse(&i6), Some(Id::from_index(5)));
-            assert_eq!(d.reuse(&i7), Some(Id::from_index(6)));
-            assert_eq!(d.reuse(&i8), Some(Id::from_index(7)));
+        // The previous iteration recreated the first two of four structs. A
+        // hash table drain can return disambiguator one before zero.
+        map.seed(&ids[2..]);
+        map.seed(&ids[..2]);
+        map.mark_all_active(&[ids[1], ids[0]]);
+        assert_eq!(map.identify(hash), (ids[2].0, Some(ids[2].1)));
+        let (active, stale) = map.drain();
+        assert_eq!(active.len(), 3);
+        assert_eq!(stale, [ids[3]]);
+
+        // A new revision starts at zero.
+        map.seed(&active);
+        assert_eq!(map.identify(hash), (ids[0].0, Some(ids[0].1)));
+        assert_eq!(map.identify(hash), (ids[1].0, Some(ids[1].1)));
+    }
+
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn tracked_struct_entries_can_be_dropped_or_finish_out_of_order() {
+        let zalsa_local = ZalsaLocal::new();
+        let hash = IdentityHash {
+            ingredient_index: IngredientIndex::new(0),
+            hash: 17,
         };
+        let frame = zalsa_local.push_query(DatabaseKeyIndex::new(
+            IngredientIndex::new(1),
+            Id::from_bits(1),
+        ));
+        let old = Id::from_bits(1);
+        frame.seed_tracked_struct_ids(&[(Identity::new(hash, Disambiguator(0)), old)]);
+        let (_, first) = TrackedStructEntry::reserve(&zalsa_local, hash);
+        assert_eq!(first.existing_id, Some(old));
+        let replacement = old.next_generation().unwrap();
+        first.insert(&zalsa_local, replacement);
+
+        // Replacing ID zero must preserve the counter. Abandon reservation one.
+        let _ = TrackedStructEntry::reserve(&zalsa_local, hash);
+
+        // Nested creations can grow the table before an outer one finishes.
+        let entries: Vec<_> = (2..32)
+            .map(|i| {
+                (
+                    TrackedStructEntry::reserve(&zalsa_local, hash).1,
+                    Id::from_bits(i),
+                )
+            })
+            .collect();
+        for (entry, id) in entries.into_iter().rev() {
+            entry.insert(&zalsa_local, id);
+        }
+
+        let completed = frame.pop(Default::default());
+        assert!(completed.stale_tracked_structs.is_empty());
+        let ids = completed.revisions.tracked_struct_ids();
+        assert_eq!(ids.len(), 31);
+        for &(identity, id) in ids {
+            match identity.disambiguator.0 {
+                0 => assert_eq!(id, replacement),
+                1 => panic!("abandoned identity was published"),
+                n => assert_eq!(u64::from(n), id.as_bits()),
+            }
+        }
     }
 }
 
@@ -1287,44 +1303,27 @@ mod persistence {
     use super::{Configuration, IngredientImpl, Value};
     use crate::plumbing::Ingredient;
     use crate::revision::OptionalAtomicRevision;
+    use crate::table::Table;
     use crate::table::memo::MemoTable;
-    use crate::zalsa::Zalsa;
     use crate::{Durability, Id};
 
-    pub struct SerializeIngredient<'db, C>
-    where
-        C: Configuration,
-    {
-        pub zalsa: &'db Zalsa,
-        pub _ingredient: &'db IngredientImpl<C>,
-    }
+    pub(super) struct SerializeIngredient<F>(pub(super) F);
 
-    impl<C> serde::Serialize for SerializeIngredient<'_, C>
+    impl<'db, C, F, I> serde::Serialize for SerializeIngredient<F>
     where
         C: Configuration,
+        F: Fn() -> I,
+        I: Iterator<Item = (Id, &'db Value<C>)>,
     {
         fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
         where
             S: serde::Serializer,
         {
-            let Self { zalsa, .. } = self;
-
-            let count = zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                // Deleted values remain allocated for reuse with `updated_at == None`.
-                .filter(|(_, value)| value.updated_at.load().is_some())
-                .count();
-            let mut map = serializer.serialize_map(Some(count))?;
-
-            for (id, value) in zalsa
-                .table()
-                .slots_of::<Value<C>>()
-                .filter(|(_, value)| value.updated_at.load().is_some())
-            {
+            let Self(slots) = self;
+            let mut map = serializer.serialize_map(Some(slots().count()))?;
+            for (id, value) in slots() {
                 map.serialize_entry(&id.as_bits(), value)?;
             }
-
             map.end()
         }
     }
@@ -1374,7 +1373,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -1406,7 +1405,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((id, value)) = access.next_entry::<u64, DeserializeValue<C>>()? {
                 let id = Id::from_bits(id);
@@ -1421,7 +1420,7 @@ mod persistence {
                 };
 
                 // Force initialize the relevant page.
-                zalsa.table_mut().force_page::<Value<C>>(
+                table.force_page::<Value<C>>(
                     page_idx,
                     ingredient.ingredient_index(),
                     ingredient.memo_table_types(),
@@ -1429,13 +1428,14 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: We have a mutable reference to the database.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let (allocated_id, _) = unsafe {
-                    zalsa
-                        .table()
+                    table
                         .page::<Value<C>>(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                 };
 
                 assert_eq!(

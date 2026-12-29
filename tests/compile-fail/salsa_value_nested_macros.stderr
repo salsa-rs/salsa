@@ -1,0 +1,29 @@
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/salsa_value_nested_macros.rs:16:51
+   |
+16 | fn query<'db>(_db: &'db dyn Db, _input: Input) -> pick!('db) {
+   |                                                   ^^^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/salsa_value_nested_macros.rs:21:85
+   |
+21 | fn with_lifetime<'db>(_db: &'db dyn Db, _input: Input) -> Option<(InternedKey<'db>, pick!('db))> {
+   |                                                                                     ^^^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/salsa_value_nested_macros.rs:36:12
+   |
+36 |     value: pick!('db),
+   |            ^^^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/salsa_value_nested_macros.rs:42:12
+   |
+42 |     value: pick!('db),
+   |            ^^^^^^^^^^
+
+error: Salsa cannot safely expand this macro twice. Use a type alias or named constant
+  --> tests/compile-fail/salsa_value_nested_macros.rs:31:68
+   |
+31 | fn with_interned_key<'db>(_db: &'db dyn Db, _input: Input, _value: pick!('db)) {}
+   |                                                                    ^^^^^^^^^^

@@ -20,13 +20,21 @@ impl Hygiene {
     }
 }
 
+// A raw identifier and its ordinary spelling occupy the same name in Rust.
+fn ident_name(mut name: String) -> String {
+    if name.starts_with("r#") {
+        name.drain(..2);
+    }
+    name
+}
+
 fn push_idents1(input: proc_macro::TokenStream, user_tokens: &mut HashSet<String>) {
     input.into_iter().for_each(|token| match token {
         proc_macro::TokenTree::Group(g) => {
             push_idents1(g.stream(), user_tokens);
         }
         proc_macro::TokenTree::Ident(ident) => {
-            user_tokens.insert(ident.to_string());
+            user_tokens.insert(ident_name(ident.to_string()));
         }
         proc_macro::TokenTree::Punct(_) => (),
         proc_macro::TokenTree::Literal(_) => (),
@@ -39,7 +47,7 @@ fn push_idents2(input: proc_macro2::TokenStream, user_tokens: &mut HashSet<Strin
             push_idents2(g.stream(), user_tokens);
         }
         proc_macro2::TokenTree::Ident(ident) => {
-            user_tokens.insert(ident.to_string());
+            user_tokens.insert(ident_name(ident.to_string()));
         }
         proc_macro2::TokenTree::Punct(_) => (),
         proc_macro2::TokenTree::Literal(_) => (),

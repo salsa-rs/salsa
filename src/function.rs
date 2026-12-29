@@ -4,23 +4,22 @@ pub(crate) use sync::{ClaimGuard, ClaimResult, Reentrancy, SyncGuard, SyncOwner,
 
 use std::any::Any;
 use std::fmt;
-use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
+use crate::attach::QueryDb;
 use crate::cycle::{CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
-use crate::database::RawDatabase;
+use crate::database::{DatabaseDownCaster, DatabaseView, RawDatabase};
 use crate::function::delete::DeletedEntries;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
 use crate::key::DatabaseKeyIndex;
-use crate::plumbing::{self, MemoIngredientMap};
+use crate::memo_ingredient_indices::{IngredientIndices, MemoSlotLookup};
+use crate::plumbing;
 use crate::salsa_struct::SalsaStructInDb;
-use crate::sync::Arc;
 use crate::table::Table;
-use crate::table::memo::{MemoSlot, MemoTableTypes};
-use crate::views::DatabaseDownCaster;
-use crate::zalsa::{IngredientIndex, JarKind, MemoIngredientIndex, Zalsa};
+use crate::table::memo::{MemoEntryType, MemoTableTypes};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, ZalsaDatabase};
 use crate::zalsa_local::QueryEdge;
 use crate::{Cycle, Id, Revision};
 
@@ -32,6 +31,7 @@ mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;
+mod interned_arguments;
 mod maybe_changed_after;
 mod memo;
 mod specify;
@@ -40,6 +40,8 @@ mod sync;
 #[cfg(feature = "salsa_unstable")]
 pub use eviction::Sieve;
 pub use eviction::{EvictionPolicy, HasCapacity, Lru, NoopEviction};
+pub use fetch::fetch;
+pub use interned_arguments::InternedArguments;
 
 pub type Memo<C> = memo::Memo<C>;
 
@@ -51,17 +53,22 @@ pub type Memo<C> = memo::Memo<C>;
 /// after erasing `'db` and to use after rebranding it with a later database
 /// lifetime. This is guaranteed when the output implements [`crate::SalsaValue`]
 /// or when it is the same `'static` type for every `'db`.
+///
+/// `ingredient_for` must resolve this query's ingredient in the supplied storage.
 pub unsafe trait Configuration: Any {
     const DEBUG_NAME: &'static str;
     const LOCATION: crate::ingredient::Location;
     const PERSIST: bool;
 
-    /// The database that this function is associated with.
-    type DbView: ?Sized + crate::Database;
+    /// Initial capacity of the query's eviction policy.
+    const CAPACITY: usize = 0;
 
-    /// The "salsa struct type" that this function is associated with.
-    /// This can be just `salsa::Id` for functions that intern their arguments
-    /// and are not clearly associated with any one salsa struct.
+    /// The database that this function is associated with.
+    type DbView: ?Sized + crate::Database + DatabaseView;
+
+    /// The handle used to look up this function's memo table.
+    /// This is the single Salsa struct argument or [`InternedArguments`]
+    /// when the function interns its arguments.
     type SalsaStruct<'db>: SalsaStructInDb;
 
     /// The input to the function
@@ -76,6 +83,10 @@ pub unsafe trait Configuration: Any {
     /// Determines whether this function can recover from being a participant in a cycle
     /// (and, if so, how).
     const CYCLE_STRATEGY: CycleRecoveryStrategy;
+
+    fn ingredient_for(zalsa: &Zalsa) -> &IngredientImpl<Self>
+    where
+        Self: Sized;
 
     /// Invokes after a new result `new_value` has been computed for which an older memoized value
     /// existed `old_value`, or in fixpoint iteration. Returns true if the new value is equal to
@@ -105,11 +116,14 @@ pub unsafe trait Configuration: Any {
     /// cycle and becomes a new cycle head. It contains the query's previous provisional
     /// result. Otherwise, it is `None`.
     fn cycle_initial<'db>(
-        db: &'db Self::DbView,
-        id: Id,
-        last_provisional_value: Option<&Self::Output<'db>>,
+        _db: &'db Self::DbView,
+        _id: Id,
+        _last_provisional_value: Option<&Self::Output<'db>>,
         input: Self::Input<'db>,
-    ) -> Self::Output<'db>;
+    ) -> Self::Output<'db> {
+        drop(input);
+        panic!("no cycle initial value")
+    }
 
     /// Decide what value to use for this cycle iteration. Takes ownership of the new value
     /// and returns an owned value to use.
@@ -143,26 +157,35 @@ pub unsafe trait Configuration: Any {
     /// that was computed, or a different value (e.g., a fallback value). This cycle will continue
     /// iterating until the returned value equals the previous iteration's value.
     fn recover_from_cycle<'db>(
-        db: &'db Self::DbView,
-        cycle: &Cycle,
-        last_provisional_value: &Self::Output<'db>,
+        _db: &'db Self::DbView,
+        _cycle: &Cycle,
+        _last_provisional_value: &Self::Output<'db>,
         value: Self::Output<'db>,
         input: Self::Input<'db>,
-    ) -> Self::Output<'db>;
+    ) -> Self::Output<'db> {
+        drop(input);
+        value
+    }
 
     /// Serialize the output type using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn serialize<S>(value: &Self::Output<'_>, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(_value: &Self::Output<'_>, _serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: plumbing::serde::Serializer;
+        S: plumbing::serde::Serializer,
+    {
+        panic!("attempted to serialize value not marked with `persist` attribute")
+    }
 
     /// Deserialize the output type using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn deserialize<'de, D>(deserializer: D) -> Result<Self::Output<'static>, D::Error>
+    fn deserialize<'de, D>(_deserializer: D) -> Result<Self::Output<'static>, D::Error>
     where
-        D: plumbing::serde::Deserializer<'de>;
+        D: plumbing::serde::Deserializer<'de>,
+    {
+        panic!("attempted to deserialize value not marked with `persist` attribute")
+    }
 }
 
 /// The function-specific interface for an [`Ingredient`].
@@ -181,6 +204,10 @@ impl<'db> FunctionIngredientRef<'db> {
 
     pub(crate) fn memo(&self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
         self.ingredient.memo(zalsa, input)
+    }
+
+    pub(crate) fn memo_entry_type(&self) -> MemoEntryType {
+        self.ingredient.memo_entry_type()
     }
 
     pub(crate) fn sync_table(&self) -> &'db SyncTable {
@@ -204,6 +231,8 @@ impl<'db> FunctionIngredientRef<'db> {
 
 pub(crate) trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
+
+    fn memo_entry_type(&self) -> MemoEntryType;
 
     fn sync_table(&self) -> &SyncTable;
 
@@ -231,31 +260,32 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 /// * the `specify` method, which can only be used when the key is an entity created by the active query.
 ///   It sets the value of the function imperatively, so that when later fetches occur, they'll return this value.
 /// * the `store` method, which can only be invoked with an `&mut` reference, and is to set input fields.
+// Put `eviction` first to avoid padding before highly aligned policies like SIEVE.
+// A memo hit reads the `OnceLock` state in `view_caster`, `index`, and `memo_slot_lookup`.
+// With `sync_table` before `view_caster`, those reads fit on one cache line for
+// 64-byte-aligned ingredients on x86-64, even with a supertype's two-word memo index map.
+#[repr(C)]
 pub struct IngredientImpl<C: Configuration> {
-    /// The ingredient index we were assigned in the database.
-    /// Used to construct `DatabaseKeyIndex` values.
-    index: IngredientIndex,
-
-    /// The index for the memo/sync tables
-    ///
-    /// This may be a [`crate::memo_ingredient_indices::MemoIngredientSingletonIndex`] or a
-    /// [`crate::memo_ingredient_indices::MemoIngredientIndices`], depending on whether the
-    /// tracked function's struct is a plain salsa struct or an enum `#[derive(Supertype)]`.
-    memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
-
     /// Eviction policy - type determined by Configuration.
     /// Used to find memos to throw out when we have too many memoized values.
     eviction: C::Eviction,
 
-    /// An downcaster to `C::DbView`.
+    sync_table: SyncTable,
+
+    /// A downcaster to `C::DbView`.
     ///
     /// # Safety
     ///
-    /// The supplied database must be be the same as the database used to construct the [`Views`]
-    /// instances that this downcaster was derived from.
+    /// The downcaster must be valid for the concrete type of the database
+    /// that owns this ingredient.
     view_caster: OnceLock<DatabaseDownCaster<C::DbView>>,
 
-    sync_table: SyncTable,
+    /// The ingredient index we were assigned in the database.
+    /// Used to construct `DatabaseKeyIndex` values.
+    index: IngredientIndex,
+
+    /// Resolves this query's slot in its key's memo table.
+    memo_slot_lookup: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoSlotLookup,
 
     /// When `fetch` and friends execute, they return a reference to the
     /// value stored in the memo. Its lifetime is tied to the `&self`
@@ -271,18 +301,42 @@ pub struct IngredientImpl<C: Configuration> {
     deleted_entries: DeletedEntries<C>,
 }
 
-impl<C> IngredientImpl<C>
-where
-    C: Configuration,
-{
-    pub fn new(
+impl<C: Configuration> IngredientImpl<C> {
+    /// A query keyed by a Salsa struct stores its memos on that struct.
+    pub const fn jar<F>() -> Jar {
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
+            let keys = C::SalsaStruct::<'static>::lookup_ingredient_index(zalsa);
+            Self::register(zalsa, index, keys);
+        })
+    }
+
+    /// Other queries store their memos on a private argument interner.
+    pub const fn jar_with_interner<F>() -> Jar
+    where
+        C: crate::interned::Configuration,
+    {
+        Jar::new_named::<Self, F>(JarKind::TrackedFn, |zalsa, index| {
+            let arguments = index.successor(0);
+            Self::register(zalsa, index, arguments.into());
+            zalsa.register_ingredient(Box::new(crate::interned::IngredientImpl::<C>::new(
+                arguments,
+            )));
+        })
+    }
+
+    fn register(zalsa: &mut Zalsa, index: IngredientIndex, keys: IngredientIndices) {
+        let memos = MemoSlotLookup::new(zalsa, keys, index);
+        zalsa.register_ingredient(Box::new(Self::new(index, memos, C::CAPACITY)));
+    }
+
+    fn new(
         index: IngredientIndex,
-        memo_ingredient_indices: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoIngredientMap,
+        memo_slot_lookup: <C::SalsaStruct<'static> as SalsaStructInDb>::MemoSlotLookup,
         eviction_capacity: usize,
     ) -> Self {
         Self {
             index,
-            memo_ingredient_indices,
+            memo_slot_lookup,
             eviction: C::Eviction::new(eviction_capacity),
             deleted_entries: Default::default(),
             view_caster: OnceLock::new(),
@@ -290,30 +344,43 @@ where
         }
     }
 
-    /// Set the view-caster for this tracked function ingredient, if it has
-    /// not already been initialized.
+    /// Look up the function ingredient and initialize its database view on first use.
     #[inline]
-    pub fn get_or_init(
-        &self,
-        view_caster: impl FnOnce() -> DatabaseDownCaster<C::DbView>,
-    ) -> &Self {
-        // Note that we must set this lazily as we don't have access to the database
-        // type when ingredients are registered into the `Zalsa`.
-        self.view_caster.get_or_init(view_caster);
-        self
+    fn from_db<'db>(db: &QueryDb<'db, C::DbView>) -> &'db Self {
+        let ingredient = C::ingredient_for(db.zalsa());
+        if ingredient.view_caster.get().is_none() {
+            ingredient.init_view_caster(db.copy());
+        }
+        ingredient
+    }
+
+    #[cold]
+    fn init_view_caster(&self, db: QueryDb<'_, C::DbView>) {
+        self.view_caster.get_or_init(|| {
+            let owner = db.zalsa().lookup_ingredient(self.index);
+            assert!(
+                std::ptr::addr_eq(owner, self),
+                "ingredient belongs to another database"
+            );
+            DatabaseView::downcaster(db.view())
+        });
     }
 
     #[inline]
-    pub fn database_key_index(&self, key: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, key: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.index, key)
     }
 
     /// Set eviction capacity. Only available when eviction policy supports it.
-    pub fn set_capacity(&mut self, capacity: usize)
+    pub fn set_capacity(db: &mut C::DbView, capacity: usize)
     where
         C::Eviction: HasCapacity,
     {
-        self.eviction.set_capacity(capacity);
+        let caster = DatabaseView::downcaster(db);
+        let ingredient = db.zalsa_mut().ingredient_mut::<Self>();
+        // A restored memo can be validated before the first direct call to this query.
+        ingredient.view_caster.get_or_init(|| caster);
+        ingredient.eviction.set_capacity(capacity);
     }
 
     fn insert_memo<'db>(
@@ -321,25 +388,20 @@ where
         zalsa: &'db Zalsa,
         id: Id,
         mut memo: memo::Memo<C>,
-        memo_ingredient_index: MemoIngredientIndex,
     ) -> &'db memo::Memo<C> {
         if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
             tracked_struct_ids.shrink_to_fit();
         }
 
-        // We convert to a `NonNull` here as soon as possible because we are going to alias
-        // into the `Box`, which is a `noalias` type.
-        // FIXME: Use `Box::into_non_null` once stable
-        let memo = NonNull::from(Box::leak(Box::new(memo)));
+        // The table and the queue that keeps displaced memos alive must belong
+        // to the same database. Only Salsa can implement the lookup.
+        let (table, index) = self.memo_slot_lookup.lookup(zalsa, id);
+        let (memo, old_value) = table.insert(index, Box::new(memo));
 
-        if let Some(old_value) =
-            self.insert_memo_into_table_for(zalsa, id, memo, memo_ingredient_index)
-        {
-            // In case there is a reference to the old memo out there, we have to store it
-            // in the deleted entries. This will get cleared when a new revision starts.
-            //
-            // SAFETY: Once the revision starts, there will be no outstanding borrows to the
-            // memo contents, and so it will be safe to free.
+        if let Some(old_value) = old_value {
+            // SAFETY: The table transfers ownership of the old boxed memo and
+            // returns its original pointer. Readers may still borrow it until
+            // we regain exclusive access to the ingredient to clear or drop it.
             unsafe { self.deleted_entries.push(old_value) };
         }
         // SAFETY: The table owns the memo until it is replaced. Clearing the displaced
@@ -347,15 +409,15 @@ where
         unsafe { memo.as_ref() }
     }
 
-    #[inline]
-    fn memo_ingredient_index(&self, zalsa: &Zalsa, id: Id) -> MemoIngredientIndex {
-        self.memo_ingredient_indices.get_zalsa_id(zalsa, id)
-    }
-
-    fn view_caster(&self) -> &DatabaseDownCaster<C::DbView> {
-        self.view_caster
-            .get()
-            .expect("tracked function ingredients cannot be accessed before calling `init`")
+    /// # Safety
+    ///
+    /// `db` must belong to the database that owns this ingredient.
+    unsafe fn db_view<'db>(&self, db: RawDatabase<'db>) -> &'db C::DbView {
+        let cast = self.view_caster.get().expect("uninitialized database view");
+        // SAFETY: `db` comes from a live borrow for 'db. The caller guarantees
+        // it belongs to this ingredient, so the cached cast restores the
+        // correct view metadata while preserving the pointer's provenance.
+        unsafe { cast(db.ptr).as_ref() }
     }
 }
 
@@ -363,17 +425,12 @@ impl<C> FunctionIngredient for IngredientImpl<C>
 where
     C: Configuration,
 {
-    fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
-        // SAFETY: `self` is borrowed for `'db`, so `deleted_entries` retains every allocation
-        // observed in this slot for that lifetime.
-        let memo_slot = unsafe {
-            MemoSlot::new(
-                zalsa.memo_table_for::<C::SalsaStruct<'_>>(input),
-                self.memo_ingredient_index(zalsa, input),
-            )
-        };
+    fn memo_entry_type(&self) -> MemoEntryType {
+        MemoEntryType::of::<Memo<C>>()
+    }
 
-        memo_slot.get_erased()
+    fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>> {
+        self.memo_slot(zalsa, input).get_erased()
     }
 
     fn sync_table(&self) -> &SyncTable {
@@ -390,8 +447,7 @@ where
         zalsa: &'db Zalsa,
         input: Id,
     ) -> Option<ProvisionalStatus<'db>> {
-        let memo =
-            self.get_memo_from_table_for(zalsa, input, self.memo_ingredient_index(zalsa, input))?;
+        let memo = self.get_memo(zalsa, input)?;
 
         if memo.value.is_none() && memo.header.may_be_provisional() {
             return Some(ProvisionalStatus::Poisoned {
@@ -424,7 +480,7 @@ where
         revision: Revision,
     ) -> VerifyResult {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        let db = unsafe { self.db_view(db) };
         self.maybe_changed_after(db, input, revision)
     }
 
@@ -473,13 +529,12 @@ where
         executor: DatabaseKeyIndex,
         output_key: crate::Id,
     ) {
-        let memo_ingredient_index = self.memo_ingredient_index(zalsa, output_key);
         let database_key_index = self.database_key_index(output_key);
-        let memo_slot = self.memo_slot(zalsa, output_key, memo_ingredient_index);
+        let memo_slot = self.memo_slot(zalsa, output_key);
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
-    fn remove_stale_output(
+    unsafe fn remove_stale_output(
         &self,
         _zalsa: &Zalsa,
         _executor: DatabaseKeyIndex,
@@ -499,7 +554,7 @@ where
             let (ingredient_index, memos) = table.ingredient_and_memos_mut(evict);
             Self::evict_value_from_memo_for(
                 memos,
-                self.memo_ingredient_indices.get(ingredient_index),
+                self.memo_slot_lookup.index_for_ingredient(ingredient_index),
             )
         });
 
@@ -514,11 +569,7 @@ where
         JarKind::TrackedFn
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
-        unreachable!("function does not allocate pages")
-    }
-
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("function does not allocate pages")
     }
 
@@ -532,7 +583,7 @@ where
         crate::accumulator::accumulated_map::InputAccumulatedValues,
     ) {
         // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.view_caster().downcast_unchecked(db) };
+        let db = unsafe { self.db_view(db) };
         self.accumulated_map(db, key_index)
     }
 
@@ -547,10 +598,7 @@ where
 
         // We only serialize the query if there are any memos associated with it.
         for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
-            let memo_ingredient_index = self.memo_ingredient_indices.get(entry.ingredient_index());
-
-            let memo =
-                self.get_memo_from_table_for(zalsa, entry.key_index(), memo_ingredient_index);
+            let memo = self.get_memo(zalsa, entry.key_index());
 
             if memo.is_some_and(|memo| memo.should_serialize()) {
                 return true;
@@ -573,13 +621,13 @@ where
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -737,7 +785,9 @@ where
 mod persistence {
     use super::{Configuration, IngredientImpl, Memo};
     use crate::hash::{FxHashSet, FxIndexSet};
-    use crate::plumbing::{MemoIngredientMap, SalsaStructInDb};
+    use crate::memo_ingredient_indices::MemoSlotLookup;
+    use crate::salsa_struct::SalsaStructInDb;
+    use crate::table::Table;
     use crate::zalsa::Zalsa;
     use crate::zalsa_local::persistence::PersistentQueryOrigin;
     use crate::zalsa_local::{QueryEdge, QueryOriginRef};
@@ -745,8 +795,6 @@ mod persistence {
 
     use serde::de;
     use serde::ser::SerializeMap;
-
-    use std::ptr::NonNull;
 
     pub struct SerializeIngredient<'db, C>
     where
@@ -768,15 +816,7 @@ mod persistence {
 
             let count = <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa)
                 .filter(|entry| {
-                    let memo_ingredient_index = ingredient
-                        .memo_ingredient_indices
-                        .get(entry.ingredient_index());
-
-                    let memo = ingredient.get_memo_from_table_for(
-                        zalsa,
-                        entry.key_index(),
-                        memo_ingredient_index,
-                    );
+                    let memo = ingredient.get_memo(zalsa, entry.key_index());
 
                     memo.is_some_and(|memo| memo.should_serialize())
                 })
@@ -788,15 +828,7 @@ mod persistence {
             let mut flattened_edges = FxIndexSet::default();
 
             for entry in <C::SalsaStruct<'_> as SalsaStructInDb>::entries(zalsa) {
-                let memo_ingredient_index = ingredient
-                    .memo_ingredient_indices
-                    .get(entry.ingredient_index());
-
-                let memo = ingredient.get_memo_from_table_for(
-                    zalsa,
-                    entry.key_index(),
-                    memo_ingredient_index,
-                );
+                let memo = ingredient.get_memo(zalsa, entry.key_index());
 
                 if let Some(memo) = memo.filter(|memo| memo.should_serialize()) {
                     // Flatten the dependencies of this query down to the base inputs.
@@ -895,7 +927,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -927,7 +959,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((key, memo)) = access.next_entry::<&str, Memo<C>>()? {
                 let (ingredient_index, id) = key
@@ -940,18 +972,20 @@ mod persistence {
 
                 let id = Id::from_bits(id.parse::<u64>().map_err(de::Error::custom)?);
 
-                let memo_ingredient_index =
-                    ingredient.memo_ingredient_indices.get(ingredient_index);
+                let memo_ingredient_index = ingredient
+                    .memo_slot_lookup
+                    .index_for_ingredient(ingredient_index);
 
                 // SAFETY: Deserialization holds exclusive database access. The slot was restored
                 // before its memos, but its saved revision may differ from the current runtime.
-                let memo_table = unsafe { zalsa.table().dyn_memos_unchecked(id) };
+                let (_, memo_table) = unsafe { table.dyn_memos_unchecked(id) };
 
-                memo_table.insert(
-                    memo_ingredient_index,
-                    // FIXME: Use `Box::into_non_null` once stable.
-                    NonNull::from(Box::leak(Box::new(memo))),
-                );
+                let (_, previous) = memo_table.insert(memo_ingredient_index, Box::new(memo));
+                if let Some(previous) = previous {
+                    // SAFETY: Insertion transferred ownership of the previous allocation
+                    // and exclusive table access rules out surviving readers.
+                    unsafe { drop(Box::from_raw(previous.as_ptr())) };
+                }
             }
 
             Ok(())

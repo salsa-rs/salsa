@@ -1,6 +1,7 @@
 use std::marker::PhantomData;
 
 use crate::input::{Configuration, IngredientImpl};
+use crate::zalsa::ZalsaMut;
 use crate::{Durability, Runtime};
 
 /// Setter for a field of an input.
@@ -25,7 +26,6 @@ pub trait Setter: Sized {
 pub struct SetterImpl<'setter, C: Configuration, S, F> {
     runtime: &'setter mut Runtime,
     id: C::Struct,
-    ingredient: &'setter mut IngredientImpl<C>,
     durability: Option<Durability>,
     field_index: usize,
     setter: S,
@@ -37,18 +37,14 @@ where
     C: Configuration,
     S: FnOnce(&mut C::Fields, F) -> F,
 {
-    pub fn new(
-        runtime: &'setter mut Runtime,
-        id: C::Struct,
-        field_index: usize,
-        ingredient: &'setter mut IngredientImpl<C>,
-        setter: S,
-    ) -> Self {
+    pub fn new(zalsa: ZalsaMut<'setter>, id: C::Struct, field_index: usize, setter: S) -> Self {
+        let zalsa = zalsa.into_inner();
+        zalsa.new_revision();
+
         SetterImpl {
-            runtime,
+            runtime: zalsa.runtime_mut(),
             id,
             field_index,
-            ingredient,
             durability: None,
             setter,
             phantom: PhantomData,
@@ -72,14 +68,13 @@ where
         let Self {
             runtime,
             id,
-            ingredient,
             durability,
             field_index,
             setter,
             phantom: _,
         } = self;
 
-        ingredient.set_field(runtime, id, field_index, durability, |tuple| {
+        IngredientImpl::<C>::set_field(runtime, id, field_index, durability, |tuple| {
             setter(tuple, value)
         })
     }

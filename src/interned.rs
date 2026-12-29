@@ -11,19 +11,18 @@ use std::ptr::NonNull;
 use crossbeam_utils::CachePadded;
 use intrusive_collections::{LinkedList, LinkedListLink, UnsafeRef, intrusive_adapter};
 use rustc_hash::FxBuildHasher;
-use smallvec::SmallVec;
 
 use crate::durability::{AtomicDurability, Durability};
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId};
 use crate::ingredient::Ingredient;
-use crate::plumbing::{self, Jar, ZalsaLocal};
+use crate::plumbing::{self, ZalsaLocal};
 use crate::revision::AtomicRevision;
 use crate::sync::{Arc, Mutex, max_parallelism};
 use crate::table::Slot;
 use crate::table::memo::{MemoTable, MemoTableTypes};
-use crate::zalsa::{IngredientIndex, JarKind, Zalsa};
+use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
 use crate::{DatabaseKeyIndex, Event, EventKind, Id, Revision};
 
@@ -36,14 +35,16 @@ const DEFAULT_REVISIONS: usize = 1;
 
 /// Trait that defines the key properties of an interned struct.
 ///
-/// Implemented by the `#[salsa::interned]` macro when applied to
-/// a struct.
+/// Implemented for `#[salsa::interned]` structs and for `#[salsa::tracked]`
+/// functions that intern their arguments.
 ///
 /// # Safety
 ///
 /// For every lifetime `'db`, `Fields<'db>` must be safe for Salsa to retain
 /// as `Fields<'static>` and later expose with the lifetime of a database
 /// borrow. Both types must have identical layouts and validity invariants.
+/// `ingredient` must return the ingredient registered for `Self` in the
+/// supplied storage. Its key map retains pointers into that storage's table.
 pub unsafe trait Configuration: Sized + 'static {
     const LOCATION: crate::ingredient::Location;
     const DEBUG_NAME: &'static str;
@@ -54,11 +55,17 @@ pub unsafe trait Configuration: Sized + 'static {
     // The minimum number of revisions that must pass before a stale value is garbage collected.
     const REVISIONS: NonZeroUsize = NonZeroUsize::new(DEFAULT_REVISIONS).unwrap();
 
+    /// Determines how the interner stores its active revisions.
+    type Revisions: RevisionQueueConfiguration;
+
     /// The fields of the struct being interned.
     type Fields<'db>: InternedData;
 
     /// The end user struct
     type Struct<'db>: Copy + FromId + AsId;
+
+    /// Look up the ingredient for this interned struct or tracked function's arguments.
+    fn ingredient(zalsa: &Zalsa) -> &IngredientImpl<Self>;
 
     /// Returns the size of any heap allocations in the output value, in bytes.
     fn heap_size(_value: &Self::Fields<'_>) -> Option<usize> {
@@ -68,29 +75,33 @@ pub unsafe trait Configuration: Sized + 'static {
     /// Serialize the fields using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn serialize<S>(value: &Self::Fields<'_>, serializer: S) -> Result<S::Ok, S::Error>
+    fn serialize<S>(_value: &Self::Fields<'_>, _serializer: S) -> Result<S::Ok, S::Error>
     where
-        S: plumbing::serde::Serializer;
+        S: plumbing::serde::Serializer,
+    {
+        panic!("attempted to serialize value not marked with `persist` attribute")
+    }
 
     /// Deserialize the fields using `serde`.
     ///
     /// Panics if the value is not persistable, i.e. `Configuration::PERSIST` is `false`.
-    fn deserialize<'de, D>(deserializer: D) -> Result<Self::Fields<'static>, D::Error>
+    fn deserialize<'de, D>(_deserializer: D) -> Result<Self::Fields<'static>, D::Error>
     where
-        D: plumbing::serde::Deserializer<'de>;
+        D: plumbing::serde::Deserializer<'de>,
+    {
+        panic!("attempted to deserialize value not marked with `persist` attribute")
+    }
 }
 
 pub trait InternedData: Sized + Eq + Hash + Clone + Sync + Send {}
 impl<T: Eq + Hash + Clone + Sync + Send> InternedData for T {}
 
-pub struct JarImpl<C: Configuration> {
-    phantom: PhantomData<C>,
-}
-
 /// The interned ingredient hashes values of type `C::Fields` to produce an `Id`.
 ///
 /// It used to store interned structs but also to store the ID fields of a tracked struct.
 /// Interned values are garbage collected and their memory reused based on an LRU heuristic.
+// Keep `shift` next to `shards` because `intern_id` reads both to select the shard.
+#[repr(C)]
 pub struct IngredientImpl<C: Configuration> {
     /// Index of this ingredient in the database (used to construct database-IDs, etc).
     ingredient_index: IngredientIndex,
@@ -105,9 +116,9 @@ pub struct IngredientImpl<C: Configuration> {
     shards: Box<[CachePadded<Mutex<IngredientShard>>]>,
 
     /// A queue of recent revisions in which values were interned.
-    revision_queue: RevisionQueue,
+    revision_queue: RevisionQueue<C::Revisions>,
 
-    memo_table_types: Arc<MemoTableTypes>,
+    memo_table_types: MemoTableTypes,
 
     _marker: PhantomData<fn() -> C>,
 }
@@ -174,8 +185,8 @@ where
 
     /// The minimum durability of all inputs consumed by the creator query.
     ///
-    /// Durability determines whether the value is added to the LRU list, but the LRU scan does
-    /// not read it. Keeping this byte outside `LruEntry` lets it occupy padding in the outer value;
+    /// Only low-durability values whose generation can still advance enter the LRU.
+    /// Keeping this byte outside `LruEntry` lets it occupy padding in the outer value;
     /// adding it to the already aligned entry would increase the entry's size.
     /// Writers hold the shard lock. Readers may observe non-reusable durability without the
     /// lock, so it must only be published after initializing the fields and memos and removing
@@ -213,12 +224,10 @@ impl LruEntry {
     /// Returns a pointer to `value.lru` with provenance derived from `value`.
     #[inline]
     fn ptr_from_value<C: Configuration>(value: &Value<C>) -> *const Self {
-        let value = std::ptr::from_ref(value).cast::<u8>();
-
-        // SAFETY: `lru` is a field within `value`, so adding its offset is in bounds. Starting from
-        // `value`, rather than `value.lru`, gives the result provenance that permits
-        // `value_from_ptr` to subtract the offset again.
-        unsafe { value.add(std::mem::offset_of!(Value<C>, lru)).cast() }
+        // Retain the enclosing value's provenance for `value_from_ptr`.
+        std::ptr::from_ref(value)
+            .wrapping_byte_add(std::mem::offset_of!(Value<C>, lru))
+            .cast()
     }
 
     /// Recovers a value from its LRU entry.
@@ -241,7 +250,7 @@ impl LruEntry {
     }
 }
 
-/// Returns `true` if a value slot with the given durability can be reused when interning.
+/// Returns `true` if the interner configuration and durability allow slot reuse.
 ///
 /// This intentionally remains generic so the compiler specializes the immortal and reusable
 /// configurations instead of branching on `REVISIONS` at runtime.
@@ -258,6 +267,11 @@ fn is_reusable<C: Configuration>(durability: Durability) -> bool {
     // the `last_interned_at` field before validating a given value to ensure that it is not
     // reused after read in the current revision.
     durability == Durability::LOW
+}
+
+/// A slot at its final generation stays in the key map but cannot be reused.
+fn should_link_in_lru<C: Configuration>(id: Id, durability: Durability) -> bool {
+    is_reusable::<C>(durability) && id.next_generation().is_some()
 }
 
 /// Record a dependency on this value if its slot can be reused.
@@ -329,39 +343,46 @@ where
     }
 }
 
-impl<C: Configuration> Default for JarImpl<C> {
-    fn default() -> Self {
-        Self {
-            phantom: PhantomData,
-        }
-    }
+/// Intern `key` using the ingredient and local state of the same database handle.
+#[inline]
+pub fn intern<'db, C: Configuration, Key>(zalsas: Zalsas<'db>, key: Key) -> C::Struct<'db>
+where
+    Key: Hash,
+    C::Fields<'db>: HashEqLike<Key>,
+    Key: Lookup<C::Fields<'db>>,
+{
+    FromId::from_id(intern_id::<C, _>(zalsas, key))
 }
 
-impl<C: Configuration> Jar for JarImpl<C> {
-    fn create_ingredients(
-        _zalsa: &mut Zalsa,
-        first_index: IngredientIndex,
-    ) -> Vec<Box<dyn Ingredient>> {
-        vec![Box::new(IngredientImpl::<C>::new(first_index)) as _]
-    }
-
-    fn id_struct_type_id() -> TypeId {
-        TypeId::of::<C::Struct<'static>>()
-    }
+/// Return the existing ID for `key` or allocate one in the same database.
+#[inline]
+pub fn intern_id<'db, C: Configuration, Key>(zalsas: Zalsas<'db>, key: Key) -> crate::Id
+where
+    Key: Hash,
+    C::Fields<'db>: HashEqLike<Key>,
+    Key: Lookup<C::Fields<'db>>,
+{
+    C::ingredient(zalsas.zalsa()).intern_id(zalsas, key)
 }
 
 impl<C> IngredientImpl<C>
 where
     C: Configuration,
 {
-    pub fn new(ingredient_index: IngredientIndex) -> Self {
+    pub const fn jar() -> Jar {
+        Jar::new::<Self>(JarKind::Struct, |zalsa, index| {
+            zalsa.register_ingredient(Box::new(Self::new(index)));
+        })
+    }
+
+    pub(crate) fn new(ingredient_index: IngredientIndex) -> Self {
         let shards = new_shards();
         let shift = usize::BITS - shards.len().trailing_zeros();
 
         Self {
             ingredient_index,
             hasher: FxBuildHasher,
-            memo_table_types: Arc::new(MemoTableTypes::default()),
+            memo_table_types: MemoTableTypes::default(),
             revision_queue: RevisionQueue::new(C::REVISIONS),
             shift,
             shards,
@@ -392,41 +413,14 @@ where
         unsafe { std::mem::transmute::<&'db C::Fields<'static>, &'db C::Fields<'db>>(data) }
     }
 
-    /// Intern data to a unique reference.
-    ///
-    /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> C::Struct<'db>
+    fn intern_id<'db, Key>(&'db self, zalsas: Zalsas<'db>, key: Key) -> crate::Id
     where
         Key: Hash,
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
-        FromId::from_id(self.intern_id(zalsa, zalsa_local, key))
-    }
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
 
-    /// Intern data to a unique reference.
-    ///
-    /// If `key` is already interned, returns the existing [`Id`] for the interned data.
-    pub fn intern_id<'db, Key>(
-        &'db self,
-        zalsa: &'db Zalsa,
-        zalsa_local: &'db ZalsaLocal,
-        key: Key,
-    ) -> crate::Id
-    where
-        Key: Hash,
-        // We'd want the following predicate, but this currently implies `'static` due to a rustc
-        // bug
-        // for<'db> C::Data<'db>: HashEqLike<Key>,
-        // so instead we go with this and transmute the lifetime in the `eq` closure
-        C::Fields<'db>: HashEqLike<Key>,
-        Key: Lookup<C::Fields<'db>>,
-    {
         // Record the current revision as active.
         let current_revision = zalsa.current_revision();
         if C::REVISIONS != IMMORTAL {
@@ -464,20 +458,17 @@ where
                     })
                 });
 
-                if is_reusable::<C>(durability) {
-                    // Move the value to the front of the LRU list.
-                    //
-                    // SAFETY: We hold the lock for the shard containing the value, and `value` is
-                    // a reusable value that was previously interned, so is in the list.
-                    unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
-
-                    // SAFETY: The value pointer is valid for the lifetime of the database
-                    // and never accessed mutably directly.
-                    unsafe {
+                if C::REVISIONS != IMMORTAL && value.lru.link.is_linked() {
+                    // SAFETY: The owning shard is locked and the entry is linked. Keep
+                    // the enclosing value's provenance when recovering the list pointer.
+                    let entry = unsafe {
                         shard
                             .lru
-                            .push_front(UnsafeRef::from_raw(LruEntry::ptr_from_value(value)))
-                    };
+                            .cursor_mut_from_ptr(LruEntry::ptr_from_value(value))
+                    }
+                    .remove()
+                    .expect("linked LRU entry");
+                    shard.lru.push_front(entry);
                 }
             }
 
@@ -499,9 +490,8 @@ where
                 durability = stamp.durability;
 
                 // Remove the value from the LRU before publishing a non-reusable durability.
-                if !is_reusable::<C>(durability) {
-                    // SAFETY: We hold the lock for the shard containing the value, and `value`
-                    // was previously reusable, so is in the list.
+                if !is_reusable::<C>(durability) && value.lru.link.is_linked() {
+                    // SAFETY: We hold the owning shard's lock and checked that the entry is linked.
                     unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
                 }
                 value.durability.store(durability);
@@ -517,9 +507,9 @@ where
             return id;
         }
 
-        // Fill up the table for the first few revisions without attempting garbage collection.
-        if !self.revision_queue.is_primed() {
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+        // Check IMMORTAL explicitly so the compiler can eliminate the slot reuse path.
+        if C::REVISIONS == IMMORTAL || !self.revision_queue.is_primed() {
+            return self.intern_id_cold(zalsas, key, shard, shard_index, hash);
         }
 
         // Otherwise, try to reuse a stale slot.
@@ -528,7 +518,7 @@ where
         let Some((slot, value)) = (unsafe { self.find_reusable_slot(current_revision, shard) })
         else {
             // If we could not find a stale slot, we are forced to allocate a new one.
-            return self.intern_id_cold(key, zalsa, zalsa_local, shard, shard_index, hash);
+            return self.intern_id_cold(zalsas, key, shard, shard_index, hash);
         };
 
         // Record the durability of the current query on the interned value.
@@ -568,10 +558,6 @@ where
         // inserted using this ingredient's type list.
         unsafe { self.clear_memos(zalsa, &mut *value.memos.get(), slot.old_id) };
 
-        // Remove the value from the LRU list.
-        // SAFETY: We hold the shard lock and `value` is currently in the LRU.
-        unsafe { shard.lru.cursor_mut_from_ptr(&value.lru).remove() };
-
         // Remove the previous value from the key map.
         //
         // The pointer stays the same when a slot is reused, but the fields and thus the hash can
@@ -584,6 +570,12 @@ where
             .unwrap_or_else(|_| panic!("interned value in LRU so must be in key_map"))
             .remove();
 
+        // If the old key's hash changed and the lookup above panics, a later cache hit
+        // still needs the value to be linked in the LRU.
+        // We selected the tail and have held the shard lock ever since.
+        let entry = shard.lru.pop_back().expect("stale slot must be in the LRU");
+        debug_assert!(std::ptr::eq(&*entry, &value.lru));
+
         // Replace the fields without dropping the previous value until the slot is consistent.
         //
         // SAFETY: `find_reusable_slot` guarantees that the value is reusable and stale, so no
@@ -595,16 +587,8 @@ where
 
         shard.key_map.insert_unique(hash, value_key, hasher);
 
-        if is_reusable::<C>(durability) {
-            // Move the value to the front of the LRU list.
-            //
-            // SAFETY: The value pointer is valid for the lifetime of the database
-            // and is never accessed mutably directly.
-            unsafe {
-                shard
-                    .lru
-                    .push_front(UnsafeRef::from_raw(LruEntry::ptr_from_value(value)))
-            };
+        if should_link_in_lru::<C>(slot.new_id, durability) {
+            shard.lru.push_front(entry);
         }
 
         // Either atomic can allow a reader to access the slot without locking. Publish only
@@ -625,15 +609,11 @@ where
         slot.new_id
     }
 
-    /// The cold path for interning a value, allocating a new slot.
-    ///
-    /// Returns `true` if the current thread interned the value.
-    #[allow(clippy::too_many_arguments)]
+    /// Allocate a new slot for `key` and return its ID.
     fn intern_id_cold<'db, Key>(
         &'db self,
+        zalsas: Zalsas<'db>,
         key: Key,
-        zalsa: &Zalsa,
-        zalsa_local: &ZalsaLocal,
         shard: &mut IngredientShard,
         shard_index: usize,
         hash: u64,
@@ -643,6 +623,7 @@ where
         C::Fields<'db>: HashEqLike<Key>,
         Key: Lookup<C::Fields<'db>>,
     {
+        let (zalsa, zalsa_local) = zalsas.into_tuple();
         let current_revision = zalsa.current_revision();
 
         // Record the durability of the current query on the interned value.
@@ -657,18 +638,20 @@ where
         // a slot so that a reentrant allocation cannot select the same slot.
         let fields = key.into_owned();
 
-        let (id, value) = zalsa_local.allocate(zalsa, self.ingredient_index, |id| Value::<C> {
-            shard: shard_index as u16,
+        let slot = ZalsaLocal::vacant_slot(zalsas, self.ingredient_index);
+        let value = Value::<C> {
+            shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
             lru: LruEntry {
                 link: LinkedListLink::new(),
-                id: UnsafeCell::new(id),
+                id: UnsafeCell::new(slot.id()),
                 last_interned_at: AtomicRevision::new(last_interned_at),
             },
             // SAFETY: We call `from_internal_data` to restore the correct lifetime before access.
             fields: UnsafeCell::new(unsafe { self.to_internal_data(fields) }),
             memos: UnsafeCell::new(MemoTable::default()),
             durability: AtomicDurability::new(durability),
-        });
+        };
+        let (id, value) = slot.insert(value);
 
         // Insert the newly allocated value.
         // SAFETY: We hold this ingredient's shard lock, and `value` is the live, stable value that
@@ -697,7 +680,7 @@ where
         id
     }
 
-    /// Inserts a newly interned value into the LRU list and key map.
+    /// Inserts a value into the key map and, if reusable, the LRU.
     ///
     /// # Safety
     ///
@@ -732,7 +715,9 @@ where
         }
 
         let durability = value.durability.load();
-        let reusable = is_reusable::<C>(durability);
+        // SAFETY: We hold the shard lock, which protects the ID.
+        let id = unsafe { *value.lru.id.get() };
+        let reusable = should_link_in_lru::<C>(id, durability);
         let value_key = ValueKey::new(value);
 
         // SAFETY: We hold the lock for the shard containing every value passed to `hasher`.
@@ -766,7 +751,7 @@ where
     unsafe fn find_reusable_slot(
         &self,
         current_revision: Revision,
-        shard: &mut IngredientShard,
+        shard: &IngredientShard,
     ) -> Option<(ReusableSlot, &Value<C>)> {
         /// Finds the least-recently-used stale slot whose generation can be incremented.
         ///
@@ -774,52 +759,30 @@ where
         ///
         /// The caller must hold `shard`'s lock, and every pointer in its LRU must refer to a live
         /// `LruEntry` belonging to the shard.
-        unsafe fn inner(
-            revision_queue: &RevisionQueue,
+        unsafe fn inner<R: RevisionQueueConfiguration>(
+            revision_queue: &RevisionQueue<R>,
             current_revision: Revision,
-            shard: &mut IngredientShard,
+            shard: &IngredientShard,
         ) -> Option<ReusableSlot> {
-            let mut cursor = shard.lru.back_mut();
+            let entry = shard.lru.back().clone_pointer()?;
+            let last_interned_at = entry.last_interned_at.load();
 
-            while let Some(entry) = cursor.as_cursor().clone_pointer() {
-                let entry = UnsafeRef::into_raw(entry);
-
-                // SAFETY: The caller guarantees that `entry` points to a live value in this shard.
-                let entry_ref = unsafe { &*entry };
-                let last_interned_at = entry_ref.last_interned_at.load();
-
-                // The value must not have been read in the current revision to be collected
-                // soundly, but we also do not want to collect values that have been read recently.
-                //
-                // Note that the list is sorted by LRU, so if the tail of the list is not stale, we
-                // will not find any stale slots.
-                if !revision_queue.is_stale(last_interned_at) {
-                    return None;
-                }
-
-                // We should never reuse a value that was accessed in the current revision.
-                assert!(last_interned_at < current_revision);
-
-                // SAFETY: We hold the shard lock, which protects the ID.
-                let old_id = unsafe { *entry_ref.id.get() };
-
-                // Increment the generation of the ID, as if we allocated a new slot.
-                //
-                // If the ID is at its maximum generation, we are forced to leak the slot.
-                if let Some(new_id) = old_id.next_generation() {
-                    return Some(ReusableSlot {
-                        entry,
-                        old_id,
-                        new_id,
-                    });
-                }
-
-                // This slot can never be reused. Remove it and retry with the previous element.
-                cursor.remove().unwrap();
-                cursor = shard.lru.back_mut();
+            // Only reuse the tail once it falls outside the retention window.
+            if !revision_queue.is_stale(last_interned_at) {
+                return None;
             }
 
-            None
+            // We should never reuse a value that was accessed in the current revision.
+            assert!(last_interned_at < current_revision);
+
+            // SAFETY: We hold the shard lock, which protects the ID.
+            let old_id = unsafe { *entry.id.get() };
+            let new_id = old_id.next_generation().expect("exhausted slot in LRU");
+            Some(ReusableSlot {
+                entry: UnsafeRef::into_raw(entry),
+                old_id,
+                new_id,
+            })
         }
 
         // SAFETY: Guaranteed by the caller.
@@ -916,7 +879,7 @@ where
 
     /// Returns the database key index for an interned value with the given id.
     #[inline]
-    pub fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
+    fn database_key_index(&self, id: Id) -> DatabaseKeyIndex {
         DatabaseKeyIndex::new(self.ingredient_index, id)
     }
 
@@ -964,6 +927,16 @@ where
 
     /// Returns all data corresponding to the interned struct.
     pub fn entries<'db>(&'db self, zalsa: &'db Zalsa) -> impl Iterator<Item = StructEntry<'db, C>> {
+        // The shard locks must protect this table's slots. Check the local
+        // index directly, since another database can have a different layout.
+        let local = zalsa
+            .lookup_ingredient(self.ingredient_index)
+            .assert_type::<Self>();
+        assert!(
+            std::ptr::eq(self, local),
+            "interner belongs to a different database"
+        );
+
         // SAFETY: `should_lock` is `true`
         unsafe { self.entries_inner(true, zalsa) }
     }
@@ -1017,8 +990,18 @@ where
 /// Keeping this helper non-generic avoids monomorphizing the iterator machinery for every interned
 /// struct configuration.
 fn new_shards() -> Box<[CachePadded<Mutex<IngredientShard>>]> {
-    let shard_count = (max_parallelism() * 4).next_power_of_two();
+    let shard_count = shard_count(max_parallelism());
     (0..shard_count).map(|_| Default::default()).collect()
+}
+
+fn shard_count(parallelism: usize) -> usize {
+    // Readers use `Value::shard` to acquire the same lock as the writer.
+    // Every zero-based shard index must fit in a u16.
+    const MAX_SHARDS: usize = 1 << u16::BITS;
+    parallelism
+        .saturating_mul(4)
+        .min(MAX_SHARDS)
+        .next_power_of_two()
 }
 
 /// A stable pointer to an interned value allocated in the database table.
@@ -1173,16 +1156,20 @@ where
         C::DEBUG_NAME
     }
 
+    fn id_struct_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<C::Struct<'static>>())
+    }
+
     fn jar_kind(&self) -> JarKind {
         JarKind::Struct
     }
 
-    fn memo_table_types(&self) -> &Arc<MemoTableTypes> {
+    fn memo_table_types(&self) -> &MemoTableTypes {
         &self.memo_table_types
     }
 
-    fn memo_table_types_mut(&mut self) -> &mut Arc<MemoTableTypes> {
-        &mut self.memo_table_types
+    fn initialize_memo_types(&mut self, types: MemoTableTypes) {
+        self.memo_table_types.initialize(types);
     }
 
     /// Returns memory usage information about any interned values.
@@ -1224,13 +1211,13 @@ where
     }
 
     #[cfg(feature = "persistence")]
-    fn deserialize(
+    unsafe fn deserialize(
         &mut self,
-        zalsa: &mut Zalsa,
+        table: &mut crate::table::Table,
         deserializer: &mut dyn erased_serde::Deserializer,
     ) -> Result<(), erased_serde::Error> {
         let deserialize = persistence::DeserializeIngredient {
-            zalsa,
+            table,
             ingredient: self,
         };
 
@@ -1248,6 +1235,10 @@ where
             .finish()
     }
 }
+
+// SAFETY: All parts of an interned slot that can change under shared access
+// use interior mutability. Borrowing the slot does not borrow its fields or memos.
+unsafe impl<C: Configuration> crate::table::SharedSlot for Value<C> {}
 
 // SAFETY: `Value<C>` is our private type branded over the unique configuration `C`.
 unsafe impl<C> Slot for Value<C>
@@ -1270,11 +1261,6 @@ where
         // SAFETY: The caller provides an initialized slot and prevents reuse.
         unsafe { (*this).memos.get() }
     }
-
-    #[inline(always)]
-    fn memos_mut(&mut self) -> &mut crate::table::memo::MemoTable {
-        self.memos.get_mut()
-    }
 }
 
 impl<C> Value<C>
@@ -1287,56 +1273,118 @@ where
         // Either acquire load independently establishes that initialization and memo cleanup
         // finished: a current revision prevents reuse until the next revision, and a
         // non-reusable durability prevents reuse permanently. No atomic snapshot is needed.
-        assert!(
-            C::REVISIONS == IMMORTAL
-                || self.lru.last_interned_at.load() >= current_revision
-                || !is_reusable::<C>(self.durability.load()),
-            "Data for reusable `{}` was not interned in the latest revision for its durability.",
-            C::DEBUG_NAME,
-        );
+        if C::REVISIONS != IMMORTAL
+            && self.lru.last_interned_at.load() < current_revision
+            && is_reusable::<C>(self.durability.load())
+        {
+            panic_unvalidated(C::DEBUG_NAME);
+        }
     }
 }
+
+#[cold]
+#[track_caller]
+fn panic_unvalidated(name: &'static str) -> ! {
+    panic!(
+        "Data for reusable `{name}` was not interned in the latest revision for its durability."
+    );
+}
+
+/// The interner macro supplies a fixed array length and chooses whether to box it.
+/// This lets the compiler resolve both ends of the queue without a runtime length check.
+pub struct RevisionArray<const LEN: usize, const BOXED: bool>;
+
+/// Defines how a revision queue stores and accesses its active revisions.
+pub trait RevisionQueueConfiguration {
+    type Storage: Send + Sync;
+    fn new_revisions() -> Self::Storage;
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision];
+}
+
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, false> {
+    type Storage = [AtomicRevision; N];
+
+    fn new_revisions() -> Self::Storage {
+        std::array::from_fn(|_| AtomicRevision::start())
+    }
+
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision] {
+        storage
+    }
+}
+
+impl<const N: usize> RevisionQueueConfiguration for RevisionArray<N, true> {
+    type Storage = Box<[AtomicRevision; N]>;
+
+    fn new_revisions() -> Self::Storage {
+        // Collect on the heap to avoid constructing a potentially large array on the stack.
+        // Converting the boxed slice to a boxed array reuses the allocation.
+        (0..N)
+            .map(|_| AtomicRevision::start())
+            .collect::<Box<[_]>>()
+            .try_into()
+            .expect("collected exactly N revisions")
+    }
+
+    fn as_slice(storage: &Self::Storage) -> &[AtomicRevision] {
+        storage.as_slice()
+    }
+}
+
+pub const fn history_len(revisions: NonZeroUsize) -> usize {
+    if revisions.get() == IMMORTAL.get() {
+        0
+    } else {
+        revisions.get()
+    }
+}
+
+// Limit the inline history to 64 bytes on 64-bit targets.
+pub const fn needs_box(revisions: NonZeroUsize) -> bool {
+    history_len(revisions) > 8
+}
+
+pub type DefaultRevisions = RevisionArray<DEFAULT_REVISIONS, false>;
 
 /// Keep track of revisions in which interned values were read, to determine staleness.
 ///
 /// An interned value is considered stale if it has not been read in the past `REVS`
 /// revisions. However, we only consider revisions in which interned values were actually
 /// read, as revisions may be created in bursts.
-struct RevisionQueue {
+struct RevisionQueue<R: RevisionQueueConfiguration> {
     lock: Mutex<()>,
-    /// Recent revisions, stored inline for the default configuration.
-    revisions: SmallVec<[AtomicRevision; DEFAULT_REVISIONS]>,
+    revisions: R::Storage,
 }
 
 // `#[salsa::interned(revisions = usize::MAX)]` disables garbage collection.
 const IMMORTAL: NonZeroUsize = NonZeroUsize::MAX;
 
-impl RevisionQueue {
+impl<R: RevisionQueueConfiguration> RevisionQueue<R> {
     fn new(capacity: NonZeroUsize) -> Self {
-        let revisions = if capacity == IMMORTAL {
-            SmallVec::new()
-        } else {
-            (0..capacity.get())
-                .map(|_| AtomicRevision::start())
-                .collect()
-        };
-
-        Self {
+        let queue = Self {
             lock: Mutex::new(()),
-            revisions,
-        }
+            revisions: R::new_revisions(),
+        };
+        assert_eq!(queue.revisions().len(), history_len(capacity));
+        queue
+    }
+
+    #[inline]
+    fn revisions(&self) -> &[AtomicRevision] {
+        R::as_slice(&self.revisions)
     }
 
     /// Record the given revision as active.
     #[inline]
     fn record(&self, revision: Revision) {
+        let revisions = self.revisions();
         debug_assert!(
-            !self.revisions.is_empty(),
+            !revisions.is_empty(),
             "cannot record revisions when interned garbage collection is disabled"
         );
 
         // Fast-path: We already recorded this revision.
-        if self.revisions[0].load() >= revision {
+        if revisions[0].load() >= revision {
             return;
         }
 
@@ -1346,26 +1394,27 @@ impl RevisionQueue {
     #[cold]
     fn record_cold(&self, revision: Revision) {
         let _lock = self.lock.lock();
+        let revisions = self.revisions();
 
         // Another thread may have recorded this revision while we waited for the lock.
-        if self.revisions[0].load() >= revision {
+        if revisions[0].load() >= revision {
             return;
         }
 
         // Otherwise, update the queue, maintaining sorted order.
         //
         // Note that this should only happen once per revision.
-        for i in (1..self.revisions.len()).rev() {
-            self.revisions[i].store(self.revisions[i - 1].load());
+        for i in (1..revisions.len()).rev() {
+            revisions[i].store(revisions[i - 1].load());
         }
 
-        self.revisions[0].store(revision);
+        revisions[0].store(revision);
     }
 
     /// Returns `true` if the given revision is old enough to be considered stale.
     #[inline]
     fn is_stale(&self, revision: Revision) -> bool {
-        let Some(oldest) = self.revisions.last() else {
+        let Some(oldest) = self.revisions().last() else {
             return false;
         };
         let oldest = oldest.load();
@@ -1382,7 +1431,7 @@ impl RevisionQueue {
     /// i.e. enough data has been recorded to start garbage collection.
     #[inline]
     fn is_primed(&self) -> bool {
-        self.revisions
+        self.revisions()
             .last()
             .is_some_and(|oldest| oldest.load() > Revision::start())
     }
@@ -1665,6 +1714,7 @@ mod persistence {
 
     use super::{AtomicDurability, AtomicRevision, Configuration, IngredientImpl, LruEntry, Value};
     use crate::plumbing::Ingredient;
+    use crate::table::Table;
     use crate::table::memo::MemoTable;
     use crate::zalsa::Zalsa;
     use crate::{Durability, Id, Revision};
@@ -1760,7 +1810,7 @@ mod persistence {
     where
         C: Configuration,
     {
-        pub zalsa: &'db mut Zalsa,
+        pub table: &'db mut Table,
         pub ingredient: &'db mut IngredientImpl<C>,
     }
 
@@ -1792,7 +1842,7 @@ mod persistence {
         where
             M: de::MapAccess<'de>,
         {
-            let DeserializeIngredient { zalsa, ingredient } = self;
+            let DeserializeIngredient { table, ingredient } = self;
 
             while let Some((id, value)) = access.next_entry::<u64, DeserializeValue<C>>()? {
                 let id = Id::from_bits(id);
@@ -1806,7 +1856,7 @@ mod persistence {
                 let shard = unsafe { &mut *ingredient.shards.get_unchecked(shard_index).lock() };
 
                 let value = Value::<C> {
-                    shard: shard_index as u16,
+                    shard: u16::try_from(shard_index).expect("shard index must fit in u16"),
                     lru: LruEntry {
                         link: LinkedListLink::new(),
                         id: UnsafeCell::new(id),
@@ -1818,7 +1868,7 @@ mod persistence {
                 };
 
                 // Force initialize the relevant page.
-                zalsa.table_mut().force_page::<Value<C>>(
+                table.force_page::<Value<C>>(
                     page_idx,
                     ingredient.ingredient_index(),
                     ingredient.memo_table_types(),
@@ -1826,13 +1876,14 @@ mod persistence {
 
                 // Initialize the slot.
                 //
-                // SAFETY: We have a mutable reference to the database.
+                // SAFETY: We have exclusive access to the table and insert
+                // immediately after selecting the slot.
                 let (allocated_id, value) = unsafe {
-                    zalsa
-                        .table()
+                    table
                         .page(page_idx)
-                        .allocate(page_idx, |_| value)
-                        .unwrap_or_else(|_| panic!("serialized an invalid `Id`: {id:?}"))
+                        .next_slot(page_idx)
+                        .unwrap_or_else(|| panic!("serialized an invalid `Id`: {id:?}"))
+                        .insert(value)
                 };
 
                 assert_eq!(
@@ -1882,8 +1933,7 @@ mod persistence {
 mod _static_assertions {
     use std::mem;
 
-    use super::LruEntry;
-    use super::{Configuration, Value};
+    use super::{Configuration, DefaultRevisions, IngredientImpl, LruEntry, Value, Zalsa};
     use crate::{Id, plumbing};
 
     const _: [(); mem::size_of::<LruEntry>()] = [(); mem::size_of::<[usize; 4]>()];
@@ -1899,8 +1949,13 @@ mod _static_assertions {
         const DEBUG_NAME: &'static str = "";
         const PERSIST: bool = false;
 
+        type Revisions = DefaultRevisions;
         type Fields<'db> = [u8; 1];
         type Struct<'db> = Id;
+
+        fn ingredient(_: &Zalsa) -> &IngredientImpl<Self> {
+            unreachable!("layout checks never intern values")
+        }
 
         fn serialize<S>(_: &Self::Fields<'_>, _: S) -> Result<S::Ok, S::Error>
         where
@@ -1922,39 +1977,106 @@ mod _static_assertions {
 mod tests {
     use super::*;
 
-    struct TestConfiguration;
+    #[test]
+    fn shard_indices_fit_in_u16() {
+        assert_eq!(shard_count(3), 16);
+        assert_eq!(shard_count(16_384), 65_536);
+        assert_eq!(shard_count(16_385), 65_536);
+        assert_eq!(shard_count(usize::MAX), 65_536);
+    }
 
-    // SAFETY: The fields are `()` for every database lifetime.
-    unsafe impl Configuration for TestConfiguration {
-        const LOCATION: crate::ingredient::Location = crate::ingredient::Location {
-            file: file!(),
-            line: line!(),
+    fn queue<const N: usize, const BOXED: bool>() -> RevisionQueue<RevisionArray<N, BOXED>>
+    where
+        RevisionArray<N, BOXED>: RevisionQueueConfiguration,
+    {
+        let capacity = NonZeroUsize::new(N).unwrap();
+        assert_eq!(needs_box(capacity), BOXED);
+        RevisionQueue::new(capacity)
+    }
+
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn final_generation_stays_in_key_map_but_out_of_lru() {
+        use crate::storage::HasStorage;
+        use crate::zalsa::{HasJar, ZalsaDatabase};
+
+        struct Name;
+
+        // SAFETY: The fields are an owned u32 for every database lifetime.
+        // `names` looks up the interner in the supplied storage.
+        unsafe impl Configuration for Name {
+            const LOCATION: crate::ingredient::Location = crate::ingredient::Location {
+                file: file!(),
+                line: line!(),
+            };
+            const DEBUG_NAME: &'static str = "Name";
+            const PERSIST: bool = false;
+            const REVISIONS: NonZeroUsize = NonZeroUsize::MIN;
+
+            type Revisions = RevisionArray<1, false>;
+            type Fields<'db> = u32;
+            type Struct<'db> = Id;
+
+            fn ingredient(db: &Zalsa) -> &IngredientImpl<Self> {
+                names(db)
+            }
+        }
+
+        impl HasJar for Name {
+            const JAR: Jar = IngredientImpl::<Self>::jar();
+        }
+
+        // Keep the same ingredient layout as the other unit tests.
+        crate::zalsa::register_jar! { Name::JAR }
+
+        fn names(db: &Zalsa) -> &IngredientImpl<Name> {
+            db.lookup_ingredient(db.lookup_jar_by_type::<Name>())
+                .assert_type()
+        }
+
+        let mut db = crate::DatabaseImpl::new();
+        *db.storage_mut() = crate::Storage::builder().ingredient::<Name>().build();
+        let query = DatabaseKeyIndex::new(names(db.zalsa()).ingredient_index(), Id::from_bits(1));
+        let intern = |db: &crate::DatabaseImpl, key: u32, durability: Durability| {
+            let zalsas = db.zalsas();
+            let (zalsa, local) = zalsas.into_tuple();
+            let _frame = local.push_query(query);
+            if durability == Durability::LOW {
+                local.report_untracked_read(zalsa.current_revision());
+            }
+            super::intern_id::<Name, _>(zalsas, key)
         };
-        const DEBUG_NAME: &'static str = "TestConfiguration";
-        const PERSIST: bool = false;
-        const REVISIONS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 
-        type Fields<'db> = ();
-        type Struct<'db> = Id;
+        // Choose two keys in the same shard so they can reuse a slot.
+        let shard = |key: u32| names(db.zalsa()).shard(FxBuildHasher.hash_one(key));
+        let shard_index = shard(0);
+        let other = (1..).find(|&key| shard(key) == shard_index).unwrap();
 
-        fn serialize<S>(_value: &Self::Fields<'_>, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: plumbing::serde::Serializer,
+        // Start one reuse short of exhaustion.
+        let first = intern(&db, 0, Durability::LOW);
         {
-            unimplemented!()
+            let _guard = names(db.zalsa()).shards[shard_index].lock();
+            let value = db.zalsa().table().get::<Value<Name>>(first);
+            // SAFETY: We hold the shard lock, and no other query has used the slot.
+            unsafe { *value.lru.id.get() = first.with_generation(u32::MAX - 1) };
         }
 
-        fn deserialize<'de, D>(_deserializer: D) -> Result<Self::Fields<'static>, D::Error>
-        where
-            D: plumbing::serde::Deserializer<'de>,
-        {
-            unimplemented!()
-        }
+        db.zalsa_mut().into_inner().new_revision();
+        let last = intern(&db, other, Durability::LOW);
+        assert_eq!(last, first.with_generation(u32::MAX));
+        assert!(names(db.zalsa()).shards[shard_index].lock().lru.is_empty());
+
+        db.zalsa_mut().into_inner().new_revision();
+        assert_ne!(intern(&db, 0, Durability::LOW).index(), first.index());
+        assert_eq!(intern(&db, other, Durability::LOW), last);
+
+        // A higher-durability hit in the same revision must not unlink the slot either.
+        assert_eq!(intern(&db, other, Durability::MAX), last);
     }
 
     #[test]
     fn revision_queue_records_each_revision_once() {
-        let queue = RevisionQueue::new(TestConfiguration::REVISIONS);
+        let queue = queue::<2, false>();
         let revision = Revision::start().next();
 
         // Simulate two threads that both passed the fast-path check before taking the lock.
@@ -1963,5 +2085,35 @@ mod tests {
 
         assert_eq!(queue.revisions[0].load(), revision);
         assert_eq!(queue.revisions[1].load(), Revision::start());
+    }
+
+    #[test]
+    fn only_active_revisions_advance_the_cutoff() {
+        fn check<const N: usize, const BOXED: bool>()
+        where
+            RevisionArray<N, BOXED>: RevisionQueueConfiguration,
+        {
+            let queue = queue::<N, BOXED>();
+            assert!(!queue.is_primed());
+            for i in 1..=N * 2 {
+                let revision = Revision::from(i * 5);
+                queue.record(revision);
+                queue.record(revision);
+
+                assert_eq!(queue.is_primed(), i >= N);
+                if i < N {
+                    assert!(!queue.is_stale(Revision::start()));
+                } else {
+                    let cutoff = (i + 1 - N) * 5;
+                    assert!(queue.is_stale(Revision::from(cutoff - 1)));
+                    assert!(!queue.is_stale(Revision::from(cutoff)));
+                }
+            }
+        }
+
+        check::<1, false>();
+        check::<3, false>();
+        check::<8, false>();
+        check::<9, true>();
     }
 }

@@ -64,3 +64,27 @@ error: cannot find attribute `tracked` in this scope
    |
 33 |     #[tracked]
    |       ^^^^^^^
+
+error[E0080]: evaluation panicked: `revisions` must be greater than zero
+  --> tests/compile-fail/interned_struct_incompatibles.rs:37:1
+   |
+37 | #[salsa::interned(revisions = 0)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ evaluation of `_::<impl salsa::plumbing::interned::Configuration for InternedWithZeroRevisions<'static>>::REVISIONS` failed here
+   |
+   = note: this error originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `salsa::interned` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: erroneous constant encountered
+  --> tests/compile-fail/interned_struct_incompatibles.rs:37:1
+   |
+37 | #[salsa::interned(revisions = 0)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this note originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `salsa::interned` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+note: erroneous constant encountered
+  --> tests/compile-fail/interned_struct_incompatibles.rs:37:1
+   |
+37 | #[salsa::interned(revisions = 0)]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: this note originates in the macro `salsa::plumbing::setup_interned_struct` which comes from the expansion of the attribute macro `salsa::interned` (in Nightly builds, run with -Z macro-backtrace for more info)

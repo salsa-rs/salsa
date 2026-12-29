@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::ptr::NonNull;
 
-use crate::{Database, zalsa::Zalsa, zalsa_local::ZalsaLocal};
+use crate::Database;
+use crate::zalsa::{Zalsa, Zalsas};
+use crate::zalsa_local::ZalsaLocal;
 
 #[cfg(feature = "shuttle")]
 crate::sync::thread_local! {
@@ -144,15 +146,62 @@ where
     op()
 }
 
-/// Attach a tracked function using the storage references needed by the query.
+/// A database view and the storage borrowed from the same handle.
+pub struct QueryDb<'db, Db: ?Sized> {
+    view: &'db Db,
+    zalsas: Zalsas<'db>,
+}
+
+impl<'db, Db: ?Sized + Database> QueryDb<'db, Db> {
+    /// Borrow the view and storage without changing the thread's current attachment.
+    #[inline]
+    pub(crate) fn new(view: &'db Db) -> Self {
+        Self {
+            view,
+            zalsas: view.zalsas(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn view(&self) -> &'db Db {
+        self.view
+    }
+
+    #[inline]
+    pub(crate) fn zalsa(&self) -> &'db Zalsa {
+        self.zalsas.zalsa()
+    }
+
+    #[inline]
+    pub fn zalsas(&self) -> Zalsas<'db> {
+        self.zalsas
+    }
+
+    /// Upcast the view for code shared across query types.
+    #[inline]
+    pub(crate) fn as_dyn_database(&self) -> QueryDb<'db, dyn Database> {
+        QueryDb {
+            view: self.view.as_dyn_database(),
+            zalsas: self.zalsas,
+        }
+    }
+
+    // Implementing Clone would let callers return a QueryDb from attach_query.
+    #[inline]
+    pub(crate) fn copy(&self) -> Self {
+        Self { ..*self }
+    }
+}
+
+/// Run a tracked call with the database attached to this thread.
 #[inline]
 pub fn attach_query<'db, R, Db: ?Sized + Database>(
     db: &'db Db,
-    op: impl FnOnce(&'db Zalsa, &'db ZalsaLocal) -> R,
+    op: impl FnOnce(&QueryDb<'db, Db>) -> R,
 ) -> R {
-    let (zalsa, local) = db.zalsas();
-    let _guard = ATTACHED.with(|a| a.attach(db, local));
-    op(zalsa, local)
+    let query_db = QueryDb::new(db);
+    let _guard = ATTACHED.with(|a| a.attach(db, query_db.zalsas().local()));
+    op(&query_db)
 }
 
 /// Attach the database to the current thread and execute `op`.
