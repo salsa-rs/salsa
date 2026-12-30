@@ -386,12 +386,8 @@ impl<C: Configuration> IngredientImpl<C> {
         &'db self,
         zalsa: &'db Zalsa,
         id: Id,
-        mut memo: memo::Memo<C>,
+        memo: memo::Memo<C>,
     ) -> &'db memo::Memo<C> {
-        if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
-            tracked_struct_ids.shrink_to_fit();
-        }
-
         // The table and the queue that keeps displaced memos alive must belong
         // to the same database. Only Salsa can implement the lookup.
         let (table, index) = self.memo_slot_lookup.lookup(zalsa, id);

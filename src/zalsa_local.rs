@@ -782,14 +782,6 @@ impl QueryRevisions {
             .map(|extra| &*extra.tracked_struct_ids)
             .unwrap_or_default()
     }
-
-    /// Returns a mutable reference to the `IdentityMap` for this query, or `None` if the map is empty.
-    pub fn tracked_struct_ids_mut(&mut self) -> Option<&mut ThinVec<(Identity, Id)>> {
-        self.origin_and_extra
-            .extra_mut()
-            .map(|extra| &mut extra.tracked_struct_ids)
-            .filter(|tracked_struct_ids| !tracked_struct_ids.is_empty())
-    }
 }
 
 /// Tracks the way that a memoized value for a query was created.
