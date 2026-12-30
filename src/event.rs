@@ -86,15 +86,6 @@ pub enum EventKind {
         key: DatabaseKeyIndex,
     },
 
-    /// Discarded accumulated data from a given fn
-    DidDiscardAccumulated {
-        /// The key of the fn that accumulated results
-        executor_key: DatabaseKeyIndex,
-
-        /// Accumulator that was accumulated into
-        accumulator: DatabaseKeyIndex,
-    },
-
     /// Indicates that a value was newly interned.
     DidInternValue {
         // The key of the interned value.
