@@ -16,10 +16,9 @@
 //!
 //! Specifically, the maybe_changed_after flow.
 
-use crate::sync;
-use crate::sync::thread;
-
 use salsa::{DatabaseImpl, Setter as _};
+
+use crate::sync::{self, thread};
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Clone, Copy)]
 struct CycleValue(u32);
@@ -66,55 +65,33 @@ fn initial(
 
 #[test_log::test]
 fn the_test() {
-    crate::sync::check(move || {
-        // This is a bit silly but it works around https://github.com/awslabs/shuttle/issues/192
-        static INITIALIZE: sync::Mutex<Option<(salsa::DatabaseImpl, Input)>> =
-            sync::Mutex::new(None);
+    sync::check(|| {
+        // Let the first worker choose the entry point into the cycle in each execution.
+        let shared = sync::Mutex::new(None);
+        let run = |query: fn(&dyn salsa::Database, Input) -> CycleValue| {
+            let (db, input) = shared
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| {
+                    let mut db = DatabaseImpl::default();
+                    let input = Input::new(&db, 1);
+                    query(&db, input);
+                    input.set_value(&mut db).to(2);
+                    (db, input)
+                })
+                .clone();
 
-        fn get_db(f: impl FnOnce(&salsa::DatabaseImpl, Input)) -> (salsa::DatabaseImpl, Input) {
-            let mut shared = INITIALIZE.lock().unwrap();
+            query(&db, input)
+        };
 
-            if let Some((db, input)) = shared.as_ref() {
-                return (db.clone(), *input);
-            }
+        thread::scope(|scope| {
+            let t1 = scope.spawn(|| run(query_a));
+            let t2 = scope.spawn(|| run(query_b));
+            let t3 = scope.spawn(|| run(query_c));
 
-            let mut db = DatabaseImpl::default();
-
-            let input = Input::new(&db, 1);
-
-            f(&db, input);
-
-            input.set_value(&mut db).to(2);
-
-            *shared = Some((db.clone(), input));
-
-            (db, input)
-        }
-
-        let t1 = thread::spawn(|| {
-            let (db, input) = get_db(|db, input| {
-                query_a(db, input);
-            });
-
-            query_a(&db, input)
+            assert_eq!(t1.join().unwrap(), MAX);
+            assert_eq!(t2.join().unwrap(), MAX);
+            assert_eq!(t3.join().unwrap(), MAX);
         });
-        let t2 = thread::spawn(|| {
-            let (db, input) = get_db(|db, input| {
-                query_b(db, input);
-            });
-            query_b(&db, input)
-        });
-        let t3 = thread::spawn(|| {
-            let (db, input) = get_db(|db, input| {
-                query_c(db, input);
-            });
-            query_c(&db, input)
-        });
-
-        let r_t1 = t1.join().unwrap();
-        let r_t2 = t2.join().unwrap();
-        let r_t3 = t3.join().unwrap();
-
-        assert_eq!((r_t1, r_t2, r_t3), (MAX, MAX, MAX));
     });
 }

@@ -10,7 +10,7 @@ use accumulated::{Accumulated, AnyAccumulated};
 use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::ingredient::Ingredient;
-use crate::ingredient_cache::IngredientCache;
+use crate::ingredient_cache::StaticIngredientCache;
 use crate::table::memo::MemoTableTypes;
 use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
@@ -56,7 +56,7 @@ impl<A: Accumulator> IngredientImpl<A> {
         }
     }
 
-    pub fn push(zalsas: Zalsas<'_>, cache: &IngredientCache<Self>, value: A) {
+    pub fn push(zalsas: Zalsas<'_>, cache: &'static StaticIngredientCache<Self>, value: A) {
         let ingredient = cache.get(zalsas.zalsa());
         if let Err(()) = zalsas.local().accumulate(ingredient.index, value) {
             panic!("cannot accumulate values outside of an active tracked function");

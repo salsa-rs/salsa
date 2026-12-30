@@ -12,7 +12,7 @@ use crate::function::VerifyResult;
 use crate::hash::{FxHashSet, FxIndexSet};
 use crate::id::{AsId, FromId, FromIdWithDb};
 use crate::ingredient::Ingredient;
-use crate::ingredient_cache::IngredientCache;
+use crate::ingredient_cache::StaticIngredientCache;
 use crate::input::singleton::{Singleton, SingletonChoice};
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing;
@@ -65,7 +65,7 @@ pub trait Configuration: Any {
 
     /// Returns the shared cache for this input type's ingredient index.
     /// Each lookup resolves the ingredient in the supplied database.
-    fn cache() -> &'static IngredientCache<IngredientImpl<Self>>
+    fn cache() -> &'static StaticIngredientCache<IngredientImpl<Self>>
     where
         Self: Sized;
 
