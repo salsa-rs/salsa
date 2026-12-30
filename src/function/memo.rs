@@ -483,7 +483,7 @@ mod persistence {
 mod _memory_usage {
     use crate::cycle::CycleRecoveryStrategy;
     use crate::ingredient::Location;
-    use crate::plumbing::{self, IngredientIndices, MultiIngredientLookup, SalsaStructInDb};
+    use crate::plumbing::{IngredientIndices, MultiIngredientLookup, SalsaStructInDb};
     use crate::zalsa::Zalsa;
     use crate::{Database, Id};
 
@@ -552,39 +552,6 @@ mod _memory_usage {
         }
 
         fn execute<'db>(_: &'db Self::DbView, _: Self::Input<'db>) -> Self::Output<'db> {
-            unimplemented!()
-        }
-
-        fn cycle_initial<'db>(
-            _: &'db Self::DbView,
-            _: Id,
-            _: Option<&Self::Output<'db>>,
-            _: Self::Input<'db>,
-        ) -> Self::Output<'db> {
-            unimplemented!()
-        }
-
-        fn recover_from_cycle<'db>(
-            _: &'db Self::DbView,
-            _: &crate::Cycle,
-            _: &Self::Output<'db>,
-            value: Self::Output<'db>,
-            _: Self::Input<'db>,
-        ) -> Self::Output<'db> {
-            value
-        }
-
-        fn serialize<S>(_: &Self::Output<'_>, _: S) -> Result<S::Ok, S::Error>
-        where
-            S: plumbing::serde::Serializer,
-        {
-            unimplemented!()
-        }
-
-        fn deserialize<'de, D>(_: D) -> Result<Self::Output<'static>, D::Error>
-        where
-            D: plumbing::serde::Deserializer<'de>,
-        {
             unimplemented!()
         }
     }

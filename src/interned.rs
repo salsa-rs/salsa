@@ -1915,7 +1915,7 @@ mod _static_assertions {
     use std::mem;
 
     use super::{Configuration, DefaultRevisions, IngredientImpl, LruEntry, Value, Zalsa};
-    use crate::{Id, plumbing};
+    use crate::Id;
 
     const _: [(); mem::size_of::<LruEntry>()] = [(); mem::size_of::<[usize; 4]>()];
 
@@ -1936,20 +1936,6 @@ mod _static_assertions {
 
         fn ingredient(_: &Zalsa) -> &IngredientImpl<Self> {
             unreachable!("layout checks never intern values")
-        }
-
-        fn serialize<S>(_: &Self::Fields<'_>, _: S) -> Result<S::Ok, S::Error>
-        where
-            S: plumbing::serde::Serializer,
-        {
-            unimplemented!()
-        }
-
-        fn deserialize<'de, D>(_: D) -> Result<Self::Fields<'static>, D::Error>
-        where
-            D: plumbing::serde::Deserializer<'de>,
-        {
-            unimplemented!()
         }
     }
 }
