@@ -4,7 +4,6 @@ use crate::active_query::CompletedQuery;
 use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::function::memo::{Memo, MemoHeader};
-use crate::function::sync::ReleaseMode;
 use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
@@ -39,6 +38,7 @@ where
         mut claim_guard: ClaimGuard<'db>,
         opt_old_memo: Option<&'db Memo<C>>,
     ) -> Option<&'db Memo<C>> {
+        claim_guard.start_execution();
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
@@ -117,8 +117,6 @@ where
         opt_old_memo: Option<&'db Memo<C>>,
         claim_guard: &mut ClaimGuard<'db>,
     ) -> (C::Output<'db>, CompletedQuery) {
-        claim_guard.set_release_mode(ReleaseMode::Default);
-
         let database_key_index = claim_guard.database_key_index();
         let zalsa = claim_guard.zalsa();
 
@@ -736,11 +734,10 @@ fn complete_cycle_participant(
     outer_cycle: DatabaseKeyIndex,
     iteration: IterationStamp,
 ) -> CompletedQuery {
-    // For as long as this query participates in any cycle, don't release its lock, instead
-    // transfer it to an outer cycle head. This prevents any other thread
-    // from claiming this query (all cycle heads are potential entry points to the same cycle),
-    // which would result in them competing for the same locks (we want the locks to converge to a single cycle head).
-    claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
+    // Transfer the lock to the outer cycle head so readers wait for the
+    // same thread even if they enter the cycle through different queries.
+    // A fetch can still claim this query if waiting would deadlock.
+    claim_guard.transfer_to(outer_cycle);
     let zalsa = claim_guard.zalsa();
 
     let database_key_index = active_query.database_key_index;
@@ -803,9 +800,8 @@ fn try_complete_cycle_head(
             .set_cycle_converged(this_converged);
         *completed_query.revisions.verified_final.get_mut() = false;
 
-        // Transfer ownership of this query to the outer cycle, so that it can claim it
-        // and other threads don't compete for the same lock.
-        claim_guard.set_release_mode(ReleaseMode::TransferTo(outer_cycle));
+        // Keep this query locked while the outer cycle head iterates.
+        claim_guard.transfer_to(outer_cycle);
 
         return Ok(completed_query);
     }

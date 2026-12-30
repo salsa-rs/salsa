@@ -39,10 +39,10 @@
 //!
 //! In nested cycle cases, the inner cycles are iterated as part of the outer cycle iteration. This helps
 //! to significantly reduce the number of iterations needed to reach a fixpoint. For nested cycles,
-//! the inner cycles head will transfer their lock ownership to the outer cycle. This ensures
-//! that, over time, the outer cycle will hold all necessary locks to complete the fixpoint iteration.
-//! Without this, different threads would compete for the locks of inner cycle heads, leading to potential
-//! hangs (but not deadlocks).
+//! inner cycle heads transfer their locks to the outer head so that threads entering the cycle
+//! through different heads do not compete for the same locks. Checking whether a fetch can reuse
+//! an inner head's memo leaves the transfer in place. If the query must run, it first detaches its lock
+//! so the outer head cannot transfer or release a running query.
 
 use std::iter::FusedIterator;
 use thin_vec::{ThinVec, thin_vec};

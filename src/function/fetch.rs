@@ -113,7 +113,8 @@ where
     ) -> Option<&'db Memo<C>> {
         let zalsas = db.zalsas();
         let database_key_index = self.database_key_index(id);
-        // Try to claim this query: if someone else has claimed it already, go back and start again.
+        // If waiting for a transferred lock would deadlock, claim the query
+        // so we can reuse its memo or run it again.
         let claim_guard = match self.sync_table.try_claim(zalsas, id, Reentrancy::Allow) {
             ClaimResult::Claimed(guard) => guard,
             ClaimResult::Running(blocked_on) => {

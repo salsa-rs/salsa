@@ -16,8 +16,22 @@ use crate::{Id, IngredientIndex};
 
 pub(crate) type SyncGuard<'me> = crate::sync::MutexGuard<'me, HashTable<SyncState>>;
 
-/// Tracks the keys that are currently being processed; used to coordinate between
-/// worker threads.
+/// A thread *claims* a query key before it checks a cached result (a memo)
+/// that might be stale or runs the query. The table records which thread
+/// has the claim so that two threads can't do this work at the same time.
+///
+/// Suppose `B` calls `A` and `A` calls `B` again. With fixed-point iteration,
+/// the first recursive call returns `B`'s initial value. `A`'s result is
+/// provisional because `B`'s value can change in later iterations.
+///
+/// When `A` returns to `B`, it transfers its lock to `B`. The sync table records
+/// [`SyncOwner::Transferred`]. The dependency graph adds `A` to the list of
+/// queries whose locks Salsa releases when `B` releases its lock.
+///
+/// A thread that needs `A` normally waits for `B` to release `A`'s lock.
+/// If waiting would form a cycle, [`Reentrancy::Allow`] lets the thread
+/// claim `A` while `B` still owns `A`'s lock. Like any other claim, this gives
+/// the thread the exclusive right to check `A`'s memo or run `A`.
 pub(crate) struct SyncTable {
     shards: Box<[CachePadded<SyncShard>]>,
     ingredient: IngredientIndex,
@@ -33,13 +47,14 @@ struct SyncShard {
 pub(crate) enum ClaimResult<'a, Guard = ClaimGuard<'a>> {
     /// Successfully claimed the query.
     Claimed(Guard),
-    /// Can't claim the query because it is running on an other thread.
+    /// Can't claim the query because another thread is running it or still
+    /// holds its lock. Calling [`Running::block_on`] puts this thread to sleep.
+    /// Retry the read when it wakes up.
     Running(Running<'a>),
     /// Claiming the query results in a cycle.
     Cycle {
-        /// `true` if this is a cycle with an inner query. For example, if `a` transferred its ownership to
-        /// `b`. If the thread claiming `b` tries to claim `a`, then this results in a cycle except when calling
-        /// [`SyncTable::try_claim`] with [`Reentrant::Allow`].
+        /// `true` if waiting for a transferred lock would form a cycle.
+        /// In that case [`Reentrancy::Allow`] lets a fetch claim the query.
         inner: bool,
     },
 }
@@ -48,25 +63,15 @@ pub(crate) enum ClaimResult<'a, Guard = ClaimGuard<'a>> {
 pub(crate) struct SyncState {
     key: Id,
 
-    /// The thread id that currently owns this query (actively executing it or iterating it as part of a larger cycle).
+    /// When a thread claims `A` after `A` transferred its lock to `B`, record
+    /// the thread claiming `A` here. A different thread may still own `B`.
     id: SyncOwner,
 
-    /// Set to true if any other queries are blocked,
-    /// waiting for this query to complete.
-    anyone_waiting: bool,
-
-    /// Whether any other query has transferred its lock ownership to this query.
-    /// This is only an optimization so that the expensive unblocking of transferred queries
-    /// can be skipped if `false`. This field might be `true` in cases where queries *were* transferred
-    /// to this query, but have since then been transferred to another query (in a later iteration).
-    is_transfer_target: bool,
-
-    /// Whether this query has been claimed by the query that currently owns it.
-    ///
-    /// If `a` has been transferred to `b` and the stack for t1 is `b -> a`, then `a` can be claimed
-    /// and `claimed_twice` is set to `true`. However, t2 won't be able to claim `a` because
-    /// it doesn't own `b`.
-    claimed_twice: bool,
+    /// Set when readers may be waiting or this query has transferred
+    /// its lock or received a lock from another query.
+    /// This can stay true after the last child detaches. Only a false value
+    /// guarantees we can skip the graph when releasing the claim.
+    needs_release: bool,
 }
 
 impl SyncTable {
@@ -129,15 +134,7 @@ impl SyncTable {
                     }
                 };
 
-                let SyncState { anyone_waiting, .. } = occupied_entry.into_mut();
-
-                // NB: `Ordering::Relaxed` is sufficient here,
-                // as there are no loads that are "gated" on this
-                // value. Everything that is written is also protected
-                // by a lock that must be acquired. The role of this
-                // boolean is to decide *whether* to acquire the lock,
-                // not to gate future atomic reads.
-                *anyone_waiting = true;
+                occupied_entry.into_mut().needs_release = true;
                 match zalsas.zalsa().runtime().block(
                     DatabaseKeyIndex::new(self.ingredient, key_index),
                     id,
@@ -151,9 +148,7 @@ impl SyncTable {
                 vacant_entry.insert(SyncState {
                     key: key_index,
                     id: SyncOwner::Thread(current_thread_id()),
-                    anyone_waiting: false,
-                    is_transfer_target: false,
-                    claimed_twice: false,
+                    needs_release: false,
                 });
                 ClaimResult::Claimed(ClaimGuard {
                     key_index,
@@ -186,15 +181,7 @@ impl SyncTable {
                     }
                 };
 
-                let SyncState { anyone_waiting, .. } = occupied_entry.into_mut();
-
-                // NB: `Ordering::Relaxed` is sufficient here,
-                // as there are no loads that are "gated" on this
-                // value. Everything that is written is also protected
-                // by a lock that must be acquired. The role of this
-                // boolean is to decide *whether* to acquire the lock,
-                // not to gate future atomic reads.
-                *anyone_waiting = true;
+                occupied_entry.into_mut().needs_release = true;
                 match zalsa.runtime().block(
                     DatabaseKeyIndex::new(self.ingredient, key_index),
                     id,
@@ -227,13 +214,9 @@ impl SyncTable {
             .block_transferred(database_key_index, thread_id)
         {
             BlockTransferredResult::ImTheOwner if reentrant.is_allow() => {
-                let SyncState {
-                    id, claimed_twice, ..
-                } = entry.into_mut();
-                debug_assert!(!*claimed_twice);
-
-                *id = SyncOwner::Thread(thread_id);
-                *claimed_twice = true;
+                let state = entry.into_mut();
+                state.id = SyncOwner::Thread(thread_id);
+                state.needs_release = true;
 
                 Ok(ClaimResult::Claimed(ClaimGuard {
                     key_index,
@@ -244,16 +227,14 @@ impl SyncTable {
             }
             BlockTransferredResult::ImTheOwner => Ok(ClaimResult::Cycle { inner: true }),
             BlockTransferredResult::OwnedBy(other_thread) => {
-                entry.get_mut().anyone_waiting = true;
+                entry.get_mut().needs_release = true;
                 Err(other_thread)
             }
             BlockTransferredResult::Released => {
                 *entry.get_mut() = SyncState {
                     key: key_index,
                     id: SyncOwner::Thread(thread_id),
-                    anyone_waiting: false,
-                    is_transfer_target: false,
-                    claimed_twice: false,
+                    needs_release: false,
                 };
                 Ok(ClaimResult::Claimed(ClaimGuard {
                     key_index,
@@ -286,7 +267,7 @@ impl SyncTable {
             }
             BlockTransferredResult::ImTheOwner => Ok(ClaimResult::Cycle { inner: true }),
             BlockTransferredResult::OwnedBy(other_thread) => {
-                entry.get_mut().anyone_waiting = true;
+                entry.get_mut().needs_release = true;
                 Err(other_thread)
             }
             BlockTransferredResult::Released => Ok(ClaimResult::Claimed(())),
@@ -295,23 +276,17 @@ impl SyncTable {
 
     /// Marks `key_index` as a transfer target.
     ///
-    /// Returns the `SyncOwnerId` of the thread that currently owns this query.
-    ///
-    /// Note: The result of this method will immediately become stale unless the thread owning `key_index`
-    /// is currently blocked on this thread (claiming `key_index` from this thread results in a cycle).
+    /// Returns the current `SyncOwner`. The target must be on this thread or
+    /// depend on it so that it cannot finish before we attach the transferred lock.
     pub(super) fn mark_as_transfer_target(&self, key_index: Id) -> Option<SyncOwner> {
         let hash = FxBuildHasher.hash_one(key_index);
         let mut syncs = self.shard_for(hash).syncs.lock();
         syncs
             .find_mut(hash, |state| state.key == key_index)
             .map(|state| {
-                // We set `anyone_waiting` to true because it is used in `ClaimGuard::release`
-                // to exit early if the query doesn't need to release any locks.
-                // However, there are now dependent queries that need to be released, that's why we set `anyone_waiting` to true,
-                // so that `ClaimGuard::release` no longer exits early.
-                state.anyone_waiting = true;
-                state.is_transfer_target = true;
-
+                // Even if nobody waits on this query directly, ClaimGuard::release
+                // must release the locks transferred to it and wake their readers.
+                state.needs_release = true;
                 state.id
             })
     }
@@ -319,23 +294,41 @@ impl SyncTable {
 
 #[derive(Copy, Clone, Debug)]
 pub enum SyncOwner {
-    /// Query is owned by this thread
+    /// This thread holds the claim on the query.
     Thread(thread::ThreadId),
 
-    /// The query's lock ownership has been transferred to another query.
-    /// E.g. if `a` transfers its ownership to `b`, then only the thread in the critical path
-    /// to complete `b` can claim `a` (in most instances, only the thread owning `b` can claim `a`).
+    /// The query transferred its lock to another query.
     ///
-    /// The thread owning `a` is stored in the `DependencyGraph`.
+    /// If `A` transfers its lock to `B`, releasing `B` removes `A`'s lock from the
+    /// dependency graph but leaves `A` marked as `Transferred`. This avoids
+    /// locking each transferred query's sync table when `B` releases its lock.
     ///
-    /// A query can be marked as `Transferred` even if it has since then been released by the owning query.
-    /// In that case, the query is effectively unclaimed and the `Transferred` state is stale. The reason
-    /// for this is that it avoids the need for locking each sync table when releasing the transferred queries.
+    /// Since `Transferred` can be stale, check the dependency graph for
+    /// the current owner. If the lock is gone, `A` is free to claim.
     Transferred,
 }
 
-/// Marks an active 'claim' in the synchronization map. The claim is
-/// released when this value is dropped.
+/// An exclusive claim on a query in the sync table.
+///
+/// See [`SyncTable`] for how a thread can claim `A` while `B` still owns its
+/// lock.
+///
+/// The sync table records which thread has claimed `A`. This lets us release
+/// the sync shard and dependency graph mutexes before checking `A`'s memo.
+/// We may need to acquire either mutex again when checking `A`'s dependencies
+/// or cycle heads.
+///
+/// A fetch first checks whether it can reuse `A`'s memo. If it needs to
+/// run `A`, it passes the same guard to `execute`.
+///
+/// | When we claim `A` | Reuse the memo ([`Self::complete`]) | Must execute ([`Self::start_execution`]) |
+/// | --- | --- | --- |
+/// | `A` is unlocked | Release `A` | We already hold `A`'s lock |
+/// | `B` owns `A`'s lock | Restore `Transferred` | Detach `A`'s lock from `B` |
+///
+/// After execution, [`Self::complete`] releases or transfers the
+/// lock once the new memo is visible. Unwinding releases `A`'s subtree in
+/// `Drop` regardless of how we acquired the claim.
 #[must_use]
 pub(crate) struct ClaimGuard<'me> {
     key_index: Id,
@@ -361,8 +354,24 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
-    pub(crate) fn set_release_mode(&mut self, mode: ReleaseMode) {
-        self.mode = mode;
+    pub(crate) fn transfer_to(&mut self, owner: DatabaseKeyIndex) {
+        self.mode = ReleaseMode::TransferTo(owner);
+    }
+
+    /// Suppose `B` called `A` in the previous iteration. `A` returned first
+    /// and transferred its lock to `B`. Checking `A`'s memo leaves the lock with `B`.
+    ///
+    /// Now suppose `A` runs first and calls `B`. `B` can finish while `A` is still
+    /// running. Detach `A` before running it so that when `B` releases its lock,
+    /// it doesn't also release `A`'s lock.
+    #[inline]
+    pub(super) fn start_execution(&mut self) {
+        if matches!(self.mode, ReleaseMode::SelfOnly) {
+            self.zalsa()
+                .runtime()
+                .detach_for_execution(self.database_key_index());
+            self.mode = ReleaseMode::Default;
+        }
     }
 
     #[inline]
@@ -395,28 +404,10 @@ impl<'me> ClaimGuard<'me> {
 
     #[inline(always)]
     fn release(&self, state: SyncState, wait_result: WaitResult) {
-        let SyncState {
-            anyone_waiting,
-            is_transfer_target,
-            claimed_twice,
-            ..
-        } = state;
-
-        if !anyone_waiting {
-            return;
-        }
-
-        let runtime = self.zalsa().runtime();
-        let database_key_index = self.database_key_index();
-
-        if claimed_twice {
-            runtime.undo_transfer_lock(database_key_index);
-        }
-
-        runtime.unblock_queries_blocked_on(database_key_index, wait_result);
-
-        if is_transfer_target {
-            runtime.unblock_transferred_queries_owned_by(database_key_index, wait_result);
+        if state.needs_release {
+            self.zalsa()
+                .runtime()
+                .release_query(self.database_key_index(), wait_result);
         }
     }
 
@@ -425,16 +416,10 @@ impl<'me> ClaimGuard<'me> {
     fn release_self(&self) {
         let hash = self.hash();
         let mut syncs = self.shard.syncs.lock();
-        let Ok(mut state) = syncs.find_entry(hash, |state| state.key == self.key_index) else {
-            panic!("key should only be claimed/released once");
-        };
-
-        if state.get().claimed_twice {
-            state.get_mut().claimed_twice = false;
-            state.get_mut().id = SyncOwner::Transferred;
-        } else {
-            self.release(state.remove().0, WaitResult::Completed);
-        }
+        let state = syncs
+            .find_mut(hash, |state| state.key == self.key_index)
+            .expect("missing claim on a query with a transferred lock");
+        state.id = SyncOwner::Transferred;
     }
 
     #[cold]
@@ -474,14 +459,10 @@ impl<'me> ClaimGuard<'me> {
             "Transferring lock ownership of {self_key:?} to {new_owner:?} ({new_owner_thread_id:?})"
         );
 
-        let SyncState {
-            id, claimed_twice, ..
-        } = syncs
+        let state = syncs
             .find_mut(hash, |state| state.key == self.key_index)
-            .expect("key should only be claimed/released once");
-
-        *id = SyncOwner::Transferred;
-        *claimed_twice = false;
+            .expect("missing transfer source");
+        state.id = SyncOwner::Transferred;
 
         self.zalsa().runtime().transfer_lock(
             self_key,
@@ -494,16 +475,14 @@ impl<'me> ClaimGuard<'me> {
 
     /// Completes the claim on the memo, releasing or transferring its lock.
     ///
-    /// Returns `true` if the lock was transferred to another query and
-    /// this thread blocked waiting for the new owner's lock to be released.
-    /// In that case, any computed memo need to be refetched because they may have
-    /// changed since `complete` was called.
+    /// Returns `true` if the transfer blocked on the new owner. In that
+    /// case the caller must fetch the memo again because it may have changed.
     ///
     /// Panics if this thread waited on an owner that panicked.
     pub(crate) fn complete(mut self) -> bool {
         let wait_result = self.drop_impl();
-        // The claim has been released or transferred. Disarm this guard before
-        // propagating a panic so unwinding cannot release the claim again.
+        // The claim has ended. Disarm the guard before propagating a panic
+        // so unwinding cannot release the claim again.
         std::mem::forget(self);
         if matches!(wait_result, Some(WaitResult::Panicked)) {
             crate::Cancelled::PropagatedPanic.throw();
@@ -553,7 +532,7 @@ impl std::fmt::Debug for SyncTable {
 
 /// Controls how the lock is released when the `ClaimGuard` is dropped.
 #[derive(Copy, Clone, Debug, Default)]
-pub(crate) enum ReleaseMode {
+enum ReleaseMode {
     /// The default release mode.
     ///
     /// Releases the query for which this claim guard holds the lock and any queries that have
@@ -561,18 +540,19 @@ pub(crate) enum ReleaseMode {
     #[default]
     Default,
 
-    /// Only releases the lock for this query. Any query that has transferred ownership to this query
-    /// will remain locked.
-    ///
-    /// If this thread panics, the query will be released as normal (default mode).
+    /// Release the claim by restoring [`SyncOwner::Transferred`] in the sync
+    /// table. If another query still owns the lock, leave it with that query.
+    /// During unwinding, release all locks in this query's subtree instead.
     SelfOnly,
 
-    /// Transfers the ownership of the lock to the specified query.
+    /// Transfer this query's lock and all the locks it owns to the specified query.
     ///
-    /// The query will remain locked and only the thread owning the transfer target will be resumed.
+    /// Suppose `A` transferred its lock to `B` on `T1` and `T2` is waiting for `A`.
+    /// If `B` transfers its lock to a query on `T2`, `T2` now owns `A`'s lock too.
+    /// Wake `T2` to retry `A`. Otherwise `T2` would wait for itself.
     ///
-    /// The transfer target must be a query that's blocked on this query to guarantee that the transfer target doesn't complete
-    /// before the transfer is finished (which would leave this query locked forever).
+    /// The target must be on this thread or depend on it. Otherwise it could
+    /// finish before the transfer and leave this query locked forever.
     ///
     /// If this thread panics, the query will be released as normal (default mode).
     TransferTo(DatabaseKeyIndex),
@@ -594,18 +574,15 @@ const _: [(); std::mem::size_of::<ClaimGuard<'static>>()] = [(); std::mem::size_
 const _: [(); std::mem::size_of::<CachePadded<SyncShard>>()] =
     [(); std::mem::size_of::<CachePadded<Mutex<HashTable<SyncState>>>>()];
 
-/// Controls whether this thread can claim a query that transferred its ownership to a query
-/// this thread currently holds the lock for.
-///
-/// For example: if query `a` transferred its ownership to query `b`, and this thread holds
-/// the lock for `b`, then this thread can also claim `a` — but only when using [`Self::Allow`].
+/// Controls how to handle a transferred lock when waiting would form a cycle.
+/// This happens if the current thread owns the tree or the owner is waiting
+/// directly or indirectly on the current thread.
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(crate) enum Reentrancy {
-    /// Allow `try_claim` to reclaim a query's that transferred its ownership to a query
-    /// hold by this thread.
+    /// Allow the thread to claim the query while its lock is still transferred.
     Allow,
 
-    /// Only allow claiming queries that haven't been claimed by any thread.
+    /// Report a cycle in this case.
     Deny,
 }
 

@@ -18,6 +18,7 @@ mod cycle_nested_deep_conditional_changed;
 mod cycle_nested_deep_panic;
 mod cycle_nested_three_threads;
 mod cycle_nested_three_threads_changed;
+mod cycle_nested_transfer;
 mod cycle_panic;
 mod cycle_provisional_depending_on_itself;
 mod cycle_transfer_owner_panic;
