@@ -23,7 +23,7 @@ use crate::table::memo::{MemoTable, MemoTableTypes};
 use crate::table::{Slot, Table};
 use crate::zalsa::{IngredientIndex, Jar, JarKind, Zalsa, Zalsas};
 use crate::zalsa_local::QueryEdge;
-use crate::{Durability, Event, EventKind, Id, Revision};
+use crate::{Durability, Event, Id, Revision};
 
 pub mod tracked_field;
 
@@ -716,7 +716,7 @@ where
 
             // SAFETY: We hold the slot's write lock. Its memos were inserted
             // using this ingredient's type list.
-            unsafe { self.clear_memos(zalsa, memo_table, id) };
+            unsafe { self.memo_table_types.clear_memos(zalsa, memo_table, id) };
 
             id = id
                 .next_generation()
@@ -796,39 +796,10 @@ where
 
         // SAFETY: We hold the slot's write lock. Its memos were inserted
         // using this ingredient's type list.
-        unsafe { self.clear_memos(zalsa, memo_table, id) };
+        unsafe { self.memo_table_types.clear_memos(zalsa, memo_table, id) };
 
         // now that all cleanup has occurred, make available for re-use
         self.free_list.push(id);
-    }
-
-    /// Clears the given memo table.
-    ///
-    /// # Safety
-    ///
-    /// The caller must hold the write lock on the slot at `id`, which owns `memo_table`.
-    ///
-    /// `self.memo_table_types` must be the same immutable list used to populate
-    /// `memo_table`. Its entries determine how to drop each memo, and its length
-    /// determines the size of the allocation to free.
-    pub(crate) unsafe fn clear_memos(&self, zalsa: &Zalsa, memo_table: &mut MemoTable, id: Id) {
-        // SAFETY: The caller guarantees these are the types used for insertion.
-        let mut table = unsafe { self.memo_table_types.attach_memos_mut(memo_table) };
-
-        // SAFETY: We have `&mut MemoTable`, so no more references to these memos exist and we are good
-        // to drop them.
-        unsafe {
-            table.take_memos(|memo_ingredient_index, memo| {
-                let ingredient_index =
-                    zalsa.ingredient_index_for_memo(self.ingredient_index, memo_ingredient_index);
-
-                let executor = DatabaseKeyIndex::new(ingredient_index, id);
-
-                zalsa.event(&|| Event::new(EventKind::DidDiscard { key: executor }));
-
-                memo.remove_outputs(zalsa, executor);
-            })
-        };
     }
 
     /// Return reference to the field data ignoring dependency tracking.
@@ -986,16 +957,7 @@ where
         panic!("nothing should ever depend on a tracked struct directly")
     }
 
-    unsafe fn remove_stale_output(
-        &self,
-        zalsa: &Zalsa,
-        _executor: DatabaseKeyIndex,
-        stale_output_key: crate::Id,
-    ) {
-        // This method is called when, in prior revisions,
-        // `executor` creates a tracked struct `salsa_output_key`,
-        // but it did not in the current revision.
-        // In that case, we can delete `stale_output_key` and any data associated with it.
+    unsafe fn remove_stale_output(&self, zalsa: &Zalsa, stale_output_key: Id) {
         self.delete_entity(zalsa, stale_output_key)
     }
 

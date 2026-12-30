@@ -534,12 +534,7 @@ where
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
     }
 
-    unsafe fn remove_stale_output(
-        &self,
-        _zalsa: &Zalsa,
-        _executor: DatabaseKeyIndex,
-        _stale_output_key: crate::Id,
-    ) {
+    unsafe fn remove_stale_output(&self, _zalsa: &Zalsa, _stale_output_key: crate::Id) {
         // This function is invoked when a query Q specifies the value for `stale_output_key` in rev 1,
         // but not in rev 2. We don't do anything in this case, we just leave the (now stale) memo.
         // Since its `verified_at` field has not changed, it will be considered dirty if it is invoked.

@@ -353,15 +353,6 @@ impl Zalsa {
         self.ingredients_vec.get(index as usize).map(Box::as_ref)
     }
 
-    pub(crate) fn ingredient_index_for_memo(
-        &self,
-        struct_ingredient_index: IngredientIndex,
-        memo_ingredient_index: MemoIngredientIndex,
-    ) -> IngredientIndex {
-        self.memo_ingredient_indices[struct_ingredient_index.as_u32() as usize]
-            [memo_ingredient_index.as_usize()]
-    }
-
     #[allow(unused)]
     pub(crate) fn ingredients(&self) -> impl Iterator<Item = &dyn Ingredient> {
         self.ingredients_vec
