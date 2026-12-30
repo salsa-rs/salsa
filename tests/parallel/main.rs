@@ -3,6 +3,18 @@
 mod setup;
 mod signal;
 
+// The first outcome is required when signals enforce the test's ordering.
+// Without signals the operation may also finish before its interruption.
+macro_rules! assert_outcome {
+    ($actual:expr, $expected:pat, without_signals: $other:pat $(,)?) => {
+        match $actual {
+            $expected => {}
+            $other if !$crate::signal::ENABLED => {}
+            actual => panic!("unexpected result for {}: {actual:?}", stringify!($actual)),
+        }
+    };
+}
+
 mod cancellation_in_fixpoint;
 mod cancellation_token_cycle_nested;
 mod cancellation_token_multi_blocked;

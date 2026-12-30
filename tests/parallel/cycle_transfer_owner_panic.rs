@@ -1,7 +1,6 @@
-// Shuttle doesn't support panics inside its runtime.
-#![cfg(not(feature = "shuttle"))]
+use std::panic::catch_unwind;
 
-use salsa::Setter;
+use salsa::{Cancelled, Setter};
 
 use crate::sync::thread;
 use crate::{Knobs, KnobsDatabase};
@@ -82,14 +81,14 @@ fn inner(db: &dyn KnobsDatabase, input: Input) -> u32 {
 // propagate `Cancelled::PropagatedPanic`.
 #[test]
 fn transfer_wait_propagates_panic_after_convergence() {
-    check_transfer_wait_propagates_panic(false);
+    crate::sync::check(|| check_transfer_wait_propagates_panic(false));
 }
 
 #[test]
 fn nested_transfer_wait_propagates_panic_after_convergence() {
     // In addition to owner -> participant -> owner, form participant -> inner ->
     // participant so that a cycle head transfers through try_complete_cycle_head.
-    check_transfer_wait_propagates_panic(true);
+    crate::sync::check(|| check_transfer_wait_propagates_panic(true));
 }
 
 fn check_transfer_wait_propagates_panic(nested: bool) {
@@ -104,20 +103,21 @@ fn check_transfer_wait_propagates_panic(nested: bool) {
 
     // Start the participant first, then make the owner block on it. The
     // participant closes the cycle and transfers its claim to the owner.
-    let waiter = thread::spawn(move || participant(&db_waiter, input));
+    let waiter = thread::spawn(move || Cancelled::catch(|| participant(&db_waiter, input)));
     db.wait_for(1);
-    let owner = thread::spawn(move || owner(&db_owner, input));
+    let owner = thread::spawn(move || catch_unwind(|| owner(&db_owner, input)));
 
-    let owner_result = owner.join();
-    let waiter_result = waiter.join();
-    let owner_panic = owner_result.expect_err("the owner should panic while backdating");
-    assert_eq!(
-        owner_panic.downcast_ref::<&str>(),
-        Some(&"panic during backdating after convergence")
+    let owner_result = owner
+        .join()
+        .unwrap()
+        .map_err(|err| *err.downcast::<&str>().unwrap());
+    let waiter_result = waiter.join().unwrap();
+
+    // If the participant becomes the cycle head, the owner can finalize
+    // without backdating. In that case both readers must succeed.
+    assert_outcome!(
+        (owner_result, waiter_result),
+        (Err("panic during backdating after convergence"), Err(Cancelled::PropagatedPanic)),
+        without_signals: (Ok(Value { epoch: 1, value: 3 }), Ok(3)),
     );
-    let waiter_panic = waiter_result.expect_err("the transfer wait should propagate the panic");
-    assert!(matches!(
-        waiter_panic.downcast_ref::<salsa::Cancelled>(),
-        Some(salsa::Cancelled::PropagatedPanic)
-    ));
 }
