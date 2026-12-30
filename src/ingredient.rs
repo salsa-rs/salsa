@@ -150,28 +150,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         seen: &mut FxHashSet<DatabaseKeyIndex>,
     );
 
-    /// What values were accumulated during the creation of the value at `key_index`
-    /// (if any).
-    ///
-    /// # Safety
-    ///
-    /// The passed in database needs to be the same one that the ingredient was created with.
-    #[cfg(feature = "accumulator")]
-    unsafe fn accumulated<'db>(
-        &'db self,
-        db: RawDatabase<'db>,
-        key_index: Id,
-    ) -> (
-        Option<&'db crate::accumulator::accumulated_map::AccumulatedMap>,
-        crate::accumulator::accumulated_map::InputAccumulatedValues,
-    ) {
-        let _ = (db, key_index);
-        (
-            None,
-            crate::accumulator::accumulated_map::InputAccumulatedValues::Empty,
-        )
-    }
-
     /// Returns memory usage information about any instances of the ingredient,
     /// if applicable.
     ///

@@ -234,6 +234,17 @@ pub(crate) trait FunctionIngredient: Send + Sync {
 
     fn memo_entry_type(&self) -> MemoEntryType;
 
+    /// Refresh the memo before inspecting its accumulated values and inputs.
+    ///
+    /// # Safety
+    /// `db` must own this ingredient.
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_revisions<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions;
+
     fn sync_table(&self) -> &SyncTable;
 
     /// Returns information about the current provisional status of `input`.
@@ -433,6 +444,18 @@ where
         self.memo_slot(zalsa, input).get_erased()
     }
 
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_revisions<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db crate::zalsa_local::QueryRevisions {
+        // SAFETY: The caller guarantees that the database owns this ingredient.
+        let db = unsafe { self.db_view(db) };
+        let (memo, _) = self.refresh_memo(&QueryDb::new(db), key);
+        &memo.header.revisions
+    }
+
     fn sync_table(&self) -> &SyncTable {
         &self.sync_table
     }
@@ -571,20 +594,6 @@ where
 
     fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("function does not allocate pages")
-    }
-
-    #[cfg(feature = "accumulator")]
-    unsafe fn accumulated<'db>(
-        &'db self,
-        db: RawDatabase<'db>,
-        key_index: Id,
-    ) -> (
-        Option<&'db crate::accumulator::accumulated_map::AccumulatedMap>,
-        crate::accumulator::accumulated_map::InputAccumulatedValues,
-    ) {
-        // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.db_view(db) };
-        self.accumulated_map(db, key_index)
     }
 
     fn is_persistable(&self) -> bool {
