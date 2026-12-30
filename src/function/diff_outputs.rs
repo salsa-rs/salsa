@@ -6,8 +6,7 @@ use crate::zalsa_local::{QueryOriginRef, output_edges};
 use crate::{DatabaseKeyIndex, Event, EventKind};
 
 impl MemoHeader {
-    /// Compute the old and new outputs and invoke `remove_stale_output` for each output that
-    /// was generated before but is not generated now.
+    /// Delete stale tracked structs and report any stale outputs to the event callback.
     pub(super) fn diff_outputs(
         &self,
         zalsa: &Zalsa,
@@ -20,11 +19,17 @@ impl MemoHeader {
             return;
         };
 
-        // Note that tracked structs are not stored as direct query outputs, but they are still outputs
-        // that need to be reported as stale.
         for (identity, id) in &completed_query.stale_tracked_structs {
             let output = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
             report_stale_output(zalsa, key, output);
+            output.remove_stale_output(zalsa, key);
+        }
+
+        // Direct output edges only record calls to `specify`. A stale assignment
+        // remains unverified and will be recomputed on the next read. We only
+        // need to find these assignments to emit `WillDiscardStaleOutput`.
+        if !zalsa.has_event_callback() {
+            return;
         }
 
         // Even collecting an empty `FxIndexSet` initializes the set on the stack.
@@ -54,6 +59,4 @@ fn report_stale_output(zalsa: &Zalsa, key: DatabaseKeyIndex, output: DatabaseKey
             output_key: output,
         })
     });
-
-    output.remove_stale_output(zalsa, key);
 }

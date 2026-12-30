@@ -284,10 +284,6 @@ impl MemoHeader {
     }
 
     pub(super) fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        for stale_output in self.revisions.origin().outputs() {
-            stale_output.remove_stale_output(zalsa, executor);
-        }
-
         for (identity, id) in self.revisions.tracked_struct_ids() {
             let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
             key.remove_stale_output(zalsa, executor);

@@ -32,11 +32,7 @@ pub(crate) struct ActiveQuery {
     /// untracked read, this will be set to the most recent revision.
     changed_at: Revision,
 
-    /// Inputs: Set of subqueries that were accessed thus far.
-    /// Outputs: Tracks values written by this query. Could be...
-    ///
-    /// * invocations of `specify`
-    /// * accumulators pushed to
+    /// Reads and calls to `specify`, in execution order.
     input_outputs: QueryEdgeSet,
 
     /// True if there was an untracked read.
@@ -51,8 +47,7 @@ pub(crate) struct ActiveQuery {
     #[cfg(feature = "accumulator")]
     accumulated: AccumulatedMap,
 
-    /// [`InputAccumulatedValues::Empty`] if any input read during the query's execution
-    /// has any accumulated values.
+    /// Whether any input contributed accumulated values.
     #[cfg(feature = "accumulator")]
     accumulated_inputs: InputAccumulatedValues,
 

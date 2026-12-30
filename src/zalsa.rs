@@ -503,9 +503,13 @@ impl Zalsa {
         self.table().ingredient_index(id)
     }
 
+    pub(crate) fn has_event_callback(&self) -> bool {
+        self.event_callback.is_some()
+    }
+
     #[inline(always)]
     pub(crate) fn event(&self, event: &dyn Fn() -> crate::Event) {
-        if self.event_callback.is_some() {
+        if self.has_event_callback() {
             self.event_cold(event);
         }
     }
