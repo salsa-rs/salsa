@@ -2,10 +2,15 @@
 
 ## Cross-thread blocking
 
-The interface for blocking across threads now works as follows:
+When thread `T1` requests a query `Q` that thread `T2` is executing,
+`Runtime::block` checks whether `T2` is waiting for `T1`, directly or indirectly.
+If so, making `T1` wait for `T2` would create a cycle and `Runtime::block`
+returns `BlockResult::Cycle`. If there is no cycle, it returns
+`BlockResult::Running` and `T1` calls `Running::block_on` to wait for `Q`.
 
-* When one thread `T1` wishes to block on a query `Q` being executed by another thread `T2`, it invokes `Runtime::block`. This checks for cycles and, assuming no cycle is detected, returns `BlockResult::Running`. Calling `Running::block_on` then blocks `T1` until `T2` has completed with `Q`. At that point, `T1` reawakens. However, we don't know the result of executing `Q`, so `T1` now has to "retry". Typically, this will result in successfully reading the cached value.
-* While `T1` is blocking, its active query stack remains with the database handle.
+When `T1` wakes up, it retries the read. Usually it can now read the
+cached value of `Q`. It can also wake up before `Q` completes if a lock
+transfer would create a cycle.
 
 ## Cycle detection
 
@@ -14,4 +19,29 @@ When a thread `T1` attempts to execute a query `Q`, it will try to load the valu
 * If `Q` is also being computed by `T1`, then there is a cycle.
 * Otherwise, if `Q` is being computed by some other thread `T2`, we have to check whether `T2` is (transitively) blocked on `T1`. If so, there is a cycle.
 
-These two cases are handled internally by `Runtime::block`. Detecting the intra-thread cycle case is easy; to detect cross-thread cycles, the runtime maintains a dependency DAG between threads (identified by `std::thread::ThreadId`). Before adding an edge `T1 -> T2` (i.e., `T1` is blocked waiting for `T2`) into the DAG, it checks whether a path exists from `T2` to `T1`. If so, Salsa invokes the tracked function's configured cycle strategy.
+For example, if `T2` is waiting for a query on `T3` and `T3` is waiting for a
+query on `T1`, then `T1` cannot wait for `T2`.
+If Salsa detects a cycle, it uses the tracked function's cycle strategy.
+
+## Why a query can stay locked after it returns
+
+Suppose `H` calls `Q` and `Q` calls `H` again. We call `H` the *cycle head*.
+With fixed-point iteration, the first recursive call returns the value from
+`H`'s `cycle_initial` function. On later iterations, it returns `H`'s result
+from the previous iteration. Since `Q` depends on that value, its result
+is *provisional* until `H`'s value stabilizes.
+
+While `T2` computes `Q`, it holds a lock that prevents `T1` from running
+`Q` at the same time. When `Q` returns to `H`, it transfers its lock to `H`.
+Now `H` can keep `Q` locked across iterations. The dependency graph records
+that `T1` needs `Q`. If `H` transfers its own lock, Salsa can still find the
+thread that `T1` depends on by looking up who owns each lock in turn.
+
+Suppose `H` calls `Q` again in the next iteration. Waiting for `H` would
+make `T2` wait for itself. Instead, `T2` *claims* `Q` in the sync table.
+This gives `T2` exclusive permission to check the provisional result and
+run `Q` again if needed. The claim itself leaves `Q`'s lock with `H`.
+
+If `T2` can reuse the result, it releases the claim. Otherwise it keeps
+the same claim and detaches `Q`'s lock from `H` before running `Q`.
+`H` keeps its own lock, but releasing it can no longer release `Q`.

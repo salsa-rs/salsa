@@ -37,14 +37,11 @@ pub enum EventKind {
         database_key: DatabaseKeyIndex,
     },
 
-    /// Indicates that another thread (with id `other_thread_id`) is processing the
-    /// given query (`database_key`), so we will block until they
-    /// finish.
-    ///
-    /// Executes after we have registered with the other thread but
-    /// before they have answered us.
+    /// Emitted just before registering a wait for `database_key`. A lock
+    /// transfer can change which thread the reader depends on or wake the
+    /// reader to retry before the query finishes.
     WillBlockOn {
-        /// The id of the thread we will block on.
+        /// The thread we depend on when the event is emitted.
         other_thread_id: ThreadId,
 
         /// The database-key for the affected value. Implements `Debug`.

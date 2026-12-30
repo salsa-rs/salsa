@@ -1,5 +1,81 @@
+//! # When can a thread wait for a query?
+//!
+//! `A`, `B` and `C` each stand for a query with specific inputs. Suppose thread
+//! `T1` is running `B` and thread `T2` is running `C`. Both call `A`. `T1` gets there
+//! first.
+//!
+//! Before computing `A`, `T1` *claims* `A`. The sync table records that `T1` has
+//! the exclusive right to check `A`'s cached result (its *memo*) or run `A`.
+//! `T1` also holds `A`'s *lock*, which keeps other threads from running `A`.
+//! Normally `T1` releases both the claim and the lock when `A` returns.
+//!
+//! Can `T2` wait for `A`? If `T1` already waits for `T2`, blocking `T2` would
+//! deadlock. [`DependencyGraph::depends_on`] starts at `T1`. If `T1` is
+//! blocked, it looks up the query `T1` needs and continues with the thread
+//! that owns that query's lock. Reaching `T2` means we found a cycle.
+//!
+//! Here `T1` is still running, so `T2` can wait. [`DependencyGraph::block_on`]
+//! records that `T2` needs `A` in `waits` and that `T1` owns `A`'s lock in `locks`.
+//! `T2` goes to sleep. It still holds `C`'s lock.
+//!
+//! # Why `A` can stay locked after it returns
+//!
+//! Now `A` calls `B`. `B` is already running on `T1`, so `T1` cannot wait for it.
+//! `B` is the *cycle head*, the query called again before it returned.
+//! Suppose these queries use fixed-point iteration. On the first iteration,
+//! the recursive call returns the value from `B`'s `cycle_initial` function.
+//! On later iterations, it returns `B`'s result from the previous iteration.
+//!
+//! `A`'s result depends on `B`'s value, so `A`'s memo is *provisional* until
+//! `B`'s value stabilizes. When `A` returns to `B`, it transfers its lock to `B`.
+//! Releasing the lock here would let `T2` run `A` while `B` is still iterating.
+//! Each arrow points to the owner.
+//!
+//! ```text
+//! A --owned by--> B --owned by--> T1
+//! ```
+//!
+//! In `locks`, `A` is a child of `B`. `B` is the root of this tree because a
+//! thread owns it directly. One thread can own several trees. If `B`
+//! releases its lock now, Salsa also releases `A`'s lock and wakes `T2`.
+//!
+//! # Why `waits` records `A`
+//!
+//! Suppose `B` now calls `C`. `T1` cannot wait for `T2` because `T2` is waiting
+//! for `A`, whose lock `T1` owns through `B`. The call to `C` gets a provisional
+//! value for `C` instead. `B` now depends on `C` and transfers its lock to `C`.
+//!
+//! This would leave `T2` waiting for itself. While holding the graph mutex,
+//! [`DependencyGraph::transfer_lock`] marks `T2` ready to retry `A` and
+//! changes `B`'s owner. `T2` sees the new tree when it reacquires the mutex.
+//!
+//! ```text
+//! A --owned by--> B --owned by--> C --owned by--> T2
+//! ```
+//!
+//! `T1` can now wait for `C`. Any other thread waiting for `A` still has `A` in
+//! `waits`. A cycle check now follows `A`'s parents to `T2`. This costs a
+//! lookup per parent but saves updating every reader when `B` moves.
+//!
+//! # How `T2` can read `A`
+//!
+//! `T2` owns `C`, so waiting for `A` would mean waiting for itself. `T2` can
+//! claim `A` in the sync table while `B` still owns `A`'s lock in the graph.
+//! `T2` checks `A`'s memo and keeps the same claim if it needs to run `A`.
+//!
+//! * To reuse the memo, `T2` releases the claim without detaching `A` from `B`.
+//! * Before running `A` again, `T2` detaches `A` from `B`. `B` keeps its own lock.
+//!   Releasing `B` can now release only the children still attached to `B`.
+//!   If `B` needs to run `A` again, it must claim `A` like any other caller.
+//!
+//! Now suppose `T2` waits for a query on `T3` and `T3` calls `A`. Waiting
+//! for `T2` would deadlock, so `T3` can claim `A` too. Checking whether
+//! `A`'s provisional memo is reusable doesn't execute any queries. By the
+//! time `T3` can unblock `T2`, it has either released the claim or detached
+//! `A`'s lock. Other readers can keep waiting for `A` in both cases.
+
 use rustc_hash::FxHashMap;
-use smallvec::SmallVec;
+use thin_vec::ThinVec;
 
 use crate::function::{SyncGuard, SyncOwner};
 use crate::hash::FxIndexMap;
@@ -10,9 +86,6 @@ use crate::sync::{Arc, Condvar, MutexGuard};
 use crate::tracing;
 use crate::zalsa_local::ZalsaLocal;
 
-type QueryDependents = FxHashMap<DatabaseKeyIndex, SmallVec<[ThreadId; 4]>>;
-type TransferredDependents = FxHashMap<DatabaseKeyIndex, SmallSet<DatabaseKeyIndex, 4>>;
-
 #[derive(Debug, Default)]
 pub(super) struct DependencyGraph {
     /// Each blocked thread waits for one query. When we wake a thread,
@@ -20,19 +93,9 @@ pub(super) struct DependencyGraph {
     /// entry when it resumes.
     waits: FxIndexMap<ThreadId, Wait>,
 
-    /// Encodes the `ThreadId` that are blocked waiting for the result
-    /// of a given query.
-    query_dependents: QueryDependents,
-
-    /// A `K -> Q` pair indicates that the query `K`'s lock is now owned by the query
-    /// `Q`. It's important that `transferred` always forms a tree (must be acyclic),
-    /// or else deadlock will result.
-    transferred: FxHashMap<DatabaseKeyIndex, (ThreadId, DatabaseKeyIndex)>,
-
-    /// A `K -> [Q]` pair indicates that the query `K` owns the locks of
-    /// `Q`. This is the reverse mapping of `transferred` to allow efficient unlocking
-    /// of all dependent queries when `K` completes.
-    transferred_dependents: TransferredDependents,
+    /// We add a lock when a thread waits for it or when a transfer
+    /// involves it. The sync table alone handles uncontended queries.
+    locks: FxHashMap<DatabaseKeyIndex, Lock>,
 }
 
 impl DependencyGraph {
@@ -41,10 +104,10 @@ impl DependencyGraph {
     /// would deadlock.
     pub(super) fn depends_on(&self, mut from: ThreadId, to: ThreadId) -> bool {
         while from != to {
-            let Some(Wait::Blocked { blocked_on_id, .. }) = self.waits.get(&from) else {
+            let Some((_, next)) = self.blocked_on(from) else {
                 return false;
             };
-            from = *blocked_on_id;
+            from = next;
         }
         true
     }
@@ -64,15 +127,17 @@ impl DependencyGraph {
         debug_assert!(!me.waits.contains_key(&from_id));
         debug_assert!(!me.depends_on(to_id, from_id));
 
-        me.query_dependents
+        // Keep the existing owner of a transferred lock. `to_id` may be
+        // checking the memo while the owner waits for it.
+        me.locks
             .entry(database_key)
-            .or_default()
-            .push(from_id);
+            .or_insert_with(|| Lock::new(to_id));
+
         let condvar = local.condvar();
         me.waits.insert(
             from_id,
             Wait::Blocked {
-                blocked_on_id: to_id,
+                query: database_key,
                 condvar: Arc::clone(condvar),
             },
         );
@@ -88,64 +153,10 @@ impl DependencyGraph {
         }
     }
 
-    /// Invoked when runtime `to_id` completes executing
-    /// `database_key`.
-    pub(super) fn unblock_runtimes_blocked_on(
-        &mut self,
-        database_key: DatabaseKeyIndex,
-        wait_result: WaitResult,
-    ) {
-        let dependents = self
-            .query_dependents
-            .remove(&database_key)
-            .unwrap_or_default();
-
-        for from_id in dependents {
-            self.waits[&from_id].wake(wait_result);
-        }
-    }
-
-    pub(super) fn release(&mut self, database_key: DatabaseKeyIndex, wait_result: WaitResult) {
-        fn unblock_recursive(
-            me: &mut DependencyGraph,
-            query: DatabaseKeyIndex,
-            wait_result: WaitResult,
-        ) {
-            me.transferred.remove(&query);
-
-            for query in me.transferred_dependents.remove(&query).unwrap_or_default() {
-                me.unblock_runtimes_blocked_on(query, wait_result);
-                unblock_recursive(me, query, wait_result);
-            }
-        }
-
-        self.undo_transfer_lock(database_key);
-        self.unblock_runtimes_blocked_on(database_key, wait_result);
-        unblock_recursive(self, database_key, wait_result);
-    }
-
-    fn undo_transfer_lock(&mut self, database_key: DatabaseKeyIndex) {
-        if let Some((_, owner)) = self.transferred.remove(&database_key) {
-            self.transferred_dependents
-                .get_mut(&owner)
-                .unwrap()
-                .remove(&database_key);
-        }
-    }
-
     /// Returns the thread at the root of the lock tree. If the sync table
     /// still says `Transferred`, `None` means the owner already released the lock.
-    pub(super) fn owner_thread(&self, database_key: DatabaseKeyIndex) -> Option<ThreadId> {
-        let &(mut resolved_thread, owner) = self.transferred.get(&database_key)?;
-
-        let mut current_owner = owner;
-
-        while let Some(&(next_thread, next_key)) = self.transferred.get(&current_owner) {
-            current_owner = next_key;
-            resolved_thread = next_thread;
-        }
-
-        Some(resolved_thread)
+    pub(super) fn owner_thread(&self, query: DatabaseKeyIndex) -> Option<ThreadId> {
+        self.root(query).map(|(_, thread)| thread)
     }
 
     /// Makes `query` the root of its own lock tree, executed by `thread`.
@@ -155,14 +166,34 @@ impl DependencyGraph {
     /// query on `T2`, all of `Q`'s children go with it. Detaching `A` from `Q`
     /// first keeps `A`'s lock on `T1` while `T1` is still running `A`.
     pub(super) fn detach_for_execution(&mut self, query: DatabaseKeyIndex, thread: ThreadId) {
-        self.undo_transfer_lock(query);
-        // Owner lookups now stop at each child's transfer to `query`.
-        if let Some(children) = self.transferred_dependents.get(&query) {
-            for child in children {
-                self.transferred.get_mut(child).unwrap().0 = thread;
+        let lock = self.locks.entry(query).or_insert_with(|| Lock::new(thread));
+        let old = std::mem::replace(&mut lock.owner, LockOwner::Thread(thread));
+        self.unlink(query, old);
+    }
+
+    /// Release `query` and its descendants and wake their readers with `result`.
+    pub(super) fn release(&mut self, query: DatabaseKeyIndex, result: WaitResult) {
+        let Some(lock) = self.locks.remove(&query) else {
+            return;
+        };
+        // A fetch can unwind before it detaches the query from its parent.
+        self.unlink(query, lock.owner);
+        let mut pending = lock.children;
+        while let Some(child) = pending.pop() {
+            pending.extend(self.locks.remove(&child).unwrap().children);
+        }
+
+        // Every blocked reader had a lock on entry. Now only readers of
+        // this subtree have lost theirs. One pass over the IndexMap finds
+        // them all, with work proportional to its length even if many
+        // more threads waited in an earlier revision.
+        for wait in self.waits.values_mut() {
+            if let Wait::Blocked { query, .. } = wait
+                && !self.locks.contains_key(query)
+            {
+                wait.wake(result);
             }
         }
-        self.update_transferred_edges(query, thread);
     }
 
     /// Transfer an executing query and its subtree. If the new owner can
@@ -176,172 +207,146 @@ impl DependencyGraph {
         guard: SyncGuard,
         local: &ZalsaLocal,
     ) -> Option<WaitResult> {
-        let new_owner_thread = match new_owner_id {
+        let new_thread = match new_owner_id {
             SyncOwner::Thread(thread) => thread,
             SyncOwner::Transferred => me.owner_thread(new_owner).expect("missing transfer target"),
         };
-        debug_assert!(me.depends_on(new_owner_thread, current_thread));
+        debug_assert!(me.depends_on(new_thread, current_thread));
 
-        let dg = &mut *me;
-        let previous = dg.transferred.insert(query, (new_owner_thread, new_owner));
-        debug_assert!(previous.is_none());
-        let all_dependents = dg.transferred_dependents.entry(new_owner).or_default();
-        all_dependents.push(query);
+        // The new owner's only wait path ends at us. If it enters the
+        // moving subtree, waking that waiter breaks the path. Otherwise
+        // it reaches us through a different root and survives the transfer.
+        let should_wait =
+            current_thread != new_thread && me.unblock_transfer_target(query, new_thread);
+        me.attach(query, new_owner, new_thread);
+        debug_assert_eq!(should_wait, !me.depends_on(new_thread, current_thread));
 
-        if current_thread != new_owner_thread {
-            tracing::debug!("Unblocking new owner of transfer target {new_owner:?}");
-            dg.unblock_transfer_target(query, new_owner_thread);
-            dg.update_transferred_edges(query, new_owner_thread);
-
-            // Block on the new owner, unless new owner is blocked on this query.
-            // This is necessary to avoid a race between `fetch` completing and `provisional_retry` blocking on the
-            // first cycle head.
-            if !dg.depends_on(new_owner_thread, current_thread) {
-                crate::tracing::debug!(
-                    "block_on: thread {current_thread:?} is blocking on {new_owner:?} in thread {new_owner_thread:?}",
-                );
-                return Some(Self::block_on(
-                    me,
-                    current_thread,
-                    new_owner,
-                    new_owner_thread,
-                    guard,
-                    local,
-                ));
-            }
+        // Wait here to avoid a race between returning the provisional memo
+        // and waiting for its first cycle head.
+        if should_wait {
+            return Some(Self::block_on(
+                me,
+                current_thread,
+                new_owner,
+                new_thread,
+                guard,
+                local,
+            ));
         }
 
         None
     }
 
-    /// Finds the one query in the dependents of the `source_query` (the one that is transferred to a new owner)
-    /// on which the `new_owner_id` thread blocks on and unblocks it, to ensure progress.
-    fn unblock_transfer_target(&mut self, source_query: DatabaseKeyIndex, new_owner_id: ThreadId) {
-        /// Finds the thread that's currently blocking the `new_owner_id` thread.
-        ///
-        /// Returns `Some` if there's such a thread where the first element is the query
-        /// that the thread is blocked on (key into `query_dependents`) and the second element
-        /// is the index in the list of blocked threads (index into the `query_dependents` value) for that query.
-        fn find_blocked_thread(
-            me: &DependencyGraph,
-            query: DatabaseKeyIndex,
-            new_owner_id: ThreadId,
-        ) -> Option<(DatabaseKeyIndex, usize)> {
-            if let Some(blocked_threads) = me.query_dependents.get(&query) {
-                for (i, id) in blocked_threads.iter().copied().enumerate() {
-                    if id == new_owner_id || me.depends_on(new_owner_id, id) {
-                        return Some((query, i));
-                    }
-                }
+    /// Follow the new owner's wait chain before the transfer redirects it.
+    /// Only the edge into the moving subtree would close a cycle. Return true
+    /// if we woke that waiter, which can be an intermediate thread in the chain.
+    fn unblock_transfer_target(&mut self, query: DatabaseKeyIndex, mut thread: ThreadId) -> bool {
+        while let Some((root, next)) = self.blocked_on(thread) {
+            if root == query {
+                self.waits[&thread].wake(WaitResult::Completed);
+                tracing::debug!("Unblocking {thread:?} waiting on the subtree of {query:?}");
+                return true;
             }
-
-            me.transferred_dependents
-                .get(&query)
-                .iter()
-                .copied()
-                .flatten()
-                .find_map(|dependent| find_blocked_thread(me, *dependent, new_owner_id))
+            thread = next;
         }
+        false
+    }
 
-        if let Some((query, query_dependents_index)) =
-            find_blocked_thread(self, source_query, new_owner_id)
-        {
-            let blocked_threads = self.query_dependents.get_mut(&query).unwrap();
-
-            let thread_id = blocked_threads.swap_remove(query_dependents_index);
-            if blocked_threads.is_empty() {
-                self.query_dependents.remove(&query);
+    /// Returns the query key and thread currently blocking `id`, or `None`
+    /// if `id` isn't waiting or has already been woken.
+    ///
+    /// Suppose `T2` waits for `A`. If `A` transferred its lock to `B` on `T1`,
+    /// this returns `(B, T1)`.
+    fn blocked_on(&self, id: ThreadId) -> Option<(DatabaseKeyIndex, ThreadId)> {
+        match self.waits.get(&id)? {
+            Wait::Blocked { query, .. } => {
+                Some(self.root(*query).expect("missing lock for blocked thread"))
             }
-
-            self.waits[&thread_id].wake(WaitResult::Completed);
+            Wait::Ready(_) => None,
         }
     }
 
-    fn update_transferred_edges(&mut self, query: DatabaseKeyIndex, new_owner_thread: ThreadId) {
-        if let Some(readers) = self.query_dependents.get(&query) {
-            for reader in readers {
-                let Wait::Blocked { blocked_on_id, .. } = &mut self.waits[reader] else {
-                    unreachable!()
-                };
-                *blocked_on_id = new_owner_thread;
-                debug_assert!(!self.depends_on(new_owner_thread, *reader));
+    fn root(&self, mut query: DatabaseKeyIndex) -> Option<(DatabaseKeyIndex, ThreadId)> {
+        loop {
+            match self.locks.get(&query)?.owner {
+                LockOwner::Query { parent, .. } => query = parent,
+                LockOwner::Thread(thread) => return Some((query, thread)),
             }
         }
-        if let Some(children) = self.transferred_dependents.get(&query).cloned() {
-            for child in children {
-                self.update_transferred_edges(child, new_owner_thread);
-            }
+    }
+
+    fn attach(&mut self, query: DatabaseKeyIndex, parent: DatabaseKeyIndex, thread: ThreadId) {
+        debug_assert_ne!(query, parent);
+        debug_assert!(self.root(parent).is_none_or(|(root, _)| root != query));
+        let children = &mut self
+            .locks
+            .entry(parent)
+            .or_insert_with(|| Lock::new(thread))
+            .children;
+        let index = children.len();
+        children.push(query);
+
+        let lock = self.locks.entry(query).or_insert_with(|| Lock::new(thread));
+        debug_assert!(matches!(lock.owner, LockOwner::Thread(_)));
+        lock.owner = LockOwner::Query { parent, index };
+    }
+
+    fn unlink(&mut self, query: DatabaseKeyIndex, owner: LockOwner) {
+        let LockOwner::Query { parent, index } = owner else {
+            return;
+        };
+        let children = &mut self.locks.get_mut(&parent).unwrap().children;
+        let removed = children.swap_remove(index);
+        debug_assert_eq!(removed, query);
+        if let Some(&moved) = children.get(index) {
+            self.locks.get_mut(&moved).unwrap().owner = LockOwner::Query { parent, index };
         }
     }
 }
 
-#[derive(Clone, Debug)]
-struct SmallSet<T, const N: usize>(SmallVec<[T; N]>);
+/// The lock for one query in [`DependencyGraph::locks`].
+#[derive(Debug)]
+struct Lock {
+    owner: LockOwner,
+    /// Queries that transferred their locks directly to this query.
+    /// If `A` transferred to `B` and `B` to `C`, `C` lists only `B`. Releasing `C`
+    /// visits `B`'s children to find `A`.
+    children: ThinVec<DatabaseKeyIndex>,
+}
 
-impl<T, const N: usize> SmallSet<T, N>
-where
-    T: PartialEq,
-{
-    const fn new() -> Self {
-        Self(SmallVec::new_const())
-    }
-
-    fn push(&mut self, value: T) {
-        debug_assert!(!self.0.contains(&value));
-
-        self.0.push(value);
-    }
-
-    fn remove(&mut self, value: &T) -> bool {
-        if let Some(index) = self.0.iter().position(|x| x == value) {
-            self.0.swap_remove(index);
-            true
-        } else {
-            false
+impl Lock {
+    fn new(thread: ThreadId) -> Self {
+        Self {
+            owner: LockOwner::Thread(thread),
+            children: ThinVec::new(),
         }
     }
-
-    fn iter(&self) -> std::slice::Iter<'_, T> {
-        self.0.iter()
-    }
 }
 
-impl<T, const N: usize> IntoIterator for SmallSet<T, N> {
-    type Item = T;
-    type IntoIter = smallvec::IntoIter<[T; N]>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
-}
-
-impl<'a, T, const N: usize> IntoIterator for &'a SmallSet<T, N>
-where
-    T: PartialEq,
-{
-    type Item = &'a T;
-    type IntoIter = std::slice::Iter<'a, T>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-
-impl<T, const N: usize> Default for SmallSet<T, N>
-where
-    T: PartialEq,
-{
-    fn default() -> Self {
-        Self::new()
-    }
+/// The immediate owner of a query's lock. In `A -> B -> T2`, `A`'s owner
+/// is `Query { parent: B, .. }` and `B`'s owner is `Thread(T2)`.
+#[derive(Copy, Clone, Debug)]
+enum LockOwner {
+    /// This query is the root of a lock tree owned by the given thread.
+    Thread(ThreadId),
+    /// This query transferred its lock to `parent` and moves with it.
+    Query {
+        parent: DatabaseKeyIndex,
+        /// This query's position in `locks[&parent].children`. It lets us
+        /// detach the query without searching thousands of siblings on
+        /// each iteration of a large cycle.
+        index: usize,
+    },
 }
 
 /// The state of one thread in [`DependencyGraph::waits`]. The map key is
 /// the ID of the thread that went to sleep.
 #[derive(Debug)]
 enum Wait {
+    /// Cycle detection follows this thread's dependency on `query`.
     Blocked {
-        blocked_on_id: ThreadId,
+        /// The query the thread requested, even if its lock changes hands.
+        query: DatabaseKeyIndex,
         /// The blocked thread's database handle can only wait on one query
         /// at a time, so notifying this condition variable wakes just that thread.
         condvar: Arc<Condvar>,
@@ -357,5 +362,108 @@ impl Wait {
             unreachable!("a thread can only be woken once");
         };
         condvar.notify_one();
+    }
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use crate::{Id, IngredientIndex};
+
+    fn key(i: u32) -> DatabaseKeyIndex {
+        DatabaseKeyIndex::new(IngredientIndex::new(0), Id::from_index(i))
+    }
+
+    #[test]
+    fn detaching_a_child_updates_the_moved_sibling() {
+        let mut graph = DependencyGraph::default();
+        let thread = crate::sync::current_thread_id();
+        let [root, a, b, c, leaf] = [0, 1, 2, 3, 4].map(key);
+        for child in [a, b, c] {
+            graph.attach(child, root, thread);
+        }
+        graph.attach(leaf, c, thread);
+
+        // Removing `a` moves `c` into its slot. Removing `c` must keep its own subtree.
+        graph.detach_for_execution(a, thread);
+        graph.detach_for_execution(c, thread);
+        assert_eq!(graph.locks[&root].children, [b]);
+        assert_eq!(graph.locks[&c].children, [leaf]);
+
+        graph.release(root, WaitResult::Completed);
+        assert!(graph.owner_thread(b).is_none());
+        assert_eq!(graph.owner_thread(leaf), Some(thread));
+    }
+
+    #[test]
+    fn transfer_preserves_a_wait_on_another_root_of_the_same_thread() {
+        let mut graph = DependencyGraph::default();
+        let [source, other, destination] = [0, 1, 2].map(key);
+        let current = crate::sync::current_thread_id();
+        let target = std::thread::spawn(crate::sync::current_thread_id)
+            .join()
+            .unwrap();
+        graph.locks.insert(source, Lock::new(current));
+        graph.locks.insert(other, Lock::new(current));
+        graph.waits.insert(
+            target,
+            Wait::Blocked {
+                query: other,
+                condvar: Arc::default(),
+            },
+        );
+
+        assert!(!graph.unblock_transfer_target(source, target));
+        graph.attach(source, destination, target);
+        assert!(graph.depends_on(target, current));
+        assert_eq!(graph.blocked_on(target), Some((other, current)));
+    }
+
+    #[test]
+    fn transfer_only_wakes_the_wait_on_the_moving_subtree() {
+        let mut graph = DependencyGraph::default();
+        let [source, child, other, destination] = [0, 1, 2, 3].map(key);
+        let current = crate::sync::current_thread_id();
+        let [target, middle, reader] = std::array::from_fn(|_| {
+            std::thread::spawn(crate::sync::current_thread_id)
+                .join()
+                .unwrap()
+        });
+
+        // target -> other (middle) -> child (current)
+        // reader ------------------> child (current)
+        graph.attach(child, source, current);
+        graph.locks.insert(other, Lock::new(middle));
+        for (thread, query) in [(target, other), (middle, child), (reader, child)] {
+            graph.waits.insert(
+                thread,
+                Wait::Blocked {
+                    query,
+                    condvar: Arc::default(),
+                },
+            );
+        }
+
+        assert!(graph.unblock_transfer_target(source, target));
+        graph.attach(source, destination, target);
+        assert!(matches!(
+            graph.waits[&middle],
+            Wait::Ready(WaitResult::Completed)
+        ));
+        assert_eq!(graph.blocked_on(target), Some((other, middle)));
+        assert_eq!(graph.blocked_on(reader), Some((destination, target)));
+
+        // Releasing the new owner propagates failure only to the remaining
+        // reader. The middle thread may still be waiting to take its result.
+        graph.release(destination, WaitResult::Panicked);
+        assert!(matches!(
+            graph.waits[&reader],
+            Wait::Ready(WaitResult::Panicked)
+        ));
+        assert!(matches!(
+            graph.waits[&middle],
+            Wait::Ready(WaitResult::Completed)
+        ));
+        assert_eq!(graph.blocked_on(target), Some((other, middle)));
     }
 }
