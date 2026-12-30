@@ -65,7 +65,7 @@ where
         let database_key_index = ingredient.database_key_index(key);
 
         zalsas.unwind_if_revision_cancelled();
-        let _claim_guard = match ingredient
+        let claim_guard = match ingredient
             .sync_table
             .try_claim(zalsas, key, Reentrancy::Deny)
         {
@@ -86,6 +86,7 @@ where
         {
             // A value produced by another query wins this revision.
             let QueryOriginRef::Assigned(owner) = old_memo.header.origin() else {
+                claim_guard.complete_without_execution();
                 return;
             };
             debug_assert_eq!(owner, active_query_key);
@@ -146,6 +147,7 @@ where
 
         // Record that the current query *specified* a value for this cell.
         zalsa_local.add_output(database_key_index);
+        claim_guard.complete_without_execution();
     }
 }
 

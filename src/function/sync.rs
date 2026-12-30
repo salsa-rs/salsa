@@ -285,7 +285,7 @@ impl<'me> ClaimGuard<'me> {
         DatabaseKeyIndex::new(self.shard.ingredient, self.key_index)
     }
 
-    /// End the claim after `fetch_cold` verified the existing memo.
+    /// End the claim without running the query.
     ///
     /// If we claimed `A` while `B` owned `A`'s lock, restore `Transferred`.
     pub(super) fn complete_without_execution(self) {

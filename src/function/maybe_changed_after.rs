@@ -184,6 +184,7 @@ where
             // Load the current memo after claiming the query because it may have changed while
             // this query was blocked on another thread.
             let Some(old_memo) = memo_slot.get_erased() else {
+                claim_guard.complete_without_execution();
                 return ColdResult::Verified(VerifyResult::changed());
             };
 
@@ -202,11 +203,13 @@ where
                 #[cfg(feature = "detailed-trace")]
                 old_memo.has_value(),
             ) {
-                return ColdResult::Verified(if old_header.revisions.changed_at > revision {
+                let result = if old_header.revisions.changed_at > revision {
                     VerifyResult::changed()
                 } else {
                     VerifyResult::unchanged_for_memo(&old_header.revisions)
-                });
+                };
+                claim_guard.complete_without_execution();
+                return ColdResult::Verified(result);
             }
 
             // If the memo is not provisional, the generic continuation can check whether it has
@@ -218,6 +221,7 @@ where
                     old_memo,
                 }
             } else {
+                claim_guard.complete_without_execution();
                 ColdResult::Verified(VerifyResult::changed())
             }
         }
@@ -239,6 +243,7 @@ where
                 let old_memo = old_memo.downcast::<C>();
 
                 if old_memo.value.is_none() {
+                    claim_guard.complete_without_execution();
                     return Some(VerifyResult::changed());
                 }
 
