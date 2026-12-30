@@ -509,18 +509,17 @@ impl QueryStack {
         // Ordinary immutable assignments can verify themselves by durability. Cycle
         // heads finish through pop_detached_completion and need their output edges to
         // advance the revision of assignments that may still be provisional.
+        let edges = edges.as_slice();
         #[cfg(not(feature = "persistence"))]
-        if completion.durability == Durability::NEVER_CHANGE
-            && completion.verified_final
-            && iteration.is_default()
-        {
+        let edges = {
+            let discard = completion.durability == Durability::NEVER_CHANGE
+                && completion.verified_final
+                && iteration.is_default();
             #[cfg(feature = "accumulator")]
-            if completion.accumulated_inputs.load().is_any() {
-                return completion.finish_edges(edges);
-            }
-            return completion.finish_edges([].into_iter());
-        }
-        completion.finish_edges(edges)
+            let discard = discard && !completion.accumulated_inputs.load().is_any();
+            if discard { &[][..] } else { edges }
+        };
+        completion.finish_edges(edges.iter().copied())
     }
 
     pub(crate) fn pop_detached_completion(
