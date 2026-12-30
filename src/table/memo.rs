@@ -107,29 +107,7 @@ impl MemoEntryType {
 
 /// Pointee marker for erased memo pointers; never instantiated or dereferenced.
 #[derive(Debug)]
-pub(crate) struct DummyMemo;
-
-impl Memo for DummyMemo {
-    fn has_value(&self) -> bool {
-        unreachable!("DummyMemo is never stored in a memo table")
-    }
-
-    fn remove_outputs(&self, _zalsa: &Zalsa, _executor: DatabaseKeyIndex) {}
-
-    #[cfg(feature = "salsa_unstable")]
-    fn memory_usage(&self) -> crate::database::MemoInfo {
-        crate::database::MemoInfo {
-            debug_name: "dummy",
-            output: crate::database::SlotInfo {
-                debug_name: "dummy",
-                size_of_metadata: 0,
-                size_of_fields: 0,
-                heap_size_of_fields: None,
-                memos: Vec::new(),
-            },
-        }
-    }
-}
+pub(crate) enum DummyMemo {}
 
 /// A page stores both the pointer and the length of its ingredient's
 /// immutable type list, so memo lookup need not load a separate vector header.
@@ -383,12 +361,6 @@ impl MemoEntry {
         let memo = NonNull::new(memo)?;
         // SAFETY: Our preconditions.
         Some(unsafe { Box::from_raw((type_.to_dyn_fn)(memo).as_ptr()) })
-    }
-}
-
-impl Drop for DummyMemo {
-    fn drop(&mut self) {
-        unreachable!("should never get here")
     }
 }
 
