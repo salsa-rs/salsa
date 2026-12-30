@@ -504,7 +504,23 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        completion.finish_edges(active_query.input_outputs.drain())
+        let edges = active_query.input_outputs.drain();
+
+        // Ordinary immutable assignments can verify themselves by durability. Cycle
+        // heads finish through pop_detached_completion and need their output edges to
+        // advance the revision of assignments that may still be provisional.
+        #[cfg(not(feature = "persistence"))]
+        if completion.durability == Durability::NEVER_CHANGE
+            && completion.verified_final
+            && iteration.is_default()
+        {
+            #[cfg(feature = "accumulator")]
+            if completion.accumulated_inputs.load().is_any() {
+                return completion.finish_edges(edges);
+            }
+            return completion.finish_edges([].into_iter());
+        }
+        completion.finish_edges(edges)
     }
 
     pub(crate) fn pop_detached_completion(
