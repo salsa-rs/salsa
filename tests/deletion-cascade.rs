@@ -66,16 +66,14 @@ fn basic() {
 
     // Creates only 2 tracked structs in this revision, should delete 1
     //
-    // Expect to see 6 DidDiscard events. Three from the primary struct:
+    // Expect to see 4 DidDiscard events. Two from the primary struct:
     //
     // * the struct itself
-    // * the struct's field
     // * the `contribution_from_struct` result
     //
-    // and then 3 more from the struct created by `contribution_from_struct`:
+    // and then 2 more from the struct created by `contribution_from_struct`:
     //
     // * the struct itself
-    // * the struct's field
     // * the `copy_field` result
 
     input.set_field(&mut db).to(2);
@@ -83,7 +81,6 @@ fn basic() {
     db.assert_logs(expect![[r#"
         [
             "intermediate_result(MyInput { [salsa id]: Id(0), field: 2 })",
-            "salsa_event(WillDiscardStaleOutput { execute_key: create_tracked_structs(Id(0)), output_key: MyTracked(Id(82)) })",
             "salsa_event(DidDiscard { key: MyTracked(Id(82)) })",
             "salsa_event(DidDiscard { key: contribution_from_struct(Id(82)) })",
             "salsa_event(DidDiscard { key: MyTracked(Id(85)) })",

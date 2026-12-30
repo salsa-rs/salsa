@@ -71,7 +71,7 @@ impl ActiveQuery {
     ) {
         assert!(self.input_outputs.is_empty());
 
-        // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
+        // Copy over outputs for validation. Inputs are recorded when the previous
         // result is read, either through dependency flattening or cycle recovery.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
@@ -504,7 +504,22 @@ impl QueryStack {
             push_len,
         );
         let completion = active_query.prepare_completion(iteration, false);
-        completion.finish_edges(active_query.input_outputs.drain())
+        let edges = active_query.input_outputs.drain();
+
+        // Ordinary immutable assignments can verify themselves by durability. Cycle
+        // heads finish through pop_detached_completion and need their output edges to
+        // advance the revision of assignments that may still be provisional.
+        let edges = edges.as_slice();
+        #[cfg(not(feature = "persistence"))]
+        let edges = {
+            let discard = completion.durability == Durability::NEVER_CHANGE
+                && completion.verified_final
+                && iteration.is_default();
+            #[cfg(feature = "accumulator")]
+            let discard = discard && !completion.accumulated_inputs.load().is_any();
+            if discard { &[][..] } else { edges }
+        };
+        completion.finish_edges(edges.iter().copied())
     }
 
     pub(crate) fn pop_detached_completion(

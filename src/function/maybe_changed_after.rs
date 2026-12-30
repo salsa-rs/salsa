@@ -562,6 +562,7 @@ fn maybe_changed_after_cold_cycle(
     }
 }
 
+#[inline]
 fn deep_verify_edges(
     db: &QueryDb<'_, dyn Database>,
     #[allow(unused)] old_revisions: &QueryRevisions,

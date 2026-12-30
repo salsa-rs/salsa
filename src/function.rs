@@ -27,7 +27,6 @@ use crate::{Cycle, Id, Revision};
 mod accumulated;
 mod backdate;
 mod delete;
-mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;
@@ -398,12 +397,8 @@ impl<C: Configuration> IngredientImpl<C> {
         &'db self,
         zalsa: &'db Zalsa,
         id: Id,
-        mut memo: memo::Memo<C>,
+        memo: memo::Memo<C>,
     ) -> &'db memo::Memo<C> {
-        if let Some(tracked_struct_ids) = memo.header.revisions.tracked_struct_ids_mut() {
-            tracked_struct_ids.shrink_to_fit();
-        }
-
         // The table and the queue that keeps displaced memos alive must belong
         // to the same database. Only Salsa can implement the lookup.
         let (table, index) = self.memo_slot_lookup.lookup(zalsa, id);
@@ -555,12 +550,6 @@ where
         let database_key_index = self.database_key_index(output_key);
         let memo_slot = self.memo_slot(zalsa, output_key);
         specify::validate_specified_value(zalsa, executor, database_key_index, memo_slot);
-    }
-
-    unsafe fn remove_stale_output(&self, _zalsa: &Zalsa, _stale_output_key: crate::Id) {
-        // This function is invoked when a query Q specifies the value for `stale_output_key` in rev 1,
-        // but not in rev 2. We don't do anything in this case, we just leave the (now stale) memo.
-        // Since its `verified_at` field has not changed, it will be considered dirty if it is invoked.
     }
 
     fn requires_reset_for_new_revision(&self) -> bool {

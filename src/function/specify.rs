@@ -1,6 +1,3 @@
-#[cfg(feature = "accumulator")]
-use crate::accumulator::accumulated_map::InputAccumulatedValues;
-use crate::active_query::CompletedQuery;
 use crate::attach::QueryDb;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
@@ -102,40 +99,31 @@ where
         }
 
         let is_provisional = !cycle_heads.is_empty();
-        let mut completed_query = CompletedQuery {
-            revisions: QueryRevisions {
-                changed_at: current_deps.changed_at,
-                durability: current_deps.durability,
-                origin_and_extra: OriginAndExtra::assigned(active_query_key),
-                #[cfg(feature = "accumulator")]
-                accumulated_inputs: Default::default(),
-                verified_final: AtomicBool::new(!is_provisional),
-            },
-            stale_tracked_structs: Vec::new(),
+        let mut revisions = QueryRevisions {
+            changed_at: current_deps.changed_at,
+            durability: current_deps.durability,
+            origin_and_extra: OriginAndExtra::assigned(active_query_key),
+            #[cfg(feature = "accumulator")]
+            accumulated_inputs: Default::default(),
+            verified_final: AtomicBool::new(!is_provisional),
         };
         if is_provisional {
             // Assigned memos aren't cycle heads, so only their inherited head stamps matter.
-            completed_query
-                .revisions
-                .set_cycle_heads(cycle_heads, Default::default());
+            revisions.set_cycle_heads(cycle_heads, Default::default());
         }
 
         if let Some(old_memo) = old_memo {
-            completed_query
-                .stale_tracked_structs
-                .extend_from_slice(old_memo.header.revisions.tracked_struct_ids());
             ingredient.backdate_if_appropriate(
                 old_memo,
                 database_key_index,
-                &mut completed_query.revisions,
+                &mut revisions,
                 &value,
             );
-            old_memo
-                .header
-                .diff_outputs(zalsa, database_key_index, &completed_query);
+            // An assignment replaces the entire computation, so none of its tracked structs survive.
+            old_memo.header.remove_outputs(zalsa);
         }
 
-        let memo = Memo::new(Some(value), revision, completed_query.revisions);
+        let memo = Memo::new(Some(value), revision, revisions);
 
         crate::tracing::debug!(
             "specify: about to add memo {:#?} for key {:?}",
@@ -174,9 +162,4 @@ pub(super) fn validate_specified_value(
     }
 
     header.mark_as_verified(zalsa, database_key_index);
-    #[cfg(feature = "accumulator")]
-    header
-        .revisions
-        .accumulated_inputs
-        .store(InputAccumulatedValues::Empty);
 }

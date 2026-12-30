@@ -175,7 +175,6 @@ fn main() {
             "DidSetCancellationFlag",
             "WillCheckCancellation",
             "WillExecute { database_key: create_graph(Id(0)) }",
-            "WillDiscardStaleOutput { execute_key: create_graph(Id(0)), output_key: Node(Id(83)) }",
             "DidDiscard { key: Node(Id(83)) }",
             "DidDiscard { key: cost_to_start(Id(83)) }",
             "WillCheckCancellation",
@@ -304,7 +303,6 @@ fn test_cycle_with_fixpoint_structs() {
             "WillIterateCycle { database_key: create_tracked_in_cycle(Id(0)), iteration: 2 }",
             "WillCheckCancellation",
             "DidFinalizeCycle { database_key: create_tracked_in_cycle(Id(0)), iteration: 2 }",
-            "WillDiscardStaleOutput { execute_key: create_tracked_in_cycle(Id(0)), output_key: IterationNode(Id(82)) }",
             "DidDiscard { key: IterationNode(Id(82)) }",
         ]"#]]);
 }

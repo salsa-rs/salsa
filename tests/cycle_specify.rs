@@ -6,6 +6,7 @@ mod common;
 
 use common::{ExecuteValidateLoggerDatabase, LogDatabase};
 use expect_test::expect;
+use salsa::Database;
 
 #[salsa::tracked]
 struct Item<'db> {
@@ -55,4 +56,14 @@ fn specified_value_inherits_cycle_heads() {
             "salsa_event(WillExecute { database_key: read_specified(Id(80)) })",
             "salsa_event(DidFinalizeCycle { database_key: cycle(Id(0)), iteration: 1 })",
         ]"#]]);
+}
+
+#[test]
+fn specified_value_survives_shallow_validation() {
+    let mut db = ExecuteValidateLoggerDatabase::default();
+    assert!(cycle(&db).is_some());
+
+    db.synthetic_write(salsa::Durability::LOW);
+    let item = cycle(&db).unwrap();
+    assert_eq!(specified(&db, item), 42);
 }

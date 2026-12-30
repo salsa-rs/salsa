@@ -10,6 +10,7 @@ use crate::revision::AtomicRevision;
 use crate::sync::atomic::Ordering;
 use crate::table::lookup::MemoSlotLookup;
 use crate::table::memo::{DummyMemo, MemoSlot, MemoTableWithTypesMut, ToDynMemo};
+use crate::tracked_struct::Identity;
 use crate::zalsa::{MemoIngredientIndex, Zalsa};
 use crate::zalsa_local::{QueryOriginRef, QueryRevisions};
 use crate::{Event, EventKind, Id, Revision};
@@ -283,15 +284,15 @@ impl MemoHeader {
         }
     }
 
-    fn remove_outputs(&self, zalsa: &Zalsa) {
-        for stale_output in self.revisions.origin().outputs() {
-            stale_output.remove_stale_output(zalsa);
-        }
+    pub(super) fn remove_outputs(&self, zalsa: &Zalsa) {
+        discard_tracked_structs(zalsa, self.revisions.tracked_struct_ids());
+    }
+}
 
-        for (identity, id) in self.revisions.tracked_struct_ids() {
-            let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
-            key.remove_stale_output(zalsa);
-        }
+pub(super) fn discard_tracked_structs(zalsa: &Zalsa, structs: &[(Identity, Id)]) {
+    for (identity, id) in structs {
+        let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
+        key.remove_stale_output(zalsa);
     }
 }
 

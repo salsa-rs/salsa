@@ -465,29 +465,6 @@ impl QueryRevisions {
         self.origin_and_extra.is_derived_untracked()
     }
 
-    /// Discard dependency and output edges that a never-changing query will
-    /// never need again.
-    ///
-    /// This is called after output reconciliation so that a query that becomes
-    /// never-changing during re-execution can still preserve outputs recreated
-    /// by that execution.
-    #[cfg(not(feature = "persistence"))]
-    pub(crate) fn discard_edges_if_never_change(&mut self) {
-        if self.durability != Durability::NEVER_CHANGE
-            || !matches!(self.origin(), QueryOriginRef::Derived(_))
-            || !self.cycle_heads().is_empty()
-        {
-            return;
-        }
-
-        #[cfg(feature = "accumulator")]
-        if self.accumulated_inputs.load().is_any() {
-            return;
-        }
-
-        self.origin_and_extra.clear_edges();
-    }
-
     #[cfg(feature = "salsa_unstable")]
     pub(crate) fn allocation_size(&self) -> usize {
         let QueryRevisions {
@@ -579,9 +556,8 @@ struct QueryRevisionsExtraInner {
     ///   revision did not, there will still be a map entry
     ///   for S. This is because queries only ever grow the map
     ///   and they start with the same entries as from the
-    ///   previous revision. To handle this, `diff_outputs` compares
-    ///   the structs from the old/new revision and retains
-    ///   only entries that appeared in the new revision.
+    ///   previous revision. To handle this, `IdentityMap::drain` separates
+    ///   the active IDs from the stale IDs to delete.
     //
     // TODO: We only need to serialize the IDs of tracked structs that
     // are actually going to be serialized. Those that are not will
@@ -806,14 +782,6 @@ impl QueryRevisions {
             .map(|extra| &*extra.tracked_struct_ids)
             .unwrap_or_default()
     }
-
-    /// Returns a mutable reference to the `IdentityMap` for this query, or `None` if the map is empty.
-    pub fn tracked_struct_ids_mut(&mut self) -> Option<&mut ThinVec<(Identity, Id)>> {
-        self.origin_and_extra
-            .extra_mut()
-            .map(|extra| &mut extra.tracked_struct_ids)
-            .filter(|tracked_struct_ids| !tracked_struct_ids.is_empty())
-    }
 }
 
 /// Tracks the way that a memoized value for a query was created.
@@ -849,11 +817,7 @@ impl<'a> QueryOriginRef<'a> {
 
     /// Indices for queries *written* by this query (if any)
     pub(crate) fn outputs(self) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'a> {
-        let opt_edges = match self {
-            QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) => Some(edges),
-            QueryOriginRef::Assigned(_) => None,
-        };
-        opt_edges.into_iter().flat_map(output_edges)
+        self.edges().iter_outputs().map(QueryEdge::key)
     }
 
     #[inline]
@@ -1187,25 +1151,6 @@ impl OriginAndExtra {
         }
 
         self.extra_mut().unwrap()
-    }
-
-    #[cfg(not(feature = "persistence"))]
-    fn clear_edges(&mut self) {
-        // Avoid rebuilding the allocation when there are no edges to remove.
-        if self.metadata == 0 {
-            return;
-        }
-
-        let kind = match self.tag.origin().kind() {
-            QueryOriginKind::Assigned => panic!("assigned query origins have no edges"),
-            QueryOriginKind::Derived => DerivedOriginKind::Derived,
-            QueryOriginKind::DerivedUntracked => DerivedOriginKind::DerivedUntracked,
-        };
-
-        let extra = self
-            .extra_mut()
-            .map(|extra| std::mem::replace(extra, QueryRevisionsExtraInner::empty()));
-        *self = Self::new_derived_with_kind([].into_iter(), kind, QueryRevisionsExtra(extra));
     }
 
     const fn is_derived_untracked(&self) -> bool {
@@ -1875,15 +1820,6 @@ pub enum QueryEdgeKind {
     Output,
 }
 
-/// Returns the (tracked) outputs that were executed in computing this memoized value.
-///
-/// These will always be in execution order.
-pub(crate) fn output_edges(
-    input_outputs: QueryEdges<'_>,
-) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'_> {
-    input_outputs.iter_outputs().map(QueryEdge::key)
-}
-
 /// When a query is pushed onto the `active_query` stack, this guard
 /// is returned to represent its slot. The guard can be used to pop
 /// the query from the stack -- in the case of unwinding, the guard's
@@ -2391,37 +2327,6 @@ mod tests {
 
         assert!(!edges.is_packed());
         assert_eq!(edges.iter().collect::<Vec<_>>(), vec![wide]);
-    }
-
-    #[cfg(all(not(feature = "persistence"), not(feature = "shuttle")))]
-    #[test]
-    fn clearing_edges_preserves_co_allocated_extra() {
-        let packed = QueryEdge::input(key(231, 10_842_122, 41));
-        let wide = QueryEdge::input(key(PackedQueryEdge::INGREDIENT_MASK + 1, 10_842_123, 42));
-
-        for edge in [packed, wide] {
-            let mut extra = QueryRevisionsExtraInner::empty();
-            extra.cycle_converged = true;
-            let mut origin = OriginAndExtra::derived_untracked(
-                [edge].into_iter(),
-                QueryRevisionsExtra(Some(extra)),
-            );
-
-            origin.clear_edges();
-
-            assert!(origin.extra().unwrap().cycle_converged);
-            let QueryOriginRef::DerivedUntracked(edges) = origin.origin() else {
-                panic!("expected untracked derived origin");
-            };
-            assert!(edges.is_packed());
-            assert!(edges.iter().next().is_none());
-            assert_eq!(
-                origin.allocation_size(),
-                SliceWithHeader::<QueryRevisionsExtraInner, PackedQueryEdge>::layout(0)
-                    .0
-                    .size()
-            );
-        }
     }
 
     #[cfg(not(feature = "shuttle"))]
