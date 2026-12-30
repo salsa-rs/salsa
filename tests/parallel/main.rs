@@ -24,6 +24,7 @@ mod cycle_panic;
 mod cycle_provisional_depending_on_itself;
 mod cycle_transfer;
 mod cycle_transfer_owner_panic;
+mod cycle_transfer_resumed;
 mod lru_eviction_cancels_cycle;
 mod memo_table_first_insert;
 mod memo_table_promotion;

@@ -77,7 +77,7 @@
 use rustc_hash::FxHashMap;
 use thin_vec::ThinVec;
 
-use crate::function::{SyncGuard, SyncOwner};
+use crate::function::SyncGuard;
 use crate::hash::FxIndexMap;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::WaitResult;
@@ -203,14 +203,10 @@ impl DependencyGraph {
         query: DatabaseKeyIndex,
         current_thread: ThreadId,
         new_owner: DatabaseKeyIndex,
-        new_owner_id: SyncOwner,
+        new_thread: ThreadId,
         guard: SyncGuard,
         local: &ZalsaLocal,
     ) -> Option<WaitResult> {
-        let new_thread = match new_owner_id {
-            SyncOwner::Thread(thread) => thread,
-            SyncOwner::Transferred => me.owner_thread(new_owner).expect("missing transfer target"),
-        };
         debug_assert!(me.depends_on(new_thread, current_thread));
 
         // The new owner's only wait path ends at us. If it enters the

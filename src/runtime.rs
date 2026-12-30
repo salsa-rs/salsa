@@ -318,7 +318,7 @@ impl Runtime {
         &self,
         query: DatabaseKeyIndex,
         new_owner_key: DatabaseKeyIndex,
-        new_owner_id: SyncOwner,
+        new_owner_id: ThreadId,
         guard: SyncGuard,
         local: &ZalsaLocal,
     ) -> Option<WaitResult> {

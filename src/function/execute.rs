@@ -29,8 +29,8 @@ where
     ///
     /// # Returns
     /// The newly computed memo or `None` if this query is part of a larger cycle
-    /// and `execute` blocked on a cycle head running on another thread. In this case,
-    /// the memo is potentially outdated and needs to be refetched.
+    /// and its outer cycle head could make progress on another thread.
+    /// In this case the caller must refetch the memo.
     #[inline(never)]
     pub(super) fn execute<'db>(
         &'db self,

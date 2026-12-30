@@ -196,21 +196,32 @@ impl SyncTable {
         )
     }
 
-    /// Marks `key_index` as a transfer target.
-    ///
-    /// Returns the current `SyncOwner`. The target must be on this thread or
-    /// depend on it so that it cannot finish before we attach the transferred lock.
-    pub(super) fn mark_as_transfer_target(&self, key_index: Id) -> Option<SyncOwner> {
+    /// Mark the query as a transfer target if it still runs on this thread
+    /// or on a thread waiting for us.
+    fn mark_as_transfer_target(&self, zalsa: &Zalsa, key_index: Id) -> Option<thread::ThreadId> {
         let hash = FxBuildHasher.hash_one(key_index);
         let mut syncs = self.shard_for(hash).syncs.lock();
-        syncs
-            .find_mut(hash, |state| state.key == key_index)
-            .map(|state| {
-                // Even if nobody waits on this query directly, ClaimGuard::release
-                // must release the locks transferred to it and wake their readers.
-                state.needs_release = true;
-                state.owner
-            })
+        let state = syncs.find_mut(hash, |state| state.key == key_index)?;
+        let SyncOwner::Thread(thread) = state.owner else {
+            return None;
+        };
+
+        // Suppose `B` waits for `X`, whose lock belongs to `A`. Salsa chooses
+        // `B` as the outer cycle head for `A`. But `A`'s recovery function can
+        // run `X` again and wake `B`. Recheck that waiting for `B` would
+        // still deadlock. We run no more queries before transferring the lock.
+        let query = DatabaseKeyIndex::new(self.ingredient, key_index);
+        if !matches!(
+            zalsa.runtime().prepare_to_block(query, state.owner),
+            BlockResult::Cycle
+        ) {
+            return None;
+        }
+
+        // Even if nobody waits on this query directly, ClaimGuard::release
+        // must release the locks transferred to it and wake their readers.
+        state.needs_release = true;
+        Some(thread)
     }
 }
 
@@ -309,7 +320,8 @@ impl<'me> ClaimGuard<'me> {
     }
 
     /// After publishing the memo, transfer the lock to the outer cycle head, if any.
-    /// Returns true if we blocked on the new owner and must refetch the memo.
+    /// Returns true if the caller must refetch the memo because we waited
+    /// for the new owner or it could already make progress independently.
     ///
     /// Panics if this thread waited on an owner that panicked.
     #[must_use]
@@ -319,14 +331,7 @@ impl<'me> ClaimGuard<'me> {
             return false;
         };
 
-        let result = self.transfer(new_owner);
-        // The lock has been transferred. Disarm this guard before propagating
-        // a panic so unwinding cannot release the claim again.
-        std::mem::forget(self);
-        if matches!(result, Some(WaitResult::Panicked)) {
-            crate::Cancelled::PropagatedPanic.throw();
-        }
-        result.is_some()
+        self.transfer(new_owner)
     }
 
     #[inline]
@@ -363,20 +368,22 @@ impl<'me> ClaimGuard<'me> {
 
     #[cold]
     #[inline(never)]
-    fn transfer(&self, new_owner: DatabaseKeyIndex) -> Option<WaitResult> {
-        let hash = self.hash();
-
-        // The target cannot finish while we transfer the lock. It is either
-        // on this thread or waiting for it, possibly through another query.
-        let new_owner_thread_id = self
+    fn transfer(self, new_owner: DatabaseKeyIndex) -> bool {
+        let Some(new_owner_thread_id) = self
             .zalsa()
             .lookup_ingredient(new_owner.ingredient_index())
             .as_function()
             .expect("lock owners must be function ingredients")
             .sync_table()
-            .mark_as_transfer_target(new_owner.key_index())
-            .expect("transfer target must be claimed");
+            .mark_as_transfer_target(self.zalsa(), new_owner.key_index())
+        else {
+            // The value we read from the outer cycle head was provisional.
+            // Retry the read so we don't return it to the caller.
+            self.release_completed();
+            return true;
+        };
 
+        let hash = self.hash();
         let mut syncs = self.shard.syncs.lock();
 
         let self_key = self.database_key_index();
@@ -389,13 +396,20 @@ impl<'me> ClaimGuard<'me> {
             .expect("missing transfer source");
         state.owner = SyncOwner::Transferred;
 
-        self.zalsa().runtime().transfer_lock(
+        let result = self.zalsa().runtime().transfer_lock(
             self_key,
             new_owner,
             new_owner_thread_id,
             syncs,
             self.zalsa_local(),
-        )
+        );
+        // The lock has been transferred. Disarm this guard before propagating
+        // a panic so unwinding cannot release the claim again.
+        std::mem::forget(self);
+        if matches!(result, Some(WaitResult::Panicked)) {
+            crate::Cancelled::PropagatedPanic.throw();
+        }
+        result.is_some()
     }
 
     #[cold]
