@@ -102,7 +102,6 @@ macro_rules! setup_tracked_struct {
             $zalsa:ident,
             $zalsa_struct:ident,
             $Configuration:ident,
-            $CACHE:ident,
             $Db:ident,
             $Revision:ident,
         ]
