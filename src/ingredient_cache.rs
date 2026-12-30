@@ -10,17 +10,14 @@ use crate::zalsa::Zalsa;
 
 type Invariant<T> = PhantomData<fn(T) -> T>;
 
-#[cfg(not(feature = "shuttle"))]
-pub use IngredientCache as StaticIngredientCache;
-
 /// Generated statics live across Shuttle executions. A warm cache skips the
 /// atomic store on the first lookup, shifting all subsequent scheduling points.
 /// Keep one cache per execution, shared by all its threads.
 #[cfg(feature = "shuttle")]
-pub struct StaticIngredientCache<I>(shuttle::lazy_static::Lazy<IngredientCache<I>>);
+pub struct ShuttleIngredientCache<I>(shuttle::lazy_static::Lazy<IngredientCache<I>>);
 
 #[cfg(feature = "shuttle")]
-impl<I> StaticIngredientCache<I> {
+impl<I> ShuttleIngredientCache<I> {
     pub const fn new() -> Self {
         Self(shuttle::lazy_static::Lazy::new(IngredientCache::new))
     }
@@ -34,7 +31,7 @@ impl<I> StaticIngredientCache<I> {
 }
 
 #[cfg(feature = "shuttle")]
-impl<I> Default for StaticIngredientCache<I> {
+impl<I> Default for ShuttleIngredientCache<I> {
     fn default() -> Self {
         Self::new()
     }

@@ -350,7 +350,10 @@ pub mod plumbing {
     pub use crate::durability::Durability;
     pub use crate::id::{AsId, FromId, FromIdWithDb, Id};
     pub use crate::ingredient::{Ingredient, Location};
-    pub use crate::ingredient_cache::StaticIngredientCache as IngredientCache;
+    #[cfg(not(feature = "shuttle"))]
+    pub use crate::ingredient_cache::IngredientCache;
+    #[cfg(feature = "shuttle")]
+    pub use crate::ingredient_cache::ShuttleIngredientCache as IngredientCache;
     pub use crate::interned::{HashEqLike, Lookup};
     pub use crate::key::DatabaseKeyIndex;
     pub use crate::revision::{AtomicRevision, Revision};
