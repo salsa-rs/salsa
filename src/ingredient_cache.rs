@@ -146,6 +146,7 @@ mod tests {
     use super::*;
     use crate as salsa;
     use crate::accumulator::IngredientImpl;
+    use crate::ingredient::Ingredient;
     use crate::zalsa::HasJar;
 
     #[salsa::accumulator]
@@ -169,7 +170,7 @@ mod tests {
 
         let item = cache.get(&b);
         let index = cache.index.load(Ordering::Relaxed);
-        assert_eq!(index, item.index().as_u32());
+        assert_eq!(index, item.ingredient_index().as_u32());
         assert!(a.shared_ingredient(index).is_some());
         assert!(b.shared_ingredient(index).is_some());
         assert!(std::ptr::eq(cache.get(&b), item));

@@ -33,9 +33,7 @@ where
         // are read from outside of salsa anyway so this is not a big deal.
         zalsa_local.report_untracked_read(zalsa.current_revision());
 
-        let Some(accumulator) = <accumulator::IngredientImpl<A>>::from_zalsa(zalsa) else {
-            return vec![];
-        };
+        let accumulator = zalsa.ingredient_index_of::<accumulator::IngredientImpl<A>>();
         let mut output = vec![];
 
         // First ensure the result is up to date
@@ -68,7 +66,7 @@ where
             let (accumulated_map, input) =
                 unsafe { ingredient.accumulated(db.view().into(), k.key_index()) };
             if let Some(accumulated_map) = accumulated_map {
-                accumulated_map.extend_with_accumulated(accumulator.index(), &mut output);
+                accumulated_map.extend_with_accumulated(accumulator, &mut output);
             }
             // Skip over the inputs because we know that the entire sub-graph has no accumulated values
             if input.is_empty() {
