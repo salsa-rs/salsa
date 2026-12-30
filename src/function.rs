@@ -229,10 +229,21 @@ impl<'db> FunctionIngredientRef<'db> {
     }
 }
 
-pub(crate) trait FunctionIngredient: Send + Sync {
+trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
 
     fn memo_entry_type(&self) -> MemoEntryType;
+
+    /// Refresh the memo for `key` and return its header without reporting a tracked read.
+    ///
+    /// # Safety
+    /// `db` must own this ingredient.
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_memo_header<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db memo::MemoHeader;
 
     fn sync_table(&self) -> &SyncTable;
 
@@ -433,6 +444,18 @@ where
         self.memo_slot(zalsa, input).get_erased()
     }
 
+    #[cfg(feature = "accumulator")]
+    unsafe fn refresh_memo_header<'db>(
+        &'db self,
+        db: RawDatabase<'db>,
+        key: Id,
+    ) -> &'db memo::MemoHeader {
+        // SAFETY: The caller guarantees that the database owns this ingredient.
+        let db = unsafe { self.db_view(db) };
+        let (memo, _) = self.refresh_memo(&QueryDb::new(db), key);
+        &memo.header
+    }
+
     fn sync_table(&self) -> &SyncTable {
         &self.sync_table
     }
@@ -566,20 +589,6 @@ where
 
     fn memo_table_types(&self) -> &MemoTableTypes {
         unreachable!("function does not allocate pages")
-    }
-
-    #[cfg(feature = "accumulator")]
-    unsafe fn accumulated<'db>(
-        &'db self,
-        db: RawDatabase<'db>,
-        key_index: Id,
-    ) -> (
-        Option<&'db crate::accumulator::accumulated_map::AccumulatedMap>,
-        crate::accumulator::accumulated_map::InputAccumulatedValues,
-    ) {
-        // SAFETY: The `db` belongs to the ingredient as per caller invariant
-        let db = unsafe { self.db_view(db) };
-        self.accumulated_map(db, key_index)
     }
 
     fn is_persistable(&self) -> bool {

@@ -1,5 +1,4 @@
-use crate::accumulator::accumulated_map::{AccumulatedMap, InputAccumulatedValues};
-use crate::accumulator::{self};
+use crate::accumulator;
 use crate::attach::QueryDb;
 use crate::function::{Configuration, IngredientImpl};
 use crate::hash::FxHashSet;
@@ -61,15 +60,18 @@ where
                 continue;
             }
 
-            // Extend `output` with any values accumulated by `k`.
-            // SAFETY: `db` owns the `ingredient`
-            let (accumulated_map, input) =
-                unsafe { ingredient.accumulated(db.view().into(), k.key_index()) };
+            // SAFETY: We looked up the function in this database.
+            let header = unsafe {
+                function
+                    .ingredient
+                    .refresh_memo_header(db.view().into(), k.key_index())
+            };
+            let accumulated_map = header.revisions.accumulated();
             if let Some(accumulated_map) = accumulated_map {
                 accumulated_map.extend_with_accumulated(accumulator, &mut output);
             }
             // Skip over the inputs because we know that the entire sub-graph has no accumulated values
-            if input.is_empty() {
+            if header.revisions.accumulated_inputs.load().is_empty() {
                 continue;
             }
 
@@ -79,13 +81,7 @@ where
             // output vector, we want to push in execution order, so reverse order to
             // ensure the first child that was executed will be the first child popped
             // from the stack.
-            let Some(origin) = function
-                .memo(zalsa, k.key_index())
-                .map(|memo| memo.header().origin())
-            else {
-                continue;
-            };
-
+            let origin = header.origin();
             if let QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) = origin
             {
                 stack.reserve(edges.len());
@@ -104,17 +100,5 @@ where
         }
 
         output
-    }
-
-    pub(super) fn accumulated_map<'db>(
-        &'db self,
-        db: &'db C::DbView,
-        key: Id,
-    ) -> (Option<&'db AccumulatedMap>, InputAccumulatedValues) {
-        let (memo, _) = self.refresh_memo(&QueryDb::new(db), key);
-        (
-            memo.header.revisions.accumulated(),
-            memo.header.revisions.accumulated_inputs.load(),
-        )
     }
 }
