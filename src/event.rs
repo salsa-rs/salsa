@@ -80,15 +80,6 @@ pub enum EventKind {
     /// and panic with a sentinel value of type [`Cancelled`](`crate::Cancelled`).
     DidSetCancellationFlag,
 
-    /// Discovered that a query used to output a given output but no longer does.
-    WillDiscardStaleOutput {
-        /// Key for the query that is executing and which no longer outputs the given value.
-        execute_key: DatabaseKeyIndex,
-
-        /// Key for the query that is no longer output
-        output_key: DatabaseKeyIndex,
-    },
-
     /// Tracked structs or memoized data were discarded (freed).
     DidDiscard {
         /// Value being discarded.

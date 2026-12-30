@@ -27,7 +27,6 @@ use crate::{Cycle, Id, Revision};
 mod accumulated;
 mod backdate;
 mod delete;
-mod diff_outputs;
 mod eviction;
 mod execute;
 mod fetch;

@@ -567,21 +567,9 @@ struct QueryRevisionsExtraInner {
 
     /// The ids of tracked structs created by this query.
     ///
-    /// This table plays an important role when queries are
-    /// re-executed:
-    /// * A clone of this field is used as the initial set of
-    ///   `TrackedStructId`s for the query on the next execution.
-    /// * The query will thus re-use the same ids if it creates
-    ///   tracked structs with the same `KeyStruct` as before.
-    ///   It may also create new tracked structs.
-    /// * One tricky case involves deleted structs. If
-    ///   the old revision created a struct S but the new
-    ///   revision did not, there will still be a map entry
-    ///   for S. This is because queries only ever grow the map
-    ///   and they start with the same entries as from the
-    ///   previous revision. To handle this, `diff_outputs` compares
-    ///   the structs from the old/new revision and retains
-    ///   only entries that appeared in the new revision.
+    /// Re-execution seeds the identity map with these IDs so that recreating
+    /// a tracked struct reuses its ID. When the query completes, the map
+    /// separates active IDs for the new memo from stale IDs to delete.
     //
     // TODO: We only need to serialize the IDs of tracked structs that
     // are actually going to be serialized. Those that are not will
@@ -849,11 +837,7 @@ impl<'a> QueryOriginRef<'a> {
 
     /// Indices for queries *written* by this query (if any)
     pub(crate) fn outputs(self) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'a> {
-        let opt_edges = match self {
-            QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) => Some(edges),
-            QueryOriginRef::Assigned(_) => None,
-        };
-        opt_edges.into_iter().flat_map(output_edges)
+        self.edges().iter_outputs().map(QueryEdge::key)
     }
 
     #[inline]
@@ -1873,15 +1857,6 @@ impl std::fmt::Debug for QueryEdges<'_> {
 pub enum QueryEdgeKind {
     Input,
     Output,
-}
-
-/// Returns the (tracked) outputs that were executed in computing this memoized value.
-///
-/// These will always be in execution order.
-pub(crate) fn output_edges(
-    input_outputs: QueryEdges<'_>,
-) -> impl DoubleEndedIterator<Item = DatabaseKeyIndex> + use<'_> {
-    input_outputs.iter_outputs().map(QueryEdge::key)
 }
 
 /// When a query is pushed onto the `active_query` stack, this guard

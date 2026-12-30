@@ -3,7 +3,7 @@ use indexmap::map::Entry;
 use crate::active_query::CompletedQuery;
 use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
-use crate::function::memo::{Memo, MemoHeader};
+use crate::function::memo::{Memo, MemoHeader, discard_tracked_structs};
 use crate::function::{ClaimGuard, Configuration, IngredientImpl, Reentrancy};
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
@@ -84,11 +84,11 @@ where
                 &new_value,
             );
 
-            // Diff the new outputs with the old, to discard any no-longer-emitted
-            // outputs and update the tracked struct IDs for seeding the next revision.
-            old_memo
-                .header
-                .diff_outputs(zalsa, database_key_index, &completed_query);
+            discard_tracked_structs(
+                zalsa,
+                database_key_index,
+                &completed_query.stale_tracked_structs,
+            );
         }
 
         #[cfg(not(feature = "persistence"))]

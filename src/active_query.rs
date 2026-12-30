@@ -66,8 +66,9 @@ impl ActiveQuery {
     ) {
         assert!(self.input_outputs.is_empty());
 
-        // Copy over outputs for `diff_outputs`. Inputs are recorded when the previous
-        // result is read, either through dependency flattening or cycle recovery.
+        // Keep assignments from earlier iterations so they can be validated with
+        // the final result. Inputs are recorded when the previous result is read,
+        // either through dependency flattening or cycle recovery.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);

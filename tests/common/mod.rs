@@ -120,12 +120,10 @@ impl Default for DiscardLoggerDatabase {
         Self {
             storage: Storage::new(Some(Box::new({
                 let logger = logger.clone();
-                move |event| match event.kind {
-                    salsa::EventKind::WillDiscardStaleOutput { .. }
-                    | salsa::EventKind::DidDiscard { .. } => {
+                move |event| {
+                    if let salsa::EventKind::DidDiscard { .. } = event.kind {
                         logger.push_log(format!("salsa_event({:?})", event.kind));
                     }
-                    _ => {}
                 }
             }))),
             logger,
