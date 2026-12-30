@@ -32,7 +32,6 @@ pub(crate) type SyncGuard<'me> = crate::sync::MutexGuard<'me, HashTable<SyncStat
 /// the thread the exclusive right to check `A`'s memo or run `A`.
 pub(crate) struct SyncTable {
     shards: Box<[CachePadded<SyncShard>]>,
-    ingredient: IngredientIndex,
 }
 
 struct SyncShard {
@@ -81,7 +80,6 @@ impl SyncTable {
                     })
                 })
                 .collect(),
-            ingredient,
         }
     }
 
@@ -121,7 +119,7 @@ impl SyncTable {
             Entry::Vacant(_) => false,
             Entry::Occupied(occupied) => {
                 let state = occupied.get_mut();
-                let query = DatabaseKeyIndex::new(self.ingredient, key_index);
+                let query = DatabaseKeyIndex::new(shard.ingredient, key_index);
                 match zalsas
                     .zalsa()
                     .runtime()
@@ -178,7 +176,8 @@ impl SyncTable {
     ) -> bool {
         let hash = FxBuildHasher.hash_one(key_index);
         // Keep the shard locked while checking the graph so the claim can't change.
-        let syncs = self.shard_for(hash).syncs.lock();
+        let shard = self.shard_for(hash);
+        let syncs = shard.syncs.lock();
         let Some(state) = syncs.find(hash, |state| state.key == key_index) else {
             return false;
         };
@@ -189,7 +188,7 @@ impl SyncTable {
         if reentrant.can_claim_transferred(state.owner) {
             return false;
         }
-        let query = DatabaseKeyIndex::new(self.ingredient, key_index);
+        let query = DatabaseKeyIndex::new(shard.ingredient, key_index);
         matches!(
             zalsa.runtime().prepare_to_block(query, state.owner),
             BlockResult::Cycle
