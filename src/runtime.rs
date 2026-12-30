@@ -8,7 +8,8 @@ use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::sync::thread::ThreadId;
 use crate::sync::{Mutex, current_thread_id};
 use crate::table::Table;
-use crate::zalsa::Zalsa;
+use crate::zalsa::Zalsas;
+use crate::zalsa_local::ZalsaLocal;
 use crate::{Cancelled, Event, EventKind, Revision};
 
 mod dependency_graph;
@@ -71,8 +72,8 @@ pub(crate) enum BlockResult<'me> {
 }
 
 pub(crate) enum BlockTransferredResult<'me> {
-    /// The current thread is the owner of the transferred query
-    /// and it can claim it if it wants to.
+    /// Waiting would deadlock. Either we own the lock tree or its owner
+    /// depends on us. A fetch can claim the query in either case.
     ImTheOwner,
 
     /// The query is owned/running on another thread.
@@ -118,15 +119,16 @@ struct BlockedOnInner<'me> {
 }
 
 impl Running<'_> {
-    /// Blocks on the other thread to complete the computation.
+    /// Block until the caller should retry the read. A lock transfer can
+    /// wake this thread before the query finishes.
     ///
-    /// Returns `true` if the computation was successful, and `false` if the other thread was locally cancelled.
+    /// Returns `false` if the other thread was locally cancelled and `true` otherwise.
     ///
     /// # Panics
     ///
     /// If the other thread panics, this function will panic as well.
     #[must_use]
-    pub(crate) fn block_on(self, zalsa: &Zalsa) -> bool {
+    pub(crate) fn block_on(self, zalsas: Zalsas<'_>) -> bool {
         let BlockedOnInner {
             dg,
             query_mutex_guard,
@@ -135,7 +137,7 @@ impl Running<'_> {
             thread_id,
         } = *self.0;
 
-        zalsa.event(&|| {
+        zalsas.zalsa().event(&|| {
             Event::new(EventKind::WillBlockOn {
                 other_thread_id: other_id,
                 database_key,
@@ -146,8 +148,14 @@ impl Running<'_> {
             "block_on: thread {thread_id:?} is blocking on {database_key:?} in thread {other_id:?}",
         );
 
-        let result =
-            DependencyGraph::block_on(dg, thread_id, database_key, other_id, query_mutex_guard);
+        let result = DependencyGraph::block_on(
+            dg,
+            thread_id,
+            database_key,
+            other_id,
+            query_mutex_guard,
+            zalsas.local(),
+        );
 
         match result {
             WaitResult::Panicked => {
@@ -336,11 +344,9 @@ impl Runtime {
         })))
     }
 
-    /// Tries to claim ownership of a transferred query where `thread_id` is the current thread and `query`
-    /// is the query (that had its ownership transferred) to claim.
-    ///
-    /// For this operation to be reasonable, the caller must ensure that the sync table lock on `query` is not released
-    /// before this operation completes.
+    /// Checks whether `current_id` can wait for `query` after it transferred
+    /// its lock. The caller holds the sync shard and decides whether to
+    /// claim the query if waiting would deadlock.
     pub(super) fn block_transferred(
         &self,
         query: DatabaseKeyIndex,
@@ -348,7 +354,7 @@ impl Runtime {
     ) -> BlockTransferredResult<'_> {
         let dg = self.dependency_graph.lock();
 
-        let owner_thread = dg.thread_id_of_transferred_query(query, None);
+        let owner_thread = dg.owner_thread(query);
 
         let Some(owner_thread_id) = owner_thread else {
             // The query transferred its ownership but the owner has since then released the lock.
@@ -368,45 +374,17 @@ impl Runtime {
         }
     }
 
-    /// Invoked when this runtime completed computing `database_key` with
-    /// the given result `wait_result`.
-    /// This function unblocks any dependent queries and allows them
-    /// to continue executing.
-    pub(crate) fn unblock_queries_blocked_on(
-        &self,
-        database_key: DatabaseKeyIndex,
-        wait_result: WaitResult,
-    ) {
-        self.dependency_graph
-            .lock()
-            .unblock_runtimes_blocked_on(database_key, wait_result);
+    /// Release a query and its transferred locks in one graph critical section.
+    #[cold]
+    pub(super) fn release_query(&self, query: DatabaseKeyIndex, result: WaitResult) {
+        self.dependency_graph.lock().release(query, result);
     }
 
-    /// Unblocks all transferred queries that are owned by `database_key` recursively.
-    ///
-    /// Invoked when a query completes that has been marked as transfer target (it has
-    /// queries that transferred their lock ownership to it) with the given `wait_result`.
-    ///
-    /// This function unblocks any dependent queries and allows them to continue executing. The
-    /// query `database_key` is not unblocked by this function.
     #[cold]
-    pub(crate) fn unblock_transferred_queries_owned_by(
-        &self,
-        database_key: DatabaseKeyIndex,
-        wait_result: WaitResult,
-    ) {
+    pub(super) fn detach_for_execution(&self, query: DatabaseKeyIndex) {
         self.dependency_graph
             .lock()
-            .unblock_runtimes_blocked_on_transferred_queries_owned_by(database_key, wait_result);
-    }
-
-    /// Removes the ownership transfer of `query`'s lock if it exists.
-    ///
-    /// If `query` has transferred its lock ownership to another query, this function will remove that transfer,
-    /// so that `query` now owns its lock again.
-    #[cold]
-    pub(super) fn undo_transfer_lock(&self, query: DatabaseKeyIndex) {
-        self.dependency_graph.lock().undo_transfer_lock(query);
+            .detach_for_execution(query, current_thread_id());
     }
 
     /// Transfers ownership of the lock for `query` to `new_owner_key`.
@@ -424,6 +402,7 @@ impl Runtime {
         new_owner_key: DatabaseKeyIndex,
         new_owner_id: SyncOwner,
         guard: SyncGuard,
+        local: &ZalsaLocal,
     ) -> Option<WaitResult> {
         let dg = self.dependency_graph.lock();
         DependencyGraph::transfer_lock(
@@ -433,6 +412,7 @@ impl Runtime {
             new_owner_key,
             new_owner_id,
             guard,
+            local,
         )
     }
 

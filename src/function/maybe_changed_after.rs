@@ -166,7 +166,7 @@ where
             ) {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(blocked_on) => {
-                    let _ = blocked_on.block_on(zalsas.zalsa());
+                    let _ = blocked_on.block_on(zalsas);
                     return ColdResult::Retry;
                 }
                 ClaimResult::Cycle { .. } => {

@@ -1,5 +1,5 @@
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::{RefCell, RefMut};
+use std::cell::{OnceCell, RefCell, RefMut};
 use std::fmt;
 use std::fmt::Formatter;
 use std::marker::PhantomData;
@@ -24,6 +24,7 @@ use crate::cycle::{AtomicIterationStamp, CycleHeads, IterationStamp, empty_cycle
 use crate::durability::Durability;
 use crate::key::DatabaseKeyIndex;
 use crate::runtime::Stamp;
+use crate::sync::Condvar;
 use crate::sync::atomic::AtomicBool;
 use crate::table::{PageIndex, Slot, Table, UninitSlot};
 use crate::tracked_struct::{Identity, IdentityMap};
@@ -46,6 +47,10 @@ pub struct ZalsaLocal {
     /// Stores the most recent page for a given ingredient.
     /// This is thread-local to avoid contention.
     most_recent_pages: RefCell<FxHashMap<IngredientIndex, PageIndex>>,
+
+    /// A handle can only block on one query at a time. Allocate its condition
+    /// variable on the first wait and reuse it for subsequent waits.
+    condvar: OnceCell<Arc<Condvar>>,
 
     cancelled: CancellationToken,
 }
@@ -94,8 +99,13 @@ impl ZalsaLocal {
         ZalsaLocal {
             query_stack: RefCell::new(QueryStack::default()),
             most_recent_pages: RefCell::new(FxHashMap::default()),
+            condvar: OnceCell::new(),
             cancelled: CancellationToken::default(),
         }
+    }
+
+    pub(crate) fn condvar(&self) -> &Arc<Condvar> {
+        self.condvar.get_or_init(Arc::default)
     }
 
     pub(crate) fn record_unfilled_pages(&mut self, table: &Table) {
