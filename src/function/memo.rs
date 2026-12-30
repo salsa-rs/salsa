@@ -283,14 +283,14 @@ impl MemoHeader {
         }
     }
 
-    pub(super) fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
+    fn remove_outputs(&self, zalsa: &Zalsa) {
         for stale_output in self.revisions.origin().outputs() {
-            stale_output.remove_stale_output(zalsa, executor);
+            stale_output.remove_stale_output(zalsa);
         }
 
         for (identity, id) in self.revisions.tracked_struct_ids() {
             let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
-            key.remove_stale_output(zalsa, executor);
+            key.remove_stale_output(zalsa);
         }
     }
 }
@@ -335,8 +335,13 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
         self.value.is_some()
     }
 
-    fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        self.header.remove_outputs(zalsa, executor);
+    fn discard(&self, zalsa: &Zalsa, id: Id) {
+        zalsa.event(&|| {
+            Event::new(EventKind::DidDiscard {
+                key: C::ingredient_for(zalsa).database_key_index(id),
+            })
+        });
+        self.header.remove_outputs(zalsa);
     }
 
     #[cfg(feature = "salsa_unstable")]

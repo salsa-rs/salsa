@@ -55,5 +55,5 @@ fn report_stale_output(zalsa: &Zalsa, key: DatabaseKeyIndex, output: DatabaseKey
         })
     });
 
-    output.remove_stale_output(zalsa, key);
+    output.remove_stale_output(zalsa);
 }

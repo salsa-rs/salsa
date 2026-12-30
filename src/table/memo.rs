@@ -3,7 +3,7 @@ use std::fmt::Debug;
 use std::mem;
 use std::ptr::{self, NonNull};
 
-use crate::DatabaseKeyIndex;
+use crate::Id;
 use crate::function::ErasedMemo;
 use crate::sync::atomic::AtomicPtr;
 use crate::zalsa::MemoIngredientIndex;
@@ -43,9 +43,8 @@ const _: [(); mem::size_of::<MemoTable>()] = [(); mem::size_of::<usize>()];
 pub trait Memo: Any + Send + Sync {
     fn has_value(&self) -> bool;
 
-    /// Removes the outputs that were created when this query ran. This includes
-    /// tracked structs and specified queries.
-    fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex);
+    /// Report this memo's removal and discard its outputs before reusing the slot.
+    fn discard(&self, zalsa: &Zalsa, id: Id);
 
     /// Returns memory usage information about the memoized value.
     #[cfg(feature = "salsa_unstable")]
@@ -126,6 +125,22 @@ impl MemoTableTypes {
     pub(crate) fn initialize(&mut self, types: Self) {
         assert!(self.types.is_empty(), "memo types already registered");
         *self = types;
+    }
+
+    /// Discard the memos for `id` and their outputs before reusing its slot.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold exclusive access to the stale slot's memo table
+    /// and its memos throughout this call. `id` must identify that slot in
+    /// `zalsa` before reuse, and `self` must be the same immutable type list
+    /// used to insert its memos.
+    pub(crate) unsafe fn clear_memos(&self, zalsa: &Zalsa, memos: &mut MemoTable, id: Id) {
+        // SAFETY: The caller guarantees the type list matches and no borrows remain.
+        unsafe {
+            self.attach_memos_mut(memos)
+                .take_memos(|memo| memo.discard(zalsa, id));
+        }
     }
 
     pub(crate) fn shared(&self) -> Self {
@@ -340,7 +355,7 @@ impl MemoTableWithTypesMut<'_> {
     #[inline]
     pub unsafe fn drop(&mut self) {
         // SAFETY: The caller guarantees that no memo is still borrowed.
-        unsafe { self.take_memos(|_, memo| drop(memo)) };
+        unsafe { self.take_memos(drop) };
     }
 }
 

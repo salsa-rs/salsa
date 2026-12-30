@@ -53,13 +53,13 @@ impl DatabaseKeyIndex {
         }
     }
 
-    pub(crate) fn remove_stale_output(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
+    pub(crate) fn remove_stale_output(&self, zalsa: &Zalsa) {
         // SAFETY: Query cleanup calls this for a stale output, and this
         // lookup resolves the output ingredient in that same storage.
         unsafe {
             zalsa
                 .lookup_ingredient(self.ingredient_index())
-                .remove_stale_output(zalsa, executor, self.key_index())
+                .remove_stale_output(zalsa, self.key_index())
         }
     }
 
