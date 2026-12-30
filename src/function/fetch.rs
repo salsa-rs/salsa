@@ -117,7 +117,7 @@ where
         let claim_guard = match self.sync_table.try_claim(zalsas, id, Reentrancy::Allow) {
             ClaimResult::Claimed(guard) => guard,
             ClaimResult::Running(blocked_on) => {
-                let _ = blocked_on.block_on(zalsas.zalsa());
+                let _ = blocked_on.block_on(zalsas);
                 return None;
             }
             ClaimResult::Cycle { .. } => {

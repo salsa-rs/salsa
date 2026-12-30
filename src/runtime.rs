@@ -8,7 +8,8 @@ use crate::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::sync::thread::ThreadId;
 use crate::sync::{Mutex, current_thread_id};
 use crate::table::Table;
-use crate::zalsa::Zalsa;
+use crate::zalsa::Zalsas;
+use crate::zalsa_local::ZalsaLocal;
 use crate::{Cancelled, Event, EventKind, Revision};
 
 mod dependency_graph;
@@ -126,7 +127,7 @@ impl Running<'_> {
     ///
     /// If the other thread panics, this function will panic as well.
     #[must_use]
-    pub(crate) fn block_on(self, zalsa: &Zalsa) -> bool {
+    pub(crate) fn block_on(self, zalsas: Zalsas<'_>) -> bool {
         let BlockedOnInner {
             dg,
             query_mutex_guard,
@@ -135,7 +136,7 @@ impl Running<'_> {
             thread_id,
         } = *self.0;
 
-        zalsa.event(&|| {
+        zalsas.zalsa().event(&|| {
             Event::new(EventKind::WillBlockOn {
                 other_thread_id: other_id,
                 database_key,
@@ -146,8 +147,14 @@ impl Running<'_> {
             "block_on: thread {thread_id:?} is blocking on {database_key:?} in thread {other_id:?}",
         );
 
-        let result =
-            DependencyGraph::block_on(dg, thread_id, database_key, other_id, query_mutex_guard);
+        let result = DependencyGraph::block_on(
+            dg,
+            thread_id,
+            database_key,
+            other_id,
+            query_mutex_guard,
+            zalsas.local(),
+        );
 
         match result {
             WaitResult::Panicked => {
@@ -424,6 +431,7 @@ impl Runtime {
         new_owner_key: DatabaseKeyIndex,
         new_owner_id: SyncOwner,
         guard: SyncGuard,
+        local: &ZalsaLocal,
     ) -> Option<WaitResult> {
         let dg = self.dependency_graph.lock();
         DependencyGraph::transfer_lock(
@@ -433,6 +441,7 @@ impl Runtime {
             new_owner_key,
             new_owner_id,
             guard,
+            local,
         )
     }
 

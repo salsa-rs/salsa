@@ -483,9 +483,13 @@ impl<'me> ClaimGuard<'me> {
         *id = SyncOwner::Transferred;
         *claimed_twice = false;
 
-        self.zalsa()
-            .runtime()
-            .transfer_lock(self_key, new_owner, new_owner_thread_id, syncs)
+        self.zalsa().runtime().transfer_lock(
+            self_key,
+            new_owner,
+            new_owner_thread_id,
+            syncs,
+            self.zalsa_local(),
+        )
     }
 
     /// Completes the claim on the memo, releasing or transferring its lock.
