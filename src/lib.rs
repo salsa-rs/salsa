@@ -337,8 +337,8 @@ pub mod plumbing {
     pub use salsa_macro_rules::setup_accumulator_impl;
     pub use salsa_macro_rules::{
         gate_accumulated, macro_if, maybe_default, maybe_default_tt, return_mode_expression,
-        return_mode_ty, setup_input_struct, setup_interned_struct, setup_tracked_assoc_fn_body,
-        setup_tracked_fn, setup_tracked_method_body, setup_tracked_struct,
+        return_mode_ty, setup_input_struct, setup_interned_struct, setup_tracked_fn,
+        setup_tracked_method_body, setup_tracked_struct,
     };
 
     pub use crate::SalsaValue;

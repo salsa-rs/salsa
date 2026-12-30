@@ -47,10 +47,7 @@ impl AccumulatedMap {
         self.map.is_empty()
     }
 
-    pub fn clear(&mut self) {
-        self.map.clear()
-    }
-
+    #[cfg(feature = "salsa_unstable")]
     pub fn allocation_size(&self) -> usize {
         self.map.allocation_size()
     }

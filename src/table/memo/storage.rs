@@ -8,7 +8,6 @@ use std::ptr::{self, NonNull};
 
 use super::{DummyMemo, Memo, MemoEntry, MemoTableWithTypes, MemoTableWithTypesMut};
 use crate::sync::atomic::{AtomicPtr, Ordering};
-use crate::zalsa::MemoIngredientIndex;
 
 #[derive(Default)]
 pub(super) struct MemoEntries {
@@ -204,10 +203,7 @@ impl MemoTableWithTypesMut<'_> {
     /// # Safety
     ///
     /// There must be no outstanding references to the memos.
-    pub(crate) unsafe fn take_memos(
-        &mut self,
-        mut f: impl FnMut(MemoIngredientIndex, Box<dyn Memo>),
-    ) {
+    pub(super) unsafe fn take_memos(&mut self, mut f: impl FnMut(Box<dyn Memo>)) {
         let storage_ptr = mem::replace(self.memos.entries.storage_ptr.get_mut(), ptr::null_mut());
         if storage_ptr.is_null() {
             return;
@@ -220,7 +216,7 @@ impl MemoTableWithTypesMut<'_> {
             // SAFETY: We detached the original box. Insertion checked its type
             // and the caller guarantees that no reader still borrows it.
             let memo = unsafe { Box::from_raw((type_.to_dyn_fn)(memo).as_ptr()) };
-            f(MemoIngredientIndex::from_usize(index), memo);
+            f(memo);
             return;
         }
 
@@ -231,11 +227,9 @@ impl MemoTableWithTypesMut<'_> {
         let memos = entries
             .iter_mut()
             .zip(self.types.types.iter())
-            .enumerate()
-            .filter_map(|(index, (entry, type_))| {
+            .filter_map(|(entry, type_)| {
                 // SAFETY: The registered type matches and no readers remain.
-                let memo = unsafe { entry.take(type_) }?;
-                Some((MemoIngredientIndex::from_usize(index), memo))
+                unsafe { entry.take(type_) }
             });
 
         // The box frees the array on unwind, but its entries hold raw pointers.
@@ -249,9 +243,7 @@ impl MemoTableWithTypesMut<'_> {
         }
 
         let mut remaining = DropRemaining(memos);
-        for (index, memo) in &mut remaining.0 {
-            f(index, memo);
-        }
+        remaining.0.by_ref().for_each(f);
     }
 }
 

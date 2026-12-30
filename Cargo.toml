@@ -157,3 +157,11 @@ edition = "2024"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/salsa-rs/salsa"
 rust-version = "1.95"
+
+# Shuttle explores thousands of schedules. Optimize its runtime while keeping
+# Salsa and the tests fast to rebuild.
+[profile.test.package]
+shuttle = { opt-level = 3 }
+shuttle-engine = { opt-level = 3 }
+shuttle-schedulers = { opt-level = 3 }
+shuttle-std = { opt-level = 3 }

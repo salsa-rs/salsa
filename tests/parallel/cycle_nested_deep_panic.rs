@@ -1,6 +1,3 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! Tests that salsa doesn't get stuck after a panic in a nested cycle function.
 
 use crate::sync::thread;
@@ -101,11 +98,7 @@ fn run() {
 
 #[test_log::test]
 fn the_test() {
-    let count = if cfg!(miri) { 1 } else { 200 };
-
-    for _ in 0..count {
-        run()
-    }
+    crate::sync::check(run);
 }
 
 #[track_caller]

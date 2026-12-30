@@ -1,8 +1,8 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! Test for panic in cycle recovery function, in cross-thread cycle.
+use std::panic::catch_unwind;
+
 use crate::setup::{Knobs, KnobsDatabase};
+use crate::sync::thread;
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=initial)]
 fn query_a(db: &dyn KnobsDatabase) -> u32 {
@@ -33,16 +33,18 @@ fn initial(_db: &dyn KnobsDatabase, _id: salsa::Id, _last_provisional_value: Opt
 
 #[test]
 fn execute() {
-    let db = Knobs::default();
+    crate::sync::check(|| {
+        let db = Knobs::default();
 
-    let db_t1 = db.clone();
-    let t1 = std::thread::spawn(move || query_a(&db_t1));
+        let db_t1 = db.clone();
+        let t1 = thread::spawn(move || catch_unwind(|| query_a(&db_t1)));
 
-    let db_t2 = db.clone();
-    let t2 = std::thread::spawn(move || query_b(&db_t2));
+        let db_t2 = db.clone();
+        let t2 = thread::spawn(move || catch_unwind(|| query_b(&db_t2)));
 
-    // The main thing here is that we don't deadlock.
-    let (r1, r2) = (t1.join(), t2.join());
-    assert!(r1.is_err());
-    assert!(r2.is_err());
+        // The main thing here is that we don't deadlock.
+        let (r1, r2) = (t1.join().unwrap(), t2.join().unwrap());
+        assert!(r1.is_err());
+        assert!(r2.is_err());
+    });
 }

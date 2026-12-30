@@ -84,11 +84,7 @@ where
                 &new_value,
             );
 
-            discard_tracked_structs(
-                zalsa,
-                database_key_index,
-                &completed_query.stale_tracked_structs,
-            );
+            discard_tracked_structs(zalsa, &completed_query.stale_tracked_structs);
         }
 
         let memo = self.insert_memo(

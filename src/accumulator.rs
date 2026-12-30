@@ -42,13 +42,6 @@ impl<A: Accumulator> IngredientImpl<A> {
         })
     }
 
-    /// Find the accumulator ingredient for `A` in the database, if any.
-    pub(crate) fn from_zalsa(zalsa: &Zalsa) -> Option<&Self> {
-        let index = zalsa.ingredient_index_of::<Self>();
-        let ingredient = zalsa.lookup_ingredient(index).assert_type::<Self>();
-        Some(ingredient)
-    }
-
     pub(crate) fn new(index: IngredientIndex) -> Self {
         Self {
             index,
@@ -61,10 +54,6 @@ impl<A: Accumulator> IngredientImpl<A> {
         if let Err(()) = zalsas.local().accumulate(ingredient.index, value) {
             panic!("cannot accumulate values outside of an active tracked function");
         }
-    }
-
-    pub(crate) fn index(&self) -> IngredientIndex {
-        self.index
     }
 }
 

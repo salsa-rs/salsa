@@ -1,6 +1,3 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! A pending write must not leave reusable provisional memos behind.
 //!
 //! `cycle_a` and `cycle_b` establish a fixpoint cycle. The test interrupts that cycle
@@ -61,31 +58,16 @@ fn cycle_fn(
 
 #[test]
 fn same_revision_cancellation_leaves_fixpoint_cycle_reusable() {
-    let db = Knobs::default();
-    let db_writer = db.clone();
-    let db_t1 = db.clone();
-    let db_waiter = db.clone();
-    let input = Input::new(&db, 3);
+    crate::sync::check(|| {
+        let mut db = Knobs::default();
+        let input = Input::new(&db, 3);
+        let reader = db.clone();
+        db.signal_on_did_cancel(2);
 
-    db.signal_on_did_cancel(2);
-    drop(db);
-
-    let t1 = thread::spawn(move || Cancelled::catch(|| cycle_a(&db_t1, input)));
-
-    db_waiter.wait_for(1);
-    drop(db_waiter);
-
-    let t2 = thread::spawn({
-        let mut db_writer = db_writer;
-        move || {
-            db_writer.trigger_cancellation();
-            db_writer
-        }
+        let t1 = thread::spawn(move || Cancelled::catch(|| cycle_a(&reader, input)));
+        db.wait_for(1);
+        db.trigger_cancellation();
+        assert_outcome!(t1.join().unwrap(), Err(Cancelled::PendingWrite), without_signals: Ok(3));
+        assert_eq!(cycle_a(&db, input), 3);
     });
-
-    assert!(matches!(t1.join().unwrap(), Err(Cancelled::PendingWrite)));
-
-    let db_after = t2.join().unwrap();
-
-    assert_eq!(cycle_a(&db_after, input), 3);
 }

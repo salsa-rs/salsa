@@ -120,7 +120,7 @@ where
                 &value,
             );
             // An assignment replaces the entire computation, so none of its tracked structs survive.
-            old_memo.header.remove_outputs(zalsa, database_key_index);
+            old_memo.header.remove_outputs(zalsa);
         }
 
         let memo = Memo::new(Some(value), revision, revisions);

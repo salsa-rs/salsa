@@ -26,6 +26,7 @@ pub mod shim {
     pub use shuttle::{thread, thread_local};
 
     /// A wrapper around shuttle's `Mutex` to mirror parking-lot's API.
+    /// Like parking_lot, let callers keep using the mutex after a caught unwind.
     #[derive(Default, Debug)]
     pub struct Mutex<T>(shuttle::sync::Mutex<T>);
 
@@ -35,11 +36,11 @@ pub mod shim {
         }
 
         pub fn lock(&self) -> MutexGuard<'_, T> {
-            self.0.lock().unwrap()
+            self.0.lock().unwrap_or_else(|e| e.into_inner())
         }
 
         pub fn get_mut(&mut self) -> &mut T {
-            self.0.get_mut().unwrap()
+            self.0.get_mut().unwrap_or_else(|e| e.into_inner())
         }
     }
 
@@ -50,7 +51,7 @@ pub mod shim {
     impl Condvar {
         // We cannot match parking-lot identically because shuttle's version takes ownership of the `MutexGuard`.
         pub fn wait<'a, T>(&self, guard: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
-            self.0.wait(guard).unwrap()
+            self.0.wait(guard).unwrap_or_else(|e| e.into_inner())
         }
 
         pub fn notify_one(&self) {

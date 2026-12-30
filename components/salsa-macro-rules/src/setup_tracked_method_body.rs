@@ -1,8 +1,7 @@
 #[macro_export]
 macro_rules! setup_tracked_method_body {
     (
-        salsa_tracked_attr: #[$salsa_tracked_attr:meta],
-        self: $self:ident,
+        self: $($self:ident)?,
         self_ty: $self_ty:ty,
         db_lt: $($db_lt:lifetime)?,
         db: $db:ident,
@@ -23,7 +22,7 @@ macro_rules! setup_tracked_method_body {
     ) => {
         {
             trait $InnerTrait<$($db_lt)?> {
-                fn $inner_fn_name($self, db: $($db_ty)*, $($input_id: $input_ty),*) -> $output_ty;
+                fn $inner_fn_name($($self,)? db: $($db_ty)*, $($input_id: $input_ty),*) -> $output_ty;
             }
 
             impl<$($db_lt)?> $InnerTrait<$($db_lt)?> for $self_ty {
@@ -32,7 +31,7 @@ macro_rules! setup_tracked_method_body {
 
             $tracked_fn
 
-            $inner_fn_name($db, $self, $($input_id),*)
+            $inner_fn_name($db, $($self,)? $($input_id),*)
         }
     };
 }

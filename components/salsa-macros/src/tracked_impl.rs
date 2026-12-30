@@ -179,54 +179,28 @@ impl Macro {
 
         // Construct the body of the method or associated function
 
-        let block = if let Some(self_token) = self_token {
-            parse_quote!({
-                salsa::plumbing::setup_tracked_method_body! {
-                    salsa_tracked_attr: #salsa_tracked_attr,
-                    self: #self_token,
-                    self_ty: #body_self_ty,
-                    db_lt: #db_lt,
-                    db: #db_ident,
-                    db_ty: (#db_ty),
-                    input_ids: [#(#input_ids),*],
-                    input_tys: [#(#input_tys),*],
-                    output_ty: #output_ty,
-                    inner_fn_name: #inner_fn_name,
-                    inner_fn: #inner_fn,
-                    tracked_fn: #tracked_fn,
+        let block = parse_quote!({
+            salsa::plumbing::setup_tracked_method_body! {
+                self: #self_token,
+                self_ty: #body_self_ty,
+                db_lt: #db_lt,
+                db: #db_ident,
+                db_ty: (#db_ty),
+                input_ids: [#(#input_ids),*],
+                input_tys: [#(#input_tys),*],
+                output_ty: #output_ty,
+                inner_fn_name: #inner_fn_name,
+                inner_fn: #inner_fn,
+                tracked_fn: #tracked_fn,
 
-                    // Annoyingly macro-rules hygiene does not extend to items defined in the macro.
-                    // We have the procedural macro generate names for those items that are
-                    // not used elsewhere in the user's code.
-                    unused_names: [
-                        #InnerTrait,
-                    ]
-                }
-            })
-        } else {
-            parse_quote!({
-                salsa::plumbing::setup_tracked_assoc_fn_body! {
-                    salsa_tracked_attr: #salsa_tracked_attr,
-                    self_ty: #body_self_ty,
-                    db_lt: #db_lt,
-                    db: #db_ident,
-                    db_ty: (#db_ty),
-                    input_ids: [#(#input_ids),*],
-                    input_tys: [#(#input_tys),*],
-                    output_ty: #output_ty,
-                    inner_fn_name: #inner_fn_name,
-                    inner_fn: #inner_fn,
-                    tracked_fn: #tracked_fn,
-
-                    // Annoyingly macro-rules hygiene does not extend to items defined in the macro.
-                    // We have the procedural macro generate names for those items that are
-                    // not used elsewhere in the user's code.
-                    unused_names: [
-                        #InnerTrait,
-                    ]
-                }
-            })
-        };
+                // Annoyingly macro-rules hygiene does not extend to items defined in the macro.
+                // We have the procedural macro generate names for those items that are
+                // not used elsewhere in the user's code.
+                unused_names: [
+                    #InnerTrait,
+                ]
+            }
+        });
 
         // Update the method that will actually appear in the impl to have the new body
         // and its true return type.

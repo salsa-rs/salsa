@@ -75,22 +75,14 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         unreachable!("only tracked struct and function ingredients can have validatable outputs")
     }
 
-    /// Invoked when the value `stale_output` was output by `executor` in a previous
-    /// revision, but was NOT output in the current revision.
-    ///
-    /// This hook is used to clear out the stale value so others cannot read it.
+    /// Invoked when a query no longer creates a previous output.
     ///
     /// # Safety
+    ///
     /// The receiver must be the ingredient for this stale output in `zalsa`.
-    /// The output must actually be stale for this executor.
-    unsafe fn remove_stale_output(
-        &self,
-        zalsa: &Zalsa,
-        executor: DatabaseKeyIndex,
-        stale_output_key: Id,
-    ) {
-        let _ = (zalsa, executor, stale_output_key);
-        unreachable!("only tracked struct ingredients can have stale outputs")
+    /// The output must actually be stale.
+    unsafe fn remove_stale_output(&self, _zalsa: &Zalsa, _stale_output_key: Id) {
+        unreachable!("only tracked struct and function ingredients can have stale outputs")
     }
 
     /// Returns the [`IngredientIndex`] of this ingredient.
@@ -149,28 +141,6 @@ pub trait Ingredient: Any + fmt::Debug + Send + Sync {
         flattened_input_outputs: &mut FxIndexSet<QueryEdge>,
         seen: &mut FxHashSet<DatabaseKeyIndex>,
     );
-
-    /// What values were accumulated during the creation of the value at `key_index`
-    /// (if any).
-    ///
-    /// # Safety
-    ///
-    /// The passed in database needs to be the same one that the ingredient was created with.
-    #[cfg(feature = "accumulator")]
-    unsafe fn accumulated<'db>(
-        &'db self,
-        db: RawDatabase<'db>,
-        key_index: Id,
-    ) -> (
-        Option<&'db crate::accumulator::accumulated_map::AccumulatedMap>,
-        crate::accumulator::accumulated_map::InputAccumulatedValues,
-    ) {
-        let _ = (db, key_index);
-        (
-            None,
-            crate::accumulator::accumulated_map::InputAccumulatedValues::Empty,
-        )
-    }
 
     /// Returns memory usage information about any instances of the ingredient,
     /// if applicable.

@@ -284,19 +284,15 @@ impl MemoHeader {
         }
     }
 
-    pub(super) fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        discard_tracked_structs(zalsa, executor, self.revisions.tracked_struct_ids());
+    pub(super) fn remove_outputs(&self, zalsa: &Zalsa) {
+        discard_tracked_structs(zalsa, self.revisions.tracked_struct_ids());
     }
 }
 
-pub(super) fn discard_tracked_structs(
-    zalsa: &Zalsa,
-    executor: DatabaseKeyIndex,
-    structs: &[(Identity, Id)],
-) {
+pub(super) fn discard_tracked_structs(zalsa: &Zalsa, structs: &[(Identity, Id)]) {
     for (identity, id) in structs {
         let key = DatabaseKeyIndex::new(identity.ingredient_index(), *id);
-        key.remove_stale_output(zalsa, executor);
+        key.remove_stale_output(zalsa);
     }
 }
 
@@ -340,8 +336,13 @@ impl<C: Configuration> crate::table::memo::Memo for Memo<C> {
         self.value.is_some()
     }
 
-    fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex) {
-        self.header.remove_outputs(zalsa, executor);
+    fn discard(&self, zalsa: &Zalsa, id: Id) {
+        zalsa.event(&|| {
+            Event::new(EventKind::DidDiscard {
+                key: C::ingredient_for(zalsa).database_key_index(id),
+            })
+        });
+        self.header.remove_outputs(zalsa);
     }
 
     #[cfg(feature = "salsa_unstable")]
@@ -488,7 +489,7 @@ mod persistence {
 mod _memory_usage {
     use crate::cycle::CycleRecoveryStrategy;
     use crate::ingredient::Location;
-    use crate::plumbing::{self, IngredientIndices, MultiIngredientLookup, SalsaStructInDb};
+    use crate::plumbing::{IngredientIndices, MultiIngredientLookup, SalsaStructInDb};
     use crate::zalsa::Zalsa;
     use crate::{Database, Id};
 
@@ -557,39 +558,6 @@ mod _memory_usage {
         }
 
         fn execute<'db>(_: &'db Self::DbView, _: Self::Input<'db>) -> Self::Output<'db> {
-            unimplemented!()
-        }
-
-        fn cycle_initial<'db>(
-            _: &'db Self::DbView,
-            _: Id,
-            _: Option<&Self::Output<'db>>,
-            _: Self::Input<'db>,
-        ) -> Self::Output<'db> {
-            unimplemented!()
-        }
-
-        fn recover_from_cycle<'db>(
-            _: &'db Self::DbView,
-            _: &crate::Cycle,
-            _: &Self::Output<'db>,
-            value: Self::Output<'db>,
-            _: Self::Input<'db>,
-        ) -> Self::Output<'db> {
-            value
-        }
-
-        fn serialize<S>(_: &Self::Output<'_>, _: S) -> Result<S::Ok, S::Error>
-        where
-            S: plumbing::serde::Serializer,
-        {
-            unimplemented!()
-        }
-
-        fn deserialize<'de, D>(_: D) -> Result<Self::Output<'static>, D::Error>
-        where
-            D: plumbing::serde::Deserializer<'de>,
-        {
             unimplemented!()
         }
     }
