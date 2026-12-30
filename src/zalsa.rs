@@ -187,9 +187,8 @@ pub struct Zalsa {
     #[cfg(not(feature = "inventory"))]
     nonce: crate::nonce::Nonce<StorageNonce>,
 
-    /// Map from the [`IngredientIndex::as_usize`][] of a salsa struct to a list of
-    /// [ingredient-indices](`IngredientIndex`) for tracked functions that have this salsa struct
-    /// as input.
+    /// During registration, maps each struct ingredient to its tracked functions
+    /// in memo-slot order. [`Self::initialize_memo_types`] consumes this map.
     memo_ingredient_indices: Vec<Vec<IngredientIndex>>,
 
     /// One index per concrete ingredient type, including argument interners.
@@ -271,13 +270,13 @@ impl Zalsa {
 
     /// Finalize each key's memo layout once, before any pages can be allocated.
     fn initialize_memo_types(&mut self) {
-        // The function indices for each key are already in memo-slot order.
         // Build a single immutable slice, shared with every page for that key.
-        for (key, functions) in self.memo_ingredient_indices.iter().enumerate() {
+        let indices = std::mem::take(&mut self.memo_ingredient_indices);
+        for (key, functions) in indices.into_iter().enumerate() {
             if functions.is_empty() {
                 continue;
             }
-            let types = MemoTableTypes::new(functions.iter().map(|&function| {
+            let types = MemoTableTypes::new(functions.into_iter().map(|function| {
                 self.lookup_ingredient(function)
                     .as_function()
                     .expect("memo slots belong to function ingredients")
