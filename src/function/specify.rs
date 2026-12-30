@@ -1,5 +1,3 @@
-#[cfg(feature = "accumulator")]
-use crate::accumulator::accumulated_map::InputAccumulatedValues;
 use crate::attach::QueryDb;
 use crate::function::memo::Memo;
 use crate::function::sync::{ClaimResult, Reentrancy};
@@ -164,9 +162,4 @@ pub(super) fn validate_specified_value(
     }
 
     header.mark_as_verified(zalsa, database_key_index);
-    #[cfg(feature = "accumulator")]
-    header
-        .revisions
-        .accumulated_inputs
-        .store(InputAccumulatedValues::Empty);
 }
