@@ -72,6 +72,7 @@ where
             if let Some(accumulated_map) = accumulated_map {
                 accumulated_map.extend_with_accumulated(accumulator.index(), &mut output);
             }
+            // Skip over the inputs because we know that the entire sub-graph has no accumulated values
             if revisions.accumulated_inputs.load().is_empty() {
                 continue;
             }
