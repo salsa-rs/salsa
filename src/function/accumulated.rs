@@ -63,17 +63,17 @@ where
             }
 
             // SAFETY: We looked up the function in this database.
-            let revisions = unsafe {
+            let header = unsafe {
                 function
                     .ingredient
-                    .refresh_revisions(db.view().into(), k.key_index())
+                    .refresh_memo_header(db.view().into(), k.key_index())
             };
-            let accumulated_map = revisions.accumulated();
+            let accumulated_map = header.revisions.accumulated();
             if let Some(accumulated_map) = accumulated_map {
                 accumulated_map.extend_with_accumulated(accumulator.index(), &mut output);
             }
             // Skip over the inputs because we know that the entire sub-graph has no accumulated values
-            if revisions.accumulated_inputs.load().is_empty() {
+            if header.revisions.accumulated_inputs.load().is_empty() {
                 continue;
             }
 
@@ -83,7 +83,7 @@ where
             // output vector, we want to push in execution order, so reverse order to
             // ensure the first child that was executed will be the first child popped
             // from the stack.
-            let origin = revisions.origin();
+            let origin = header.origin();
             if let QueryOriginRef::Derived(edges) | QueryOriginRef::DerivedUntracked(edges) = origin
             {
                 stack.reserve(edges.len());

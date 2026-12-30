@@ -229,21 +229,21 @@ impl<'db> FunctionIngredientRef<'db> {
     }
 }
 
-pub(crate) trait FunctionIngredient: Send + Sync {
+trait FunctionIngredient: Send + Sync {
     fn memo<'db>(&'db self, zalsa: &'db Zalsa, input: Id) -> Option<ErasedMemo<'db>>;
 
     fn memo_entry_type(&self) -> MemoEntryType;
 
-    /// Refresh the memo before inspecting its accumulated values and inputs.
+    /// Refresh the memo for `key` and return its header without reporting a tracked read.
     ///
     /// # Safety
     /// `db` must own this ingredient.
     #[cfg(feature = "accumulator")]
-    unsafe fn refresh_revisions<'db>(
+    unsafe fn refresh_memo_header<'db>(
         &'db self,
         db: RawDatabase<'db>,
         key: Id,
-    ) -> &'db crate::zalsa_local::QueryRevisions;
+    ) -> &'db memo::MemoHeader;
 
     fn sync_table(&self) -> &SyncTable;
 
@@ -445,15 +445,15 @@ where
     }
 
     #[cfg(feature = "accumulator")]
-    unsafe fn refresh_revisions<'db>(
+    unsafe fn refresh_memo_header<'db>(
         &'db self,
         db: RawDatabase<'db>,
         key: Id,
-    ) -> &'db crate::zalsa_local::QueryRevisions {
+    ) -> &'db memo::MemoHeader {
         // SAFETY: The caller guarantees that the database owns this ingredient.
         let db = unsafe { self.db_view(db) };
         let (memo, _) = self.refresh_memo(&QueryDb::new(db), key);
-        &memo.header.revisions
+        &memo.header
     }
 
     fn sync_table(&self) -> &SyncTable {
