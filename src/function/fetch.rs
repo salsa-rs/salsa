@@ -118,10 +118,10 @@ where
         let claim_guard = match self.sync_table.try_claim(zalsas, id, Reentrancy::Allow) {
             ClaimResult::Claimed(guard) => guard,
             ClaimResult::Running(blocked_on) => {
-                let _ = blocked_on.block_on(zalsas);
+                blocked_on.block_on(zalsas, database_key_index);
                 return None;
             }
-            ClaimResult::Cycle { .. } => {
+            ClaimResult::Cycle => {
                 return Some(self.fetch_cold_cycle(db, id, database_key_index, slot));
             }
         };
@@ -139,6 +139,7 @@ where
                 true,
             )
         {
+            claim_guard.complete_without_execution();
             return Some(old_memo);
         }
 
