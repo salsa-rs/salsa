@@ -161,7 +161,6 @@ impl Macro {
 
         let zalsa_struct = self.hygiene.ident("zalsa_struct");
         let Configuration = self.hygiene.ident("Configuration");
-        let CACHE = self.hygiene.ident("CACHE");
         let Db = self.hygiene.ident("Db");
         let Revision = self.hygiene.ident("Revision");
 
@@ -215,7 +214,6 @@ impl Macro {
                         #zalsa,
                         #zalsa_struct,
                         #Configuration,
-                        #CACHE,
                         #Db,
                         #Revision,
                     ]

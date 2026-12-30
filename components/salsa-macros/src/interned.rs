@@ -105,7 +105,12 @@ impl Macro {
         let new_fn = salsa_struct.constructor_name();
         let field_ids = salsa_struct.field_ids();
         let field_indices = salsa_struct.field_indices();
-        let num_fields = salsa_struct.num_fields();
+        let has_lifetime = salsa_struct.generate_lifetime();
+        let debug_ty = if has_lifetime {
+            quote!(#struct_ident<'_>)
+        } else {
+            quote!(#struct_ident)
+        };
         let field_vis = salsa_struct.field_vis();
         let field_getter_ids = salsa_struct.field_getter_ids();
         let field_options = salsa_struct.field_options();
@@ -114,7 +119,6 @@ impl Macro {
         let field_indexed_tys = salsa_struct.field_indexed_tys();
         let field_unused_attrs = salsa_struct.field_attrs();
         let generate_debug_impl = salsa_struct.generate_debug_impl();
-        let has_lifetime = salsa_struct.generate_lifetime();
         let id = salsa_struct.id();
         let revisions = salsa_struct.revisions();
 
@@ -143,7 +147,6 @@ impl Macro {
         let zalsa = self.hygiene.ident("zalsa");
         let zalsa_struct = self.hygiene.ident("zalsa_struct");
         let Configuration = self.hygiene.ident("Configuration");
-        let CACHE = self.hygiene.ident("CACHE");
         let Db = self.hygiene.ident("Db");
 
         let self_type = if has_lifetime {
@@ -187,7 +190,7 @@ impl Macro {
                     field_indices: [#(#field_indices),*],
                     field_indexed_tys: [#(#field_indexed_tys),*],
                     field_attrs: [#([#(#field_unused_attrs),*]),*],
-                    num_fields: #num_fields,
+                    debug_ty: #debug_ty,
                     generate_debug_impl: #generate_debug_impl,
                     heap_size_fn: #(#heap_size_fn)*,
                     persist: #persist,
@@ -198,7 +201,6 @@ impl Macro {
                         #zalsa,
                         #zalsa_struct,
                         #Configuration,
-                        #CACHE,
                         #Db,
                     ]
                 );
