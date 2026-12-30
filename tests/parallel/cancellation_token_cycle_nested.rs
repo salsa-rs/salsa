@@ -1,12 +1,10 @@
-// Shuttle doesn't like panics inside of its runtime.
-#![cfg(not(feature = "shuttle"))]
-
 //! Test for cancellation with deeply nested cycles across multiple threads.
 //!
 //! These tests verify that local cancellation is disabled during cycle iteration,
 //! allowing multi-threaded cycles to complete successfully before cancellation
 //! can take effect.
-use salsa::Database;
+
+use salsa::{Cancelled, Database};
 
 use crate::setup::{Knobs, KnobsDatabase};
 use crate::sync::thread;
@@ -77,6 +75,10 @@ fn initial(
 /// the cycle to verify that cancellation is properly deferred.
 #[test]
 fn multi_threaded_cycle_completes_despite_cancellation() {
+    crate::sync::check(run);
+}
+
+fn run() {
     let db = Knobs::default();
     let db_t1 = db.clone();
     let db_t2 = db.clone();
@@ -91,19 +93,19 @@ fn multi_threaded_cycle_completes_despite_cancellation() {
     let token_t5 = db_t5.cancellation_token();
 
     // Thread 1: Runs the main cycle, will have cancellation requested during it
-    let t1 = thread::spawn(move || query_a(&db_t1));
+    let t1 = thread::spawn(move || Cancelled::catch(|| query_a(&db_t1)));
 
     // Wait for t1 to start the cycle
     db_signaler.wait_for(1);
 
     // Spawn t2 and wait for it to block on the cycle
     db_signaler.signal_on_will_block(2);
-    let t2 = thread::spawn(move || query_b(&db_t2));
+    let t2 = thread::spawn(move || Cancelled::catch(|| query_b(&db_t2)));
     db_signaler.wait_for(2);
 
     // Spawn t3 and wait for it to block on the cycle
     db_signaler.signal_on_will_block(3);
-    let t3 = thread::spawn(move || query_d(&db_t3));
+    let t3 = thread::spawn(move || Cancelled::catch(|| query_d(&db_t3)));
     db_signaler.wait_for(3);
 
     // Spawn t4 - doesn't get cancelled
@@ -111,9 +113,9 @@ fn multi_threaded_cycle_completes_despite_cancellation() {
     let t4 = thread::spawn(move || query_e(&db_t4));
     db_signaler.wait_for(4);
 
-    // Spawn t5 - doesn't get cancelled
+    // Spawn t5 - calls an uncomputed query after the cycle
     db_signaler.signal_on_will_block(5);
-    let t5 = thread::spawn(move || query_f(&db_t5));
+    let t5 = thread::spawn(move || Cancelled::catch(|| query_f(&db_t5)));
     db_signaler.wait_for(5);
 
     // Request cancellation while t2 and t3 are blocked on the cycle
@@ -127,24 +129,16 @@ fn multi_threaded_cycle_completes_despite_cancellation() {
     // cancellation is disabled during fixpoint iteration
     db_signaler.signal(6);
 
-    // All threads should complete successfully
     let r_t1 = t1.join().unwrap();
     let r_t2 = t2.join().unwrap();
     let r_t3 = t3.join().unwrap();
     let r_t4 = t4.join().unwrap();
+    let r_t5 = t5.join().unwrap();
 
-    let r_t5 = t5.join().unwrap_err();
-
-    // All should get MAX because cycles defer cancellation
-    assert_eq!(r_t1, MAX, "t1 should get MAX");
-    assert_eq!(r_t2, MAX, "t2 should get MAX");
-    assert_eq!(r_t3, MAX, "t3 should get MAX");
+    assert_outcome!(r_t1, Ok(MAX), without_signals: Err(Cancelled::Local));
+    assert_outcome!(r_t2, Ok(MAX), without_signals: Err(Cancelled::Local));
+    assert_outcome!(r_t3, Ok(MAX), without_signals: Err(Cancelled::Local));
     assert_eq!(r_t4, MAX, "t4 should get MAX");
-    assert!(
-        matches!(
-            *r_t5.downcast::<salsa::Cancelled>().unwrap(),
-            salsa::Cancelled::Local
-        ),
-        "t5 should be cancelled as its blocked on the cycle, not participating in it and calling an uncomputed query after"
-    );
+    // T5 calls an uncomputed query after leaving the cycle.
+    assert_outcome!(r_t5, Err(Cancelled::Local), without_signals: Ok(MAX));
 }

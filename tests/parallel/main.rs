@@ -3,6 +3,18 @@
 mod setup;
 mod signal;
 
+// The first outcome is required when signals enforce the test's ordering.
+// Without signals the operation may also finish before its interruption.
+macro_rules! assert_outcome {
+    ($actual:expr, $expected:pat, without_signals: $other:pat $(,)?) => {
+        match $actual {
+            $expected => {}
+            $other if !$crate::signal::ENABLED => {}
+            actual => panic!("unexpected result for {}: {actual:?}", stringify!($actual)),
+        }
+    };
+}
+
 mod cancellation_in_fixpoint;
 mod cancellation_token_cycle_nested;
 mod cancellation_token_multi_blocked;
@@ -51,6 +63,18 @@ pub(crate) mod sync {
         config.stack_size = 1024 * 1024;
         let scheduler = shuttle::scheduler::PctScheduler::new(50, 2500);
         shuttle::Runner::new(scheduler, config).run(f);
+    }
+}
+
+/// Shuttle already repeats the test under different schedules.
+fn check_repeated(count: usize, test: fn()) {
+    let count = if cfg!(any(miri, feature = "shuttle")) {
+        1
+    } else {
+        count
+    };
+    for _ in 0..count {
+        sync::check(test);
     }
 }
 
