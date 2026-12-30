@@ -43,7 +43,10 @@ pub(crate) mod sync {
     pub use shuttle::sync::*;
     pub use shuttle::thread;
 
-    pub fn check(f: impl Fn() + Send + Sync + 'static) {
+    pub fn check(f: impl Fn() + Send + Sync + Copy + 'static) {
+        // Replay the first execution before any subsequent runs can hide leaked state.
+        shuttle::check_uncontrolled_nondeterminism(f, 1);
+
         let mut config = shuttle::Config::default();
         config.stack_size = 1024 * 1024;
         let scheduler = shuttle::scheduler::PctScheduler::new(50, 2500);

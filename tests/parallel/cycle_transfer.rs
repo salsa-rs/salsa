@@ -30,9 +30,7 @@ fn reachable(db: &dyn Database, node: Node) -> u32 {
 // 4. `B` transfers its locks to `C`. Waking only `T_D` leaves `T_C` waiting for `A`.
 //    Redirecting that wait to the new owner creates `T_C -> T_C`.
 #[test_log::test]
-fn readers_converge_after_cycle_ownership_changes() {
-    // Run these checks in sequence. Two Shuttle schedulers can't share
-    // the simulated atomic in `reachable`'s static ingredient cache.
+fn readers_converge_after_adding_edge_from_b_to_c() {
     crate::sync::check(|| {
         let (mut db, nodes) = build_graph();
         let [_, b, c, d] = nodes;
@@ -41,7 +39,10 @@ fn readers_converge_after_cycle_ownership_changes() {
         b.set_successors(&mut db).to(vec![d, c]);
         assert_eq!(read_concurrently(&db, nodes), [15; 4]);
     });
+}
 
+#[test_log::test]
+fn readers_converge_after_adding_edge_from_d_to_c() {
     crate::sync::check(|| {
         let (mut db, nodes) = build_graph();
         let [a, _, c, d] = nodes;

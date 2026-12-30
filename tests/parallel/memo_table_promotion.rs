@@ -40,7 +40,10 @@ fn promotion_preserves_a_concurrent_replacement() {
 
     // Random scheduling often switches writers between the load and compare-exchange.
     #[cfg(feature = "shuttle")]
-    shuttle::check_random(race, 500);
+    {
+        shuttle::check_uncontrolled_nondeterminism(race, 1);
+        shuttle::check_random(race, 500);
+    }
     #[cfg(not(feature = "shuttle"))]
     race();
 }

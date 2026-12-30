@@ -10,6 +10,33 @@ use crate::zalsa::Zalsa;
 
 type Invariant<T> = PhantomData<fn(T) -> T>;
 
+/// Generated statics live across Shuttle executions. A warm cache skips the
+/// atomic store on the first lookup, shifting all subsequent scheduling points.
+/// Keep one cache per execution, shared by all its threads.
+#[cfg(feature = "shuttle")]
+pub struct ShuttleIngredientCache<I>(shuttle::lazy_static::Lazy<IngredientCache<I>>);
+
+#[cfg(feature = "shuttle")]
+impl<I> ShuttleIngredientCache<I> {
+    pub const fn new() -> Self {
+        Self(shuttle::lazy_static::Lazy::new(IngredientCache::new))
+    }
+
+    pub fn get<'db>(&'static self, zalsa: &'db Zalsa) -> &'db I
+    where
+        I: Ingredient,
+    {
+        self.0.get().get(zalsa)
+    }
+}
+
+#[cfg(feature = "shuttle")]
+impl<I> Default for ShuttleIngredientCache<I> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Caches the index of the unique ingredient of type `I`.
 ///
 /// With inventory, databases share indices only when their ingredient types
