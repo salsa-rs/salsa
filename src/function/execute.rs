@@ -35,7 +35,7 @@ where
     pub(super) fn execute<'db>(
         &'db self,
         db: &QueryDb<'db, C::DbView>,
-        mut claim_guard: ClaimGuard<'db>,
+        claim_guard: ClaimGuard<'db>,
         opt_old_memo: Option<&'db Memo<C>>,
     ) -> Option<&'db Memo<C>> {
         claim_guard.start_execution();
@@ -52,7 +52,7 @@ where
             })
         });
 
-        let (new_value, mut completed_query) = match C::CYCLE_STRATEGY {
+        let (new_value, mut completed_query, transfer_to) = match C::CYCLE_STRATEGY {
             CycleRecoveryStrategy::Panic => {
                 let (new_value, active_query) = Self::execute_query(
                     db,
@@ -62,13 +62,13 @@ where
 
                 // Ordinary queries don't need a cycle iteration stamp. Keeping the default avoids
                 // allocating `QueryRevisionsExtra` after a revision-preserving cancellation.
-                (new_value, active_query.pop(IterationStamp::default()))
+                (new_value, active_query.pop(IterationStamp::default()), None)
             }
             CycleRecoveryStrategy::FallbackImmediate | CycleRecoveryStrategy::Fixpoint => {
                 let _cancellation_guard =
                     DisableLocalCancellationGuard::new(claim_guard.zalsa_local());
 
-                self.execute_maybe_iterate(db, opt_old_memo, &mut claim_guard)
+                self.execute_maybe_iterate(db, opt_old_memo, database_key_index)
             }
         };
 
@@ -104,7 +104,11 @@ where
             ),
         );
 
-        if claim_guard.complete() {
+        // Publish the provisional memo before transferring the lock. Readers
+        // then wait for the same thread even if they enter the cycle through
+        // different queries. A fetch can still claim this query if waiting
+        // would deadlock.
+        if claim_guard.complete_execution(transfer_to) {
             None
         } else {
             Some(memo)
@@ -115,10 +119,9 @@ where
         &'db self,
         db: &QueryDb<'db, C::DbView>,
         opt_old_memo: Option<&'db Memo<C>>,
-        claim_guard: &mut ClaimGuard<'db>,
-    ) -> (C::Output<'db>, CompletedQuery) {
-        let database_key_index = claim_guard.database_key_index();
-        let zalsa = claim_guard.zalsa();
+        database_key_index: DatabaseKeyIndex,
+    ) -> (C::Output<'db>, CompletedQuery, Option<DatabaseKeyIndex>) {
+        let zalsa = db.zalsa();
 
         let id = database_key_index.key_index();
 
@@ -156,20 +159,20 @@ where
 
         let _poison_guard = PoisonProvisionalIfPanicking::new(self, zalsa, id);
 
-        let active_query = claim_guard.zalsa_local().push_query(database_key_index);
+        let active_query = db.zalsas().local().push_query(database_key_index);
         let (new_value, active_query) =
             Self::execute_query(db, active_query, opt_old_memo.map(|memo| &memo.header));
 
         // Most queries finish their first iteration without cycle heads. Pop directly
         // to avoid copying `CompletedQuery` into and out of `try_complete_query`'s result.
         // Later iterations must advance the stamp even if no cycle heads remain.
-        let (new_value, completed_query) =
+        let (new_value, completed_query, transfer_to) =
             if iteration.is_initial_iteration() && !active_query.has_cycle_heads() {
-                (new_value, active_query.pop(IterationStamp::default()))
+                (new_value, active_query.pop(IterationStamp::default()), None)
             } else {
                 self.iterate(
                     db,
-                    claim_guard,
+                    database_key_index,
                     iteration,
                     last_provisional_memo_opt,
                     (new_value, active_query),
@@ -181,7 +184,7 @@ where
             revisions = &completed_query.revisions
         );
 
-        (new_value, completed_query)
+        (new_value, completed_query, transfer_to)
     }
 
     // Keep the retry loop in a separate stack frame so nested queries don't all
@@ -190,22 +193,21 @@ where
     fn iterate<'db>(
         &'db self,
         db: &QueryDb<'db, C::DbView>,
-        claim_guard: &mut ClaimGuard<'db>,
+        database_key_index: DatabaseKeyIndex,
         mut iteration: IterationStamp,
         mut last_provisional_memo_opt: Option<&'db Memo<C>>,
         mut execution: (C::Output<'db>, ActiveQueryGuard<'db>),
-    ) -> (C::Output<'db>, CompletedQuery) {
-        let database_key_index = claim_guard.database_key_index();
-        let zalsa = claim_guard.zalsa();
+    ) -> (C::Output<'db>, CompletedQuery, Option<DatabaseKeyIndex>) {
+        let zalsa = db.zalsa();
         let id = database_key_index.key_index();
         let current_revision = zalsa.current_revision();
 
         loop {
             let (mut new_value, active_query) = execution;
             let (mut active_query, cycle_heads, outer_cycle, cycle_iteration) =
-                match try_complete_query(active_query, claim_guard, iteration) {
+                match try_complete_query(active_query, db.zalsas(), iteration) {
                     QueryExecutionOutcome::Completed(completed_query) => {
-                        break (new_value, completed_query);
+                        break (new_value, completed_query, None);
                     }
                     QueryExecutionOutcome::Participant {
                         active_query,
@@ -220,15 +222,10 @@ where
                                 C::cycle_initial(db.view(), id, None, C::id_to_input(zalsa, id));
                         }
 
-                        let completed_query = complete_cycle_participant(
-                            active_query,
-                            claim_guard,
-                            cycle_heads,
-                            outer_cycle,
-                            iteration,
-                        );
+                        let completed_query =
+                            complete_cycle_participant(active_query, zalsa, cycle_heads, iteration);
 
-                        break (new_value, completed_query);
+                        break (new_value, completed_query, Some(outer_cycle));
                     }
                     QueryExecutionOutcome::CycleHead {
                         active_query,
@@ -301,7 +298,7 @@ where
 
             let completed_query = match try_complete_cycle_head(
                 active_query,
-                claim_guard,
+                zalsa,
                 cycle_heads,
                 &last_provisional_memo.header.revisions,
                 outer_cycle,
@@ -310,7 +307,7 @@ where
                 value_converged,
             ) {
                 Ok(completed_query) => {
-                    break (new_value, completed_query);
+                    break (new_value, completed_query, outer_cycle);
                 }
                 Err((completed_query, new_iteration)) => {
                     iteration = new_iteration;
@@ -326,7 +323,7 @@ where
 
             last_provisional_memo_opt = Some(new_memo);
 
-            let active_query = claim_guard.zalsa_local().push_query(database_key_index);
+            let active_query = db.zalsas().local().push_query(database_key_index);
             // The next iteration may recreate tracked structs that were stale this time.
             // Seed their IDs so that we can reuse them or remove them on convergence.
             active_query.seed_tracked_struct_ids(&completed_query.stale_tracked_structs);
@@ -426,7 +423,7 @@ impl MemoHeader {
 
 fn try_complete_query<'db>(
     mut active_query: ActiveQueryGuard<'db>,
-    claim_guard: &mut ClaimGuard<'db>,
+    zalsas: Zalsas<'db>,
     iteration: IterationStamp,
 ) -> QueryExecutionOutcome<'db> {
     let database_key_index = active_query.database_key_index;
@@ -446,11 +443,11 @@ fn try_complete_query<'db>(
         return QueryExecutionOutcome::Completed(active_query.pop(iteration));
     }
 
-    let zalsa = claim_guard.zalsa();
+    let zalsa = zalsas.zalsa();
     let (max_iteration, depends_on_self) =
         collect_all_cycle_heads(zalsa, &mut cycle_heads, database_key_index, iteration);
 
-    let outer_cycle = outer_cycle(claim_guard.zalsas(), &cycle_heads, database_key_index);
+    let outer_cycle = outer_cycle(zalsas, &cycle_heads, database_key_index);
 
     // Did the new result we got depend on our own provisional value, in a cycle?
     // If not, return because this query is not a cycle head.
@@ -725,21 +722,13 @@ fn collect_all_cycle_heads(
     (max_iteration, depends_on_self)
 }
 
-// Called when completing the query of a cycle head participating
-// in an outer cycle head (which doesn't depend on itself).
+/// Finish a participant whose lock will move to the outer cycle head.
 fn complete_cycle_participant(
     active_query: ActiveQueryGuard,
-    claim_guard: &mut ClaimGuard,
+    zalsa: &Zalsa,
     cycle_heads: CycleHeads,
-    outer_cycle: DatabaseKeyIndex,
     iteration: IterationStamp,
 ) -> CompletedQuery {
-    // Transfer the lock to the outer cycle head so readers wait for the
-    // same thread even if they enter the cycle through different queries.
-    // A fetch can still claim this query if waiting would deadlock.
-    claim_guard.transfer_to(outer_cycle);
-    let zalsa = claim_guard.zalsa();
-
     let database_key_index = active_query.database_key_index;
     let iteration = iteration.increment_iteration().unwrap_or_else(|| {
         tracing::warn!("{database_key_index:?}: execute: too many cycle iterations");
@@ -763,7 +752,7 @@ fn complete_cycle_participant(
 #[allow(clippy::too_many_arguments)]
 fn try_complete_cycle_head(
     active_query: ActiveQueryGuard,
-    claim_guard: &mut ClaimGuard,
+    zalsa: &Zalsa,
     mut cycle_heads: CycleHeads,
     last_provisional_revisions: &QueryRevisions,
     outer_cycle: Option<DatabaseKeyIndex>,
@@ -772,7 +761,6 @@ fn try_complete_cycle_head(
     value_converged: bool,
 ) -> Result<CompletedQuery, (CompletedQuery, IterationStamp)> {
     let me = active_query.database_key_index;
-    let zalsa = claim_guard.zalsa();
 
     let mut completed_query = complete_cycle_query(zalsa, active_query, iteration);
 
@@ -799,9 +787,6 @@ fn try_complete_cycle_head(
             .revisions
             .set_cycle_converged(this_converged);
         *completed_query.revisions.verified_final.get_mut() = false;
-
-        // Keep this query locked while the outer cycle head iterates.
-        claim_guard.transfer_to(outer_cycle);
 
         return Ok(completed_query);
     }

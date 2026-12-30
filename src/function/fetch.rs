@@ -139,6 +139,7 @@ where
                 true,
             )
         {
+            claim_guard.complete_without_execution();
             return Some(old_memo);
         }
 
