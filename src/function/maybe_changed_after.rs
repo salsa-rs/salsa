@@ -598,10 +598,22 @@ fn deep_verify_edges(
             }
             QueryEdgeKind::Output => {
                 let dependency_index = edge.key();
-                // A later input may read this specified value when it re-executes.
-                // Validate the assignment now, even if we later discover that the
-                // assigning query must re-execute. All inputs before the call to
-                // `specify` are green, so it will specify the same value again.
+                // Subtle: Mark outputs as validated now, even though we may
+                // later find an input that requires us to re-execute the function.
+                // Even if it re-execute, the function will wind up writing the same value,
+                // since all prior inputs were green. It's important to do this during
+                // this loop, because it's possible that one of our input queries will
+                // re-execute and may read one of our earlier outputs
+                // (e.g., in a scenario where we do something like
+                // `e = Entity::new(..); query(e);` and `query` reads a field of `e`).
+                //
+                // NB. Accumulators are also outputs, but the above logic doesn't
+                // quite apply to them. Since multiple values are pushed, the first value
+                // may be unchanged, but later values could be different.
+                // In that case, however, the data accumulated
+                // by this function cannot be read until this function is marked green,
+                // so even if we mark them as valid here, the function will re-execute
+                // and overwrite the contents.
                 dependency_index.mark_validated_output(db.zalsa(), database_key_index);
             }
         }

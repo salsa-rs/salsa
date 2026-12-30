@@ -32,7 +32,11 @@ pub(crate) struct ActiveQuery {
     /// untracked read, this will be set to the most recent revision.
     changed_at: Revision,
 
-    /// Reads and calls to `specify`, in execution order.
+    /// Inputs: Set of subqueries that were accessed thus far.
+    /// Outputs: Tracks values written by this query. Could be...
+    ///
+    /// * invocations of `specify`
+    /// * accumulators pushed to
     input_outputs: QueryEdgeSet,
 
     /// True if there was an untracked read.
@@ -47,7 +51,8 @@ pub(crate) struct ActiveQuery {
     #[cfg(feature = "accumulator")]
     accumulated: AccumulatedMap,
 
-    /// Whether any input contributed accumulated values.
+    /// [`InputAccumulatedValues::Empty`] if any input read during the query's execution
+    /// has any accumulated values.
     #[cfg(feature = "accumulator")]
     accumulated_inputs: InputAccumulatedValues,
 
@@ -66,9 +71,8 @@ impl ActiveQuery {
     ) {
         assert!(self.input_outputs.is_empty());
 
-        // Keep assignments from earlier iterations so they can be validated with
-        // the final result. Inputs are recorded when the previous result is read,
-        // either through dependency flattening or cycle recovery.
+        // Copy over outputs for validation. Inputs are recorded when the previous
+        // result is read, either through dependency flattening or cycle recovery.
         self.input_outputs.extend(edges.iter_outputs());
         self.durability = self.durability.min(durability);
         self.changed_at = self.changed_at.max(changed_at);

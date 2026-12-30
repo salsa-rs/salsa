@@ -64,8 +64,18 @@ fn basic() {
             "intermediate_result(MyInput { [salsa id]: Id(0), field: 3 })",
         ]"#]]);
 
-    // Discarding the third tracked struct also discards its `contribution_from_struct`
-    // memo, the struct created by that query, and the `copy_field` memo on that struct.
+    // Creates only 2 tracked structs in this revision, should delete 1
+    //
+    // Expect to see 4 DidDiscard events. Two from the primary struct:
+    //
+    // * the struct itself
+    // * the `contribution_from_struct` result
+    //
+    // and then 2 more from the struct created by `contribution_from_struct`:
+    //
+    // * the struct itself
+    // * the `copy_field` result
+
     input.set_field(&mut db).to(2);
     assert_eq!(final_result(&db, input), 2);
     db.assert_logs(expect![[r#"

@@ -58,7 +58,12 @@ fn basic() {
             "intermediate_result(MyInput { [salsa id]: Id(0), field: 3 })",
         ]"#]]);
 
-    // Dropping the third tracked struct also discards its `contribution_from_struct` memo.
+    // Creates only 2 tracked structs in this revision, should delete 1
+    //
+    // Expect to see 2 DidDiscard events--
+    //
+    // * the struct itself
+    // * the `contribution_from_struct` result
     input.set_field(&mut db).to(2);
     assert_eq!(final_result(&db, input), 2);
     db.assert_logs(expect![[r#"

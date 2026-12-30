@@ -43,7 +43,7 @@ const _: [(); mem::size_of::<MemoTable>()] = [(); mem::size_of::<usize>()];
 pub trait Memo: Any + Send + Sync {
     fn has_value(&self) -> bool;
 
-    /// Delete the tracked structs created by this query.
+    /// Removes the tracked structs that were created when this query ran.
     fn remove_outputs(&self, zalsa: &Zalsa, executor: DatabaseKeyIndex);
 
     /// Returns memory usage information about the memoized value.

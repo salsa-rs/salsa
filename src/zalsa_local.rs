@@ -567,9 +567,20 @@ struct QueryRevisionsExtraInner {
 
     /// The ids of tracked structs created by this query.
     ///
-    /// Re-execution seeds the identity map with these IDs so that recreating
-    /// a tracked struct reuses its ID. When the query completes, the map
-    /// separates active IDs for the new memo from stale IDs to delete.
+    /// This table plays an important role when queries are
+    /// re-executed:
+    /// * A clone of this field is used as the initial set of
+    ///   `TrackedStructId`s for the query on the next execution.
+    /// * The query will thus re-use the same ids if it creates
+    ///   tracked structs with the same `KeyStruct` as before.
+    ///   It may also create new tracked structs.
+    /// * One tricky case involves deleted structs. If
+    ///   the old revision created a struct S but the new
+    ///   revision did not, there will still be a map entry
+    ///   for S. This is because queries only ever grow the map
+    ///   and they start with the same entries as from the
+    ///   previous revision. To handle this, `IdentityMap::drain` separates
+    ///   the active IDs from the stale IDs to delete.
     //
     // TODO: We only need to serialize the IDs of tracked structs that
     // are actually going to be serialized. Those that are not will
