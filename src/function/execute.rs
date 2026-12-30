@@ -4,7 +4,7 @@ use crate::active_query::CompletedQuery;
 use crate::attach::QueryDb;
 use crate::cycle::{CycleHeads, CycleRecoveryStrategy, IterationStamp, ProvisionalStatus};
 use crate::function::memo::{Memo, MemoHeader};
-use crate::function::{ClaimGuard, ClaimResult, Configuration, IngredientImpl, Reentrancy};
+use crate::function::{ClaimGuard, Configuration, IngredientImpl, Reentrancy};
 use crate::hash::{FxHashSet, FxIndexMap, FxIndexSet};
 use crate::plumbing::ZalsaLocal;
 use crate::sync::thread;
@@ -581,7 +581,8 @@ fn outer_cycle(
         return Some(same_thread);
     }
 
-    // Check for any outer cycle head running on a different thread.
+    // Check for an outer cycle head running on a different thread. Allow
+    // reentrancy so a transferred inner head cannot become the transfer target.
     cycle_heads
         .iter_not_eq(current_key)
         .find(|head| {
@@ -590,13 +591,10 @@ fn outer_cycle(
                 .as_function()
                 .expect("cycle heads must be function ingredients");
 
-            matches!(
-                function.sync_table().peek_claim(
-                    zalsa,
-                    head.database_key_index.key_index(),
-                    Reentrancy::Deny,
-                ),
-                ClaimResult::Cycle { inner: false }
+            function.sync_table().would_detect_cycle(
+                zalsa,
+                head.database_key_index.key_index(),
+                Reentrancy::Allow,
             )
         })
         .map(|head| head.database_key_index)

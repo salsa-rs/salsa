@@ -159,6 +159,9 @@ where
             cycle_recovery_strategy: CycleRecoveryStrategy,
         ) -> ColdResult<'db> {
             let zalsas = db.zalsas();
+            // We only need to know whether the dependency may have changed.
+            // If waiting for a transferred lock would deadlock, report a
+            // cycle to maybe_changed_after_cold_cycle instead of claiming it.
             let claim_guard = match sync_table.try_claim(
                 zalsas,
                 database_key_index.key_index(),
@@ -166,10 +169,10 @@ where
             ) {
                 ClaimResult::Claimed(guard) => guard,
                 ClaimResult::Running(blocked_on) => {
-                    let _ = blocked_on.block_on(zalsas);
+                    blocked_on.block_on(zalsas, database_key_index);
                     return ColdResult::Retry;
                 }
-                ClaimResult::Cycle { .. } => {
+                ClaimResult::Cycle => {
                     return ColdResult::Verified(maybe_changed_after_cold_cycle(
                         zalsas.local(),
                         database_key_index,
@@ -727,20 +730,14 @@ fn validate_same_iteration(
             .as_function()
             .expect("cycle heads must be function ingredients");
 
-        match function
+        // Waiting for this head must form a cycle, even if its lock was transferred.
+        if !function
             .sync_table()
-            .peek_claim(zalsa, head_key_index, Reentrancy::Deny)
+            .would_detect_cycle(zalsa, head_key_index, Reentrancy::Deny)
         {
-            ClaimResult::Claimed(()) => return false,
-            ClaimResult::Running(running) => {
-                crate::tracing::trace!("Ingredient {head_database_key:?} is running: {running:?}");
-                return false;
-            }
-            ClaimResult::Cycle { .. } => {
-                // Waiting for this head would form a cycle, so this query participates in it.
-                crate::tracing::trace!("Waiting for {head_database_key:?} results in a cycle");
-            }
+            return false;
         }
+        crate::tracing::trace!("Waiting for {head_database_key:?} results in a cycle");
 
         match function
             .provisional_status(zalsa, head_key_index)

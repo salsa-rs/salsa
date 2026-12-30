@@ -1,14 +1,12 @@
 use crossbeam_utils::CachePadded;
 use hashbrown::HashTable;
-use hashbrown::hash_table::{Entry, OccupiedEntry};
+use hashbrown::hash_table::Entry;
 use rustc_hash::FxBuildHasher;
 use std::hash::BuildHasher;
 
 use crate::key::DatabaseKeyIndex;
 use crate::plumbing::ZalsaLocal;
-use crate::runtime::{
-    BlockOnTransferredOwner, BlockResult, BlockTransferredResult, Running, WaitResult,
-};
+use crate::runtime::{BlockResult, Running, WaitResult};
 use crate::sync::{Mutex, current_thread_id, max_parallelism, thread};
 use crate::tracing;
 use crate::zalsa::{Zalsa, Zalsas};
@@ -44,19 +42,15 @@ struct SyncShard {
     ingredient: IngredientIndex,
 }
 
-pub(crate) enum ClaimResult<'a, Guard = ClaimGuard<'a>> {
+pub(crate) enum ClaimResult<'a> {
     /// Successfully claimed the query.
-    Claimed(Guard),
+    Claimed(ClaimGuard<'a>),
     /// Can't claim the query because another thread is running it or still
     /// holds its lock. Calling [`Running::block_on`] puts this thread to sleep.
     /// Retry the read when it wakes up.
     Running(Running<'a>),
     /// Claiming the query results in a cycle.
-    Cycle {
-        /// `true` if waiting for a transferred lock would form a cycle.
-        /// In that case [`Reentrancy::Allow`] lets a fetch claim the query.
-        inner: bool,
-    },
+    Cycle,
 }
 
 #[derive(Debug)]
@@ -65,7 +59,7 @@ pub(crate) struct SyncState {
 
     /// When a thread claims `A` after `A` transferred its lock to `B`, record
     /// the thread claiming `A` here. A different thread may still own `B`.
-    id: SyncOwner,
+    owner: SyncOwner,
 
     /// Set when readers may be waiting or this query has transferred
     /// its lock or received a lock from another query.
@@ -103,7 +97,12 @@ impl SyncTable {
         &self.shards[self.shard_index(hash)]
     }
 
-    /// Claims the given key index, or blocks if it is running on another thread.
+    /// Try to claim the query. If the claim fails, return [`ClaimResult::Cycle`]
+    /// when waiting would deadlock or [`ClaimResult::Running`] otherwise.
+    ///
+    /// [`Running`] keeps the sync shard and dependency graph locked until
+    /// [`Running::block_on`] registers the wait. If the owner could release
+    /// the query between the cycle check and registration, we'd miss the wakeup.
     pub(crate) fn try_claim<'me>(
         &'me self,
         zalsas: Zalsas<'me>,
@@ -113,165 +112,88 @@ impl SyncTable {
         let hash = FxBuildHasher.hash_one(key_index);
         let shard = self.shard_for(hash);
         let mut write = shard.syncs.lock();
-        match write.entry(
+        let mut entry = write.entry(
             hash,
             |state| state.key == key_index,
             |state| FxBuildHasher.hash_one(state.key),
-        ) {
-            Entry::Occupied(occupied_entry) => {
-                let id = match occupied_entry.get().id {
-                    SyncOwner::Thread(id) => id,
-                    SyncOwner::Transferred => {
-                        return match self.try_claim_transferred(
-                            zalsas,
-                            occupied_entry,
-                            shard,
-                            reentrant,
-                        ) {
-                            Ok(claimed) => claimed,
-                            Err(other_thread) => ClaimResult::Running(other_thread.block(write)),
-                        };
+        );
+        let claimed_while_transferred = match &mut entry {
+            Entry::Vacant(_) => false,
+            Entry::Occupied(occupied) => {
+                let state = occupied.get_mut();
+                let query = DatabaseKeyIndex::new(self.ingredient, key_index);
+                match zalsas
+                    .zalsa()
+                    .runtime()
+                    .prepare_to_block(query, state.owner)
+                {
+                    BlockResult::Wait(wait) => {
+                        state.needs_release = true;
+                        return ClaimResult::Running(Running {
+                            wait,
+                            query_mutex_guard: write,
+                        });
                     }
-                };
-
-                occupied_entry.into_mut().needs_release = true;
-                match zalsas.zalsa().runtime().block(
-                    DatabaseKeyIndex::new(self.ingredient, key_index),
-                    id,
-                    write,
-                ) {
-                    BlockResult::Running(blocked_on) => ClaimResult::Running(blocked_on),
-                    BlockResult::Cycle => ClaimResult::Cycle { inner: false },
+                    // Claim the query now. Detach its lock only if we need to run it.
+                    BlockResult::Cycle if reentrant.can_claim_transferred(state.owner) => true,
+                    BlockResult::Cycle => {
+                        #[cfg(feature = "detailed-trace")]
+                        if let SyncOwner::Thread(other_id) = state.owner
+                            && other_id != current_thread_id()
+                        {
+                            tracing::debug!(
+                                "block_on: cycle detected for {query:?} in thread {:?} on {other_id:?}",
+                                current_thread_id()
+                            );
+                        }
+                        return ClaimResult::Cycle;
+                    }
+                    BlockResult::Released => false,
                 }
             }
-            Entry::Vacant(vacant_entry) => {
-                vacant_entry.insert(SyncState {
-                    key: key_index,
-                    id: SyncOwner::Thread(current_thread_id()),
-                    needs_release: false,
-                });
-                ClaimResult::Claimed(ClaimGuard {
-                    key_index,
-                    zalsas,
-                    shard,
-                    claimed_while_transferred: false,
-                })
-            }
-        }
+        };
+
+        entry.insert(SyncState {
+            key: key_index,
+            owner: SyncOwner::Thread(current_thread_id()),
+            needs_release: claimed_while_transferred,
+        });
+        ClaimResult::Claimed(ClaimGuard {
+            key_index,
+            zalsas,
+            shard,
+            claimed_while_transferred,
+        })
     }
 
-    /// Claims the given key index, or blocks if it is running on another thread.
-    pub(crate) fn peek_claim<'me>(
-        &'me self,
-        zalsa: &'me Zalsa,
+    /// Would [`Self::try_claim`] return [`ClaimResult::Cycle`] right now?
+    ///
+    /// This check releases the locks before returning. To wait for the
+    /// query, use [`Self::try_claim`] instead.
+    pub(super) fn would_detect_cycle(
+        &self,
+        zalsa: &Zalsa,
         key_index: Id,
         reentrant: Reentrancy,
-    ) -> ClaimResult<'me, ()> {
+    ) -> bool {
         let hash = FxBuildHasher.hash_one(key_index);
-        let mut write = self.shard_for(hash).syncs.lock();
-        match write.find_entry(hash, |state| state.key == key_index) {
-            Ok(occupied_entry) => {
-                let id = match occupied_entry.get().id {
-                    SyncOwner::Thread(id) => id,
-                    SyncOwner::Transferred => {
-                        return match self.peek_claim_transferred(zalsa, occupied_entry, reentrant) {
-                            Ok(claimed) => claimed,
-                            Err(other_thread) => ClaimResult::Running(other_thread.block(write)),
-                        };
-                    }
-                };
+        // Keep the shard locked while checking the graph so the claim can't change.
+        let syncs = self.shard_for(hash).syncs.lock();
+        let Some(state) = syncs.find(hash, |state| state.key == key_index) else {
+            return false;
+        };
 
-                occupied_entry.into_mut().needs_release = true;
-                match zalsa.runtime().block(
-                    DatabaseKeyIndex::new(self.ingredient, key_index),
-                    id,
-                    write,
-                ) {
-                    BlockResult::Running(blocked_on) => ClaimResult::Running(blocked_on),
-                    BlockResult::Cycle => ClaimResult::Cycle { inner: false },
-                }
-            }
-            Err(_) => ClaimResult::Claimed(()),
+        // A fetch never gets ClaimResult::Cycle for a transferred lock.
+        // If waiting would deadlock, it can claim the query. Otherwise
+        // it waits for the owner or finds that the lock was released.
+        if reentrant.can_claim_transferred(state.owner) {
+            return false;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn try_claim_transferred<'me>(
-        &'me self,
-        zalsas: Zalsas<'me>,
-        mut entry: OccupiedEntry<SyncState>,
-        shard: &'me SyncShard,
-        reentrant: Reentrancy,
-    ) -> Result<ClaimResult<'me>, Box<BlockOnTransferredOwner<'me>>> {
-        let key_index = entry.get().key;
-        let database_key_index = DatabaseKeyIndex::new(self.ingredient, key_index);
-        let thread_id = current_thread_id();
-
-        match zalsas
-            .zalsa()
-            .runtime()
-            .block_transferred(database_key_index, thread_id)
-        {
-            BlockTransferredResult::ImTheOwner if reentrant.is_allow() => {
-                let state = entry.into_mut();
-                state.id = SyncOwner::Thread(thread_id);
-                state.needs_release = true;
-
-                Ok(ClaimResult::Claimed(ClaimGuard {
-                    key_index,
-                    zalsas,
-                    shard,
-                    claimed_while_transferred: true,
-                }))
-            }
-            BlockTransferredResult::ImTheOwner => Ok(ClaimResult::Cycle { inner: true }),
-            BlockTransferredResult::OwnedBy(other_thread) => {
-                entry.get_mut().needs_release = true;
-                Err(other_thread)
-            }
-            BlockTransferredResult::Released => {
-                *entry.get_mut() = SyncState {
-                    key: key_index,
-                    id: SyncOwner::Thread(thread_id),
-                    needs_release: false,
-                };
-                Ok(ClaimResult::Claimed(ClaimGuard {
-                    key_index,
-                    zalsas,
-                    shard,
-                    claimed_while_transferred: false,
-                }))
-            }
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn peek_claim_transferred<'me>(
-        &'me self,
-        zalsa: &'me Zalsa,
-        mut entry: OccupiedEntry<SyncState>,
-        reentrant: Reentrancy,
-    ) -> Result<ClaimResult<'me, ()>, Box<BlockOnTransferredOwner<'me>>> {
-        let key_index = entry.get().key;
-        let database_key_index = DatabaseKeyIndex::new(self.ingredient, key_index);
-        let thread_id = current_thread_id();
-
-        match zalsa
-            .runtime()
-            .block_transferred(database_key_index, thread_id)
-        {
-            BlockTransferredResult::ImTheOwner if reentrant.is_allow() => {
-                Ok(ClaimResult::Claimed(()))
-            }
-            BlockTransferredResult::ImTheOwner => Ok(ClaimResult::Cycle { inner: true }),
-            BlockTransferredResult::OwnedBy(other_thread) => {
-                entry.get_mut().needs_release = true;
-                Err(other_thread)
-            }
-            BlockTransferredResult::Released => Ok(ClaimResult::Claimed(())),
-        }
+        let query = DatabaseKeyIndex::new(self.ingredient, key_index);
+        matches!(
+            zalsa.runtime().prepare_to_block(query, state.owner),
+            BlockResult::Cycle
+        )
     }
 
     /// Marks `key_index` as a transfer target.
@@ -287,7 +209,7 @@ impl SyncTable {
                 // Even if nobody waits on this query directly, ClaimGuard::release
                 // must release the locks transferred to it and wake their readers.
                 state.needs_release = true;
-                state.id
+                state.owner
             })
     }
 }
@@ -366,7 +288,7 @@ impl<'me> ClaimGuard<'me> {
         let state = syncs
             .find_mut(hash, |state| state.key == self.key_index)
             .expect("missing claim on a query with a transferred lock");
-        state.id = SyncOwner::Transferred;
+        state.owner = SyncOwner::Transferred;
         // We released the claim. Dropping the guard would also release the subtree.
         std::mem::forget(self);
     }
@@ -465,7 +387,7 @@ impl<'me> ClaimGuard<'me> {
         let state = syncs
             .find_mut(hash, |state| state.key == self.key_index)
             .expect("missing transfer source");
-        state.id = SyncOwner::Transferred;
+        state.owner = SyncOwner::Transferred;
 
         self.zalsa().runtime().transfer_lock(
             self_key,
@@ -523,6 +445,11 @@ impl std::fmt::Debug for ClaimGuard<'_> {
 #[cfg(all(not(feature = "shuttle"), target_pointer_width = "64"))]
 const _: [(); std::mem::size_of::<ClaimGuard<'static>>()] = [(); std::mem::size_of::<[usize; 5]>()];
 
+// Keep the wait inline without increasing the size of a successful claim.
+#[cfg(all(not(feature = "shuttle"), target_pointer_width = "64"))]
+const _: [(); std::mem::size_of::<ClaimResult<'static>>()] =
+    [(); std::mem::size_of::<ClaimGuard<'static>>()];
+
 #[cfg(all(not(feature = "shuttle"), target_pointer_width = "64"))]
 const _: [(); std::mem::size_of::<CachePadded<SyncShard>>()] =
     [(); std::mem::size_of::<CachePadded<Mutex<HashTable<SyncState>>>>()];
@@ -540,7 +467,35 @@ pub(crate) enum Reentrancy {
 }
 
 impl Reentrancy {
-    const fn is_allow(self) -> bool {
-        matches!(self, Reentrancy::Allow)
+    const fn can_claim_transferred(self, owner: SyncOwner) -> bool {
+        matches!((self, owner), (Self::Allow, SyncOwner::Transferred))
     }
+}
+
+#[test]
+#[cfg(not(feature = "shuttle"))]
+fn checking_for_a_cycle_does_not_require_graph_cleanup() {
+    use crate::zalsa::ZalsaDatabase;
+
+    let db = crate::DatabaseImpl::default();
+    let table = SyncTable::new(IngredientIndex::new(0));
+    let key = Id::from_index(0);
+    let ClaimResult::Claimed(guard) = table.try_claim(db.zalsas(), key, Reentrancy::Deny) else {
+        unreachable!();
+    };
+
+    let zalsa = db.zalsa();
+    assert!(table.would_detect_cycle(zalsa, key, Reentrancy::Allow));
+    // A recursive call to a running query still reports a cycle.
+    assert!(matches!(
+        table.try_claim(db.zalsas(), key, Reentrancy::Allow),
+        ClaimResult::Cycle
+    ));
+    std::thread::scope(|scope| {
+        scope.spawn(|| assert!(!table.would_detect_cycle(zalsa, key, Reentrancy::Deny)));
+    });
+
+    let syncs = guard.shard.syncs.lock();
+    let state = syncs.find(guard.hash(), |state| state.key == key).unwrap();
+    assert!(!state.needs_release);
 }

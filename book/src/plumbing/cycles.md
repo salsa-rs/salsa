@@ -3,10 +3,10 @@
 ## Cross-thread blocking
 
 When thread `T1` requests a query `Q` that thread `T2` is executing,
-`Runtime::block` checks whether `T2` is waiting for `T1`, directly or indirectly.
-If so, making `T1` wait for `T2` would create a cycle and `Runtime::block`
-returns `BlockResult::Cycle`. If there is no cycle, it returns
-`BlockResult::Running` and `T1` calls `Running::block_on` to wait for `Q`.
+`T1` calls `Runtime::prepare_to_block`. If `T2` is already waiting for `T1`,
+directly or indirectly, waiting for `T2` would create a cycle. In that case,
+the method returns `BlockResult::Cycle`. Otherwise, it returns
+`BlockResult::Wait` and `T1` calls `Running::block_on` to wait for `Q`.
 
 When `T1` wakes up, it retries the read. Usually it can now read the
 cached value of `Q`. It can also wake up before `Q` completes if a lock

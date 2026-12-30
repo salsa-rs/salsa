@@ -70,7 +70,7 @@ where
             .try_claim(zalsas, key, Reentrancy::Deny)
         {
             ClaimResult::Claimed(guard) => guard,
-            ClaimResult::Running(_) | ClaimResult::Cycle { .. } => {
+            ClaimResult::Running(_) | ClaimResult::Cycle => {
                 // The one-shot query is already running and therefore wins this revision.
                 return;
             }

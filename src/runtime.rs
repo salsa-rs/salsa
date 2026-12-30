@@ -38,8 +38,7 @@ pub struct Runtime {
     /// with durability less than D may have changed too.
     revisions: [Revision; Durability::LEN],
 
-    /// The dependency graph tracks which runtimes are blocked on one
-    /// another, waiting for queries to terminate.
+    /// Tracks which query each blocked thread needs and who owns its lock.
     ///
     /// Keep the mutex off the cache line that stores the current revision.
     /// Otherwise, locking the graph invalidates a line that every worker
@@ -59,83 +58,50 @@ pub(super) enum WaitResult {
     Cancelled,
 }
 
-#[derive(Debug)]
+/// Whether a thread can wait for an occupied sync table entry.
 pub(crate) enum BlockResult<'me> {
-    /// The query is running on another thread.
-    Running(Running<'me>),
+    /// Keep the graph locked until the caller registers the wait.
+    Wait(WaitFor<'me>),
 
-    /// Blocking resulted in a cycle.
-    ///
-    /// The lock is hold by the current thread or there's another thread that is waiting on the current thread,
-    /// and blocking this thread on the other thread would result in a deadlock/cycle.
+    /// We own the lock or its owner depends on us.
     Cycle,
-}
 
-pub(crate) enum BlockTransferredResult<'me> {
-    /// Waiting would deadlock. Either we own the lock tree or its owner
-    /// depends on us. A fetch can claim the query in either case.
-    ImTheOwner,
-
-    /// The query is owned/running on another thread.
-    OwnedBy(Box<BlockOnTransferredOwner<'me>>),
-
-    /// The query has transferred its ownership to another query previously but that query has
-    /// since then completed and released the lock.
+    /// The owner already released the transferred lock.
     Released,
 }
 
-pub(super) struct BlockOnTransferredOwner<'me> {
+pub(crate) struct WaitFor<'me> {
+    /// Keeps the dependency graph locked so the wait chain can't change
+    /// before we register the wait.
     dg: crate::sync::MutexGuard<'me, DependencyGraph>,
-    /// The query that we're trying to claim.
-    database_key: DatabaseKeyIndex,
-    /// The thread that currently owns the lock for the transferred query.
+    /// The thread holding the claim. If no thread holds the claim,
+    /// this is the thread that owns the transferred lock.
     other_id: ThreadId,
-    /// The current thread that is trying to claim the transferred query.
+    /// The thread trying to claim the query.
     thread_id: ThreadId,
 }
 
-impl<'me> BlockOnTransferredOwner<'me> {
-    /// Prepare to block on the transferred query's owner.
-    pub(super) fn block(self, query_mutex_guard: SyncGuard<'me>) -> Running<'me> {
-        // `block_transferred` already ruled out a cycle and we still hold the graph lock.
-        Running(Box::new(BlockedOnInner {
-            dg: self.dg,
-            query_mutex_guard,
-            database_key: self.database_key,
-            other_id: self.other_id,
-            thread_id: self.thread_id,
-        }))
-    }
-}
-
-pub struct Running<'me>(Box<BlockedOnInner<'me>>);
-
-struct BlockedOnInner<'me> {
-    dg: crate::sync::MutexGuard<'me, DependencyGraph>,
-    query_mutex_guard: SyncGuard<'me>,
-    database_key: DatabaseKeyIndex,
-    other_id: ThreadId,
-    thread_id: ThreadId,
+/// Holds both locks from the cycle check until we register the wait.
+pub(crate) struct Running<'me> {
+    pub(crate) wait: WaitFor<'me>,
+    pub(crate) query_mutex_guard: SyncGuard<'me>,
 }
 
 impl Running<'_> {
-    /// Block until the caller should retry the read. A lock transfer can
-    /// wake this thread before the query finishes.
-    ///
-    /// Returns `false` if the other thread was locally cancelled and `true` otherwise.
+    /// Wait for the query passed to `try_claim`. The caller already has its
+    /// key, so we can keep both guards inline without storing a second copy.
+    /// Retry the read after a normal wakeup or local cancellation. A lock
+    /// transfer can wake us before the query finishes.
     ///
     /// # Panics
     ///
-    /// If the other thread panics, this function will panic as well.
-    #[must_use]
-    pub(crate) fn block_on(self, zalsas: Zalsas<'_>) -> bool {
-        let BlockedOnInner {
+    /// Propagates a panic reported by the thread releasing the lock.
+    pub(crate) fn block_on(self, zalsas: Zalsas<'_>, database_key: DatabaseKeyIndex) {
+        let WaitFor {
             dg,
-            query_mutex_guard,
-            database_key,
             other_id,
             thread_id,
-        } = *self.0;
+        } = self.wait;
 
         zalsas.zalsa().event(&|| {
             Event::new(EventKind::WillBlockOn {
@@ -153,7 +119,7 @@ impl Running<'_> {
             thread_id,
             database_key,
             other_id,
-            query_mutex_guard,
+            self.query_mutex_guard,
             zalsas.local(),
         );
 
@@ -164,19 +130,8 @@ impl Running<'_> {
                 // by the other thread and responded to appropriately.
                 Cancelled::PropagatedPanic.throw()
             }
-            WaitResult::Cancelled => false,
-            WaitResult::Completed => true,
+            WaitResult::Cancelled | WaitResult::Completed => {}
         }
-    }
-}
-
-impl std::fmt::Debug for Running<'_> {
-    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        fmt.debug_struct("Running")
-            .field("database_key", &self.0.database_key)
-            .field("other_id", &self.0.other_id)
-            .field("thread_id", &self.0.thread_id)
-            .finish()
     }
 }
 
@@ -303,75 +258,38 @@ impl Runtime {
         r_new
     }
 
-    /// Block until `other_id` completes executing `database_key`, or return `BlockResult::Cycle`
-    /// immediately in case of a cycle.
-    ///
-    /// `query_mutex_guard` is the guard for the current query's state;
-    /// it will be dropped after we have successfully registered the
-    /// dependency.
-    ///
-    /// # Propagating panics
-    ///
-    /// If the thread `other_id` panics, then our thread is considered
-    /// cancelled, so this function will panic with a `Cancelled` value.
-    pub(crate) fn block<'a>(
-        &'a self,
-        database_key: DatabaseKeyIndex,
-        other_id: ThreadId,
-        query_mutex_guard: SyncGuard<'a>,
-    ) -> BlockResult<'a> {
-        let thread_id = current_thread_id();
-        // Cycle in the same thread.
-        if thread_id == other_id {
-            return BlockResult::Cycle;
-        }
-
-        let dg = self.dependency_graph.lock();
-
-        if dg.depends_on(other_id, thread_id) {
-            crate::tracing::debug!(
-                "block_on: cycle detected for {database_key:?} in thread {thread_id:?} on {other_id:?}"
-            );
-            return BlockResult::Cycle;
-        }
-
-        BlockResult::Running(Running(Box::new(BlockedOnInner {
-            dg,
-            query_mutex_guard,
-            database_key,
-            other_id,
-            thread_id,
-        })))
-    }
-
-    /// Checks whether `current_id` can wait for `query` after it transferred
-    /// its lock. The caller holds the sync shard and decides whether to
-    /// claim the query if waiting would deadlock.
-    pub(super) fn block_transferred(
+    /// Return a handle for waiting on `query`, or explain why we can't wait.
+    /// The caller holds the sync shard. The handle keeps the graph locked
+    /// so the owner can't change before we register the wait.
+    pub(crate) fn prepare_to_block(
         &self,
         query: DatabaseKeyIndex,
-        current_id: ThreadId,
-    ) -> BlockTransferredResult<'_> {
-        let dg = self.dependency_graph.lock();
-
-        let owner_thread = dg.owner_thread(query);
-
-        let Some(owner_thread_id) = owner_thread else {
-            // The query transferred its ownership but the owner has since then released the lock.
-            return BlockTransferredResult::Released;
-        };
-
-        if owner_thread_id == current_id || dg.depends_on(owner_thread_id, current_id) {
-            BlockTransferredResult::ImTheOwner
-        } else {
-            // Lock is owned by another thread, wait for it to be released.
-            BlockTransferredResult::OwnedBy(Box::new(BlockOnTransferredOwner {
-                dg,
-                database_key: query,
-                other_id: owner_thread_id,
-                thread_id: current_id,
-            }))
+        owner: SyncOwner,
+    ) -> BlockResult<'_> {
+        let thread_id = current_thread_id();
+        if matches!(owner, SyncOwner::Thread(id) if id == thread_id) {
+            return BlockResult::Cycle;
         }
+
+        let dg = self.dependency_graph.lock();
+        let other_id = match owner {
+            SyncOwner::Thread(id) => id,
+            SyncOwner::Transferred => {
+                let Some(id) = dg.owner_thread(query) else {
+                    return BlockResult::Released;
+                };
+                id
+            }
+        };
+        if dg.depends_on(other_id, thread_id) {
+            return BlockResult::Cycle;
+        }
+
+        BlockResult::Wait(WaitFor {
+            dg,
+            other_id,
+            thread_id,
+        })
     }
 
     /// Release a query and its transferred locks in one graph critical section.
@@ -393,9 +311,9 @@ impl Runtime {
     /// If it blocks, returns `Some` containing the [`WaitResult`]; otherwise, returns `None`.
     /// After waiting, previously computed memos may need to be refetched.
     ///
-    /// For this operation to be reasonable, the caller must ensure that the sync table lock on `query` is not released
-    /// and that `new_owner_key` is currently blocked on `query`. Otherwise, `new_owner_key` might
-    /// complete before the lock is transferred, leaving `query` locked forever.
+    /// Keep the sync shard for `query` locked until the transfer is registered.
+    /// The new owner must be on this thread or depend on it. Otherwise it could
+    /// finish before the transfer, leaving `query` locked forever.
     pub(super) fn transfer_lock(
         &self,
         query: DatabaseKeyIndex,
