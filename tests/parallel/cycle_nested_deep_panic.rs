@@ -98,7 +98,7 @@ fn run() {
 
 #[test_log::test]
 fn the_test() {
-    crate::check_repeated(200, run);
+    crate::sync::check(run);
 }
 
 #[track_caller]

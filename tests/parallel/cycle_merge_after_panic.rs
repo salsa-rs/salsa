@@ -112,5 +112,5 @@ fn attempt() {
 
 #[test]
 fn cycle_heads_from_different_iterations() {
-    crate::check_repeated(100, attempt);
+    crate::sync::check(attempt);
 }

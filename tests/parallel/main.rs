@@ -66,16 +66,4 @@ pub(crate) mod sync {
     }
 }
 
-/// Shuttle already repeats the test under different schedules.
-fn check_repeated(count: usize, test: fn()) {
-    let count = if cfg!(any(miri, feature = "shuttle")) {
-        1
-    } else {
-        count
-    };
-    for _ in 0..count {
-        sync::check(test);
-    }
-}
-
 pub(crate) use setup::*;
