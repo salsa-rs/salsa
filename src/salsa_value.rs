@@ -24,13 +24,6 @@ use crate::sync::Arc;
 /// `save`. The vtable would still call the original implementation, which
 /// could keep the string as an `&'static str`.
 ///
-/// # SmallVec support
-///
-/// If your `SmallVec` holds values with the database lifetime, enable Salsa's
-/// `smallvec1` feature for `smallvec` 1.x or `smallvec2` for 2.x. You can enable
-/// both features together. The 2.x implementation requires Rust 1.100 or later
-/// and only covers vectors that use the default global allocator.
-///
 /// # Safety
 ///
 /// Implementing this trait asserts that the type is effectively `'static`
