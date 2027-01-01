@@ -115,6 +115,10 @@ where
     assert_salsa_value::<std::sync::Arc<[ContainsPhantomRef<'db>]>>();
     #[cfg(feature = "triomphe")]
     assert_salsa_value::<triomphe::Arc<[ContainsPhantomRef<'db>]>>();
+    #[cfg(feature = "smallvec1")]
+    assert_salsa_value::<smallvec1::SmallVec<[ContainsPhantomRef<'db>; 1]>>();
+    #[cfg(feature = "smallvec2")]
+    assert_salsa_value::<smallvec2::SmallVec<ContainsPhantomRef<'db>, 1>>();
 }
 
 #[test]

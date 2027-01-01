@@ -197,12 +197,20 @@ pointer_salsa_value!(triomphe::Arc);
 
 // SAFETY: Every retained element is a `SalsaValue`.
 unsafe impl<T: SalsaValue, const N: usize> SalsaValue for [T; N] {}
-unsafe impl<A> SalsaValue for smallvec::SmallVec<A>
+
+#[cfg(feature = "smallvec1")]
+// SAFETY: The vector owns its elements, each of which is a `SalsaValue`.
+unsafe impl<A> SalsaValue for smallvec1::SmallVec<A>
 where
-    A: smallvec::Array,
+    A: smallvec1::Array,
     A::Item: SalsaValue,
 {
 }
+
+#[cfg(feature = "smallvec2")]
+// SAFETY: The vector owns its elements, which are safe to retain across revisions.
+// The default global allocator carries no database lifetime.
+unsafe impl<T: SalsaValue, const N: usize> SalsaValue for smallvec2::SmallVec<T, N> {}
 
 default_salsa_value!(HashMap<K, V, S>);
 default_salsa_value!(HashSet<K, S>);
