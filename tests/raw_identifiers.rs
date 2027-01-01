@@ -1,6 +1,6 @@
 #![cfg(feature = "inventory")]
 
-//! Test that salsa structs accept fields named with raw identifiers.
+//! Test that salsa accepts raw identifiers as field, function, and method names.
 
 use salsa::Setter;
 
@@ -24,6 +24,19 @@ fn create_tracked<'db>(db: &'db dyn salsa::Database, input: MyInput) -> MyTracke
     MyTracked::new(db, *input.r#type(db))
 }
 
+#[salsa::tracked]
+fn r#loop(db: &dyn salsa::Database, input: MyInput) -> u32 {
+    *input.r#type(db) + 1
+}
+
+#[salsa::tracked]
+impl MyInput {
+    #[salsa::tracked]
+    fn r#while(self, db: &dyn salsa::Database) -> u32 {
+        *self.r#type(db) + 2
+    }
+}
+
 #[test]
 fn raw_identifier_field_names() {
     let mut db = salsa::DatabaseImpl::new();
@@ -32,6 +45,20 @@ fn raw_identifier_field_names() {
 
     assert_eq!(*create_tracked(&db, input).r#ref(&db), 2);
     assert_eq!(*MyInterned::new(&db, 3).r#match(&db), 3);
+}
+
+#[test]
+fn raw_identifier_function_names() {
+    let db = salsa::DatabaseImpl::new();
+    let input = MyInput::new(&db, 1);
+    assert_eq!(*r#loop(&db, input), 2);
+}
+
+#[test]
+fn raw_identifier_method_names() {
+    let db = salsa::DatabaseImpl::new();
+    let input = MyInput::new(&db, 1);
+    assert_eq!(*input.r#while(&db), 3);
 }
 
 #[test]

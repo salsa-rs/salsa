@@ -61,7 +61,7 @@ impl Hygiene {
     pub(crate) fn ident(&self, text: impl AsRef<str>) -> syn::Ident {
         // Make the default be `foo_` rather than `foo` -- this helps detect
         // cases where people wrote `foo` instead of `#foo` or `$foo` in the generated code.
-        let mut buffer = format!("{}_", text.as_ref());
+        let mut buffer = format!("{}_", ident_name(text.as_ref().to_owned()));
 
         while self.user_tokens.contains(&buffer) {
             buffer.push('_');
