@@ -77,9 +77,26 @@ where
             // all reads on the new path are older than the last verification.
             // Report the change now unless equality and durability allow the
             // usual cutoff below.
-            if completed_query.revisions.was_in_cycle() || old_memo.header.revisions.was_in_cycle()
-            {
-                completed_query.revisions.changed_at = zalsa.current_revision();
+            let current_revision = zalsa.current_revision();
+            let old_revisions = &old_memo.header.revisions;
+            if completed_query.revisions.was_in_cycle() || old_revisions.was_in_cycle() {
+                // The old memo can come from the previous iteration of the same cycle. It was
+                // already compared with the result from before the edit, if there was one. Carry
+                // over that outcome instead of reporting a change between two iterations.
+                // A memo without a value is left over from a panic or cancellation and doesn't
+                // tell whether the value changed.
+                let is_previous_iteration = old_memo.header.may_be_provisional()
+                    && old_memo.header.verified_at.load() == current_revision
+                    && old_memo.value().is_some();
+
+                completed_query.revisions.changed_at = if is_previous_iteration {
+                    completed_query
+                        .revisions
+                        .changed_at
+                        .max(old_revisions.changed_at)
+                } else {
+                    current_revision
+                };
             }
 
             // If the new value is equal to the old one, then it didn't
@@ -831,6 +848,8 @@ fn try_complete_cycle_head(
         }
 
         *completed_query.revisions.verified_final.get_mut() = true;
+        // The final result has no cycle heads. This records that it was a cycle head.
+        completed_query.revisions.set_cycle_converged(true);
 
         zalsa.event(&|| {
             Event::new(EventKind::DidFinalizeCycle {

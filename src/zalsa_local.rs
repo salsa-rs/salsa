@@ -454,8 +454,10 @@ pub(crate) struct QueryRevisions {
 }
 
 impl QueryRevisions {
+    /// Whether this result was computed as part of a cycle.
     pub(crate) fn was_in_cycle(&self) -> bool {
-        !self.cycle_heads().is_empty()
+        // The outermost head of a converged cycle has no cycle heads.
+        !self.cycle_heads().is_empty() || self.cycle_converged()
     }
 
     /// Returns the semantic origin of this query.
@@ -581,9 +583,8 @@ struct QueryRevisionsExtraInner {
     #[cfg_attr(feature = "persistence", serde(skip))]
     iteration: AtomicIterationStamp,
 
-    /// Stores for nested cycle heads whether they've converged in the last iteration.
+    /// Stores for cycle heads whether they've converged in the last iteration.
     /// This value is always `false` for other queries.
-    #[cfg_attr(feature = "persistence", serde(skip))]
     cycle_converged: bool,
 }
 

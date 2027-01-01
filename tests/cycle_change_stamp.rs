@@ -2,6 +2,8 @@
 //! Tests that callers see a changed value when a query enters or leaves a cycle,
 //! even if nothing that the query read has changed.
 
+mod common;
+
 /// Regression test for <https://github.com/salsa-rs/salsa/issues/1310>.
 mod equal_result {
     use salsa::{Database, Setter};
@@ -106,10 +108,9 @@ mod fallback {
     #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 0)]
     fn a(db: &dyn Database, input: Input) -> u32 {
         if input.linked(db) {
-            b(db, input)
-        } else {
-            a(db, input)
+            b(db, input);
         }
+        a(db, input)
     }
 
     #[salsa::tracked(returns(copy), cycle_result = |_, _, _| 0)]
@@ -134,5 +135,55 @@ mod fallback {
         input.set_linked(&mut db).to(false);
         assert_eq!(a(&db, input), 0);
         assert_eq!(caller(&db, input), 11);
+    }
+
+    #[test]
+    fn leaving_the_cycle_replaces_the_fallback_of_the_cycle_head() {
+        let mut db = salsa::DatabaseImpl::new();
+        let input = Input::new(&db, true);
+        // Unlike above, `b` is the outermost cycle head.
+        assert_eq!(caller(&db, input), 10);
+
+        input.set_linked(&mut db).to(false);
+        assert_eq!(caller(&db, input), 11);
+    }
+}
+
+mod new_cycle {
+    use crate::common::{LogDatabase, LoggerDatabase};
+    use expect_test::expect;
+    use salsa::Setter;
+
+    #[salsa::input]
+    struct Input {
+        #[returns(copy)]
+        value: u32,
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn a(db: &dyn LogDatabase, input: Input) -> u32 {
+        db.push_log("a".to_string());
+        b(db, input)
+    }
+
+    #[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+    fn b(db: &dyn LogDatabase, input: Input) -> u32 {
+        a(db, input).max(input.value(db))
+    }
+
+    #[test]
+    fn iterations_are_not_reported_as_changes() {
+        let mut db = LoggerDatabase::default();
+        let input = Input::new(&db, 1);
+        Input::new(&db, 0).set_value(&mut db).to(1);
+
+        // The second iteration confirms the value. Reporting a change of `b` between the
+        // iterations would require a third.
+        assert_eq!(a(&db, input), 1);
+        db.assert_logs(expect![[r#"
+            [
+                "a",
+                "a",
+            ]"#]]);
     }
 }
