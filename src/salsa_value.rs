@@ -24,6 +24,13 @@ use crate::sync::Arc;
 /// `save`. The vtable would still call the original implementation, which
 /// could keep the string as an `&'static str`.
 ///
+/// # SmallVec support
+///
+/// If your `SmallVec` holds values with the database lifetime, enable Salsa's
+/// `smallvec1` feature for `smallvec` 1.x or `smallvec2` for 2.x. You can enable
+/// both features together. The 2.x implementation requires Rust 1.100 or later
+/// and only covers vectors that use the default global allocator.
+///
 /// # Safety
 ///
 /// Implementing this trait asserts that the type is effectively `'static`
@@ -197,12 +204,20 @@ pointer_salsa_value!(triomphe::Arc);
 
 // SAFETY: Every retained element is a `SalsaValue`.
 unsafe impl<T: SalsaValue, const N: usize> SalsaValue for [T; N] {}
-unsafe impl<A> SalsaValue for smallvec::SmallVec<A>
+
+#[cfg(feature = "smallvec1")]
+// SAFETY: The vector owns its elements, each of which is a `SalsaValue`.
+unsafe impl<A> SalsaValue for smallvec1::SmallVec<A>
 where
-    A: smallvec::Array,
+    A: smallvec1::Array,
     A::Item: SalsaValue,
 {
 }
+
+#[cfg(feature = "smallvec2")]
+// SAFETY: The vector owns its elements, which are safe to retain across revisions.
+// The default global allocator carries no database lifetime.
+unsafe impl<T: SalsaValue, const N: usize> SalsaValue for smallvec2::SmallVec<T, N> {}
 
 default_salsa_value!(HashMap<K, V, S>);
 default_salsa_value!(HashSet<K, S>);
