@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.29.0...salsa-macros-v0.30.0) - 2027-01-02
+
+### Fixed
+
+- match raw lifetime names in tracked queries and derives ([#1617](https://github.com/salsa-rs/salsa/pull/1617))
+- recognize raw identifiers in storage fields, associated types, and type parameters ([#1616](https://github.com/salsa-rs/salsa/pull/1616))
+- Accept raw identifiers as names of tracked functions and methods ([#1613](https://github.com/salsa-rs/salsa/pull/1613))
+- accept raw identifiers as field names of salsa structs ([#1588](https://github.com/salsa-rs/salsa/pull/1588))
+- keep memo slot lookup in the querying database ([#1587](https://github.com/salsa-rs/salsa/pull/1587))
+- [**breaking**] check custom interned IDs for SalsaValue ([#1584](https://github.com/salsa-rs/salsa/pull/1584))
+- derive database downcasters from the concrete database type ([#1570](https://github.com/salsa-rs/salsa/pull/1570))
+
+### Other
+
+- share tracked method and interned Debug expansions ([#1602](https://github.com/salsa-rs/salsa/pull/1602))
+- narrow the public Salsa plumbing API ([#1581](https://github.com/salsa-rs/salsa/pull/1581))
+- derive the current revision from the database during memo lookup ([#1554](https://github.com/salsa-rs/salsa/pull/1554))
+
 ## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-macros-v0.28.7...salsa-macros-v0.29.0) - 2026-12-16
 
 ### Added

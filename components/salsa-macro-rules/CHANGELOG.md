@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.29.0...salsa-macro-rules-v0.30.0) - 2027-01-02
+
+### Fixed
+
+- derive SalsaValue for tracked struct handles ([#1590](https://github.com/salsa-rs/salsa/pull/1590))
+- keep memo slot lookup in the querying database ([#1587](https://github.com/salsa-rs/salsa/pull/1587))
+- [**breaking**] check custom interned IDs for SalsaValue ([#1584](https://github.com/salsa-rs/salsa/pull/1584))
+- derive database downcasters from the concrete database type ([#1570](https://github.com/salsa-rs/salsa/pull/1570))
+- share cached ingredient indices only across matching layouts ([#1571](https://github.com/salsa-rs/salsa/pull/1571))
+- keep mutable database storage inside Salsa ([#1532](https://github.com/salsa-rs/salsa/pull/1532))
+
+### Other
+
+- share tracked method and interned Debug expansions ([#1602](https://github.com/salsa-rs/salsa/pull/1602))
+- simplify jar registration and ingredient lookup ([#1586](https://github.com/salsa-rs/salsa/pull/1586))
+- narrow the public Salsa plumbing API ([#1581](https://github.com/salsa-rs/salsa/pull/1581))
+- bind query and allocation plumbing to one database handle ([#1572](https://github.com/salsa-rs/salsa/pull/1572))
+- derive the current revision from the database during memo lookup ([#1554](https://github.com/salsa-rs/salsa/pull/1554))
+
 ## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-macro-rules-v0.28.7...salsa-macro-rules-v0.29.0) - 2026-12-16
 
 ### Added
