@@ -73,30 +73,15 @@ where
         };
 
         if let Some(old_memo) = opt_old_memo {
-            // A different entry or a cycle exit can change the result while
-            // all reads on the new path are older than the last verification.
-            // Report the change now unless equality and durability allow the
-            // usual cutoff below.
-            let current_revision = zalsa.current_revision();
-            let old_revisions = &old_memo.header.revisions;
-            if completed_query.revisions.was_in_cycle() || old_revisions.was_in_cycle() {
-                // The old memo can come from the previous iteration of the same cycle. It was
-                // already compared with the result from before the edit, if there was one. Carry
-                // over that outcome instead of reporting a change between two iterations.
-                // A memo without a value is left over from a panic or cancellation and doesn't
-                // tell whether the value changed.
-                let is_previous_iteration = old_memo.header.may_be_provisional()
-                    && old_memo.header.verified_at.load() == current_revision
-                    && old_memo.value().is_some();
-
-                completed_query.revisions.changed_at = if is_previous_iteration {
-                    completed_query
-                        .revisions
-                        .changed_at
-                        .max(old_revisions.changed_at)
-                } else {
-                    current_revision
-                };
+            // `cycle_result` replaces the computed value while the query is in a cycle. The value
+            // can therefore change when the query enters or leaves a cycle, even if everything it
+            // read is unchanged. Report the change now unless the value is equal and gets
+            // backdated below.
+            if C::CYCLE_STRATEGY == CycleRecoveryStrategy::FallbackImmediate
+                && completed_query.revisions.was_in_cycle()
+                    != old_memo.header.revisions.was_in_cycle()
+            {
+                completed_query.revisions.changed_at = zalsa.current_revision();
             }
 
             // If the new value is equal to the old one, then it didn't
