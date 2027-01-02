@@ -1,6 +1,7 @@
 use proc_macro2::TokenStream;
 use syn::visit_mut::VisitMut;
 
+use crate::hygiene::lifetime_name;
 use crate::token_stream_with_error;
 
 /// The implementation of the `supertype` macro.
@@ -69,10 +70,10 @@ fn enum_impl(enum_item: syn::ItemEnum) -> syn::Result<TokenStream> {
 
     // Build variant types with all enum lifetime params replaced by 'static,
     // for use in const context (where generic lifetime params are not available).
-    let enum_lifetimes: Vec<syn::Lifetime> = enum_item
+    let enum_lifetimes: Vec<_> = enum_item
         .generics
         .lifetimes()
-        .map(|lt| lt.lifetime.clone())
+        .map(|lt| lifetime_name(&lt.lifetime))
         .collect();
     let variant_types_static: Vec<syn::Type> = variant_types
         .iter()
@@ -171,12 +172,12 @@ fn enum_impl(enum_item: syn::ItemEnum) -> syn::Result<TokenStream> {
 ///
 /// This is needed because associated consts cannot reference generic lifetime
 /// parameters from the enclosing impl block.
-fn replace_lifetimes_with_static(ty: &syn::Type, lifetimes: &[syn::Lifetime]) -> syn::Type {
-    struct LifetimeReplacer<'a>(&'a [syn::Lifetime]);
+fn replace_lifetimes_with_static(ty: &syn::Type, lifetimes: &[String]) -> syn::Type {
+    struct LifetimeReplacer<'a>(&'a [String]);
 
     impl VisitMut for LifetimeReplacer<'_> {
         fn visit_lifetime_mut(&mut self, lt: &mut syn::Lifetime) {
-            if self.0.iter().any(|param_lt| param_lt.ident == lt.ident) {
+            if self.0.contains(&lifetime_name(lt)) {
                 *lt = syn::Lifetime::new("'static", lt.apostrophe);
             }
         }

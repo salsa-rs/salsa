@@ -28,6 +28,10 @@ fn ident_name(mut name: String) -> String {
     name
 }
 
+pub(crate) fn lifetime_name(lifetime: &syn::Lifetime) -> String {
+    ident_name(lifetime.ident.to_string())
+}
+
 fn push_idents1(input: proc_macro::TokenStream, user_tokens: &mut HashSet<String>) {
     input.into_iter().for_each(|token| match token {
         proc_macro::TokenTree::Group(g) => {
