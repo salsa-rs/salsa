@@ -1,4 +1,4 @@
-/// Generate the expression for the return type, depending on the return mode defined in [`salsa-macros::options::Options::returns`]
+/// Generate the expression for the return type, depending on the return mode defined in `salsa-macros::options::Options::returns`
 ///
 /// Used when generating field getters.
 #[macro_export]

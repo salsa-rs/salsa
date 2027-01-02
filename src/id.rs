@@ -4,11 +4,10 @@ use std::num::NonZeroU32;
 
 use crate::zalsa::Zalsa;
 
-/// The `Id` of a salsa struct in the database [`Table`](`crate::table::Table`).
+/// The `Id` of a salsa struct in the database `Table`.
 ///
 /// The high-order bits of an `Id` store a 32-bit generation counter, while
-/// the low-order bits pack a [`PageIndex`](`crate::table::PageIndex`) and
-/// [`SlotIndex`](`crate::table::SlotIndex`) within the page.
+/// the low-order bits pack a `PageIndex` and `SlotIndex` within the page.
 ///
 /// The index is in `0..Id::INDEX_LIMIT` and is stored as `index + 1`.
 /// This leaves zero as a niche so that `Option<Id>` is the same size as an `Id`.
