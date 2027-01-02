@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.30.0](https://github.com/salsa-rs/salsa/compare/salsa-v0.29.0...salsa-v0.30.0) - 2027-01-02
+
+### Added
+
+- [**breaking**] support SmallVec 1 and 2 through separate Cargo features ([#1610](https://github.com/salsa-rs/salsa/pull/1610))
+
+### Fixed
+
+- match raw lifetime names in tracked queries and derives ([#1617](https://github.com/salsa-rs/salsa/pull/1617))
+- recognize raw identifiers in storage fields, associated types, and type parameters ([#1616](https://github.com/salsa-rs/salsa/pull/1616))
+- Accept raw identifiers as names of tracked functions and methods ([#1613](https://github.com/salsa-rs/salsa/pull/1613))
+- [**breaking**] preserve cycle assignments and remove obsolete discard events ([#1601](https://github.com/salsa-rs/salsa/pull/1601))
+- make Shuttle test failures reproducible on replay ([#1597](https://github.com/salsa-rs/salsa/pull/1597))
+- derive lock ownership from the transfer tree ([#1593](https://github.com/salsa-rs/salsa/pull/1593))
+- derive SalsaValue for tracked struct handles ([#1590](https://github.com/salsa-rs/salsa/pull/1590))
+- reject reentrant slot allocation on the same handle ([#1589](https://github.com/salsa-rs/salsa/pull/1589))
+- accept raw identifiers as field names of salsa structs ([#1588](https://github.com/salsa-rs/salsa/pull/1588))
+- keep memo slot lookup in the querying database ([#1587](https://github.com/salsa-rs/salsa/pull/1587))
+- [**breaking**] check custom interned IDs for SalsaValue ([#1584](https://github.com/salsa-rs/salsa/pull/1584))
+- cap interner shards so every index fits in u16 ([#1583](https://github.com/salsa-rs/salsa/pull/1583))
+- [**breaking**] require SalsaValue to be Sized ([#1582](https://github.com/salsa-rs/salsa/pull/1582))
+- derive database downcasters from the concrete database type ([#1570](https://github.com/salsa-rs/salsa/pull/1570))
+- share cached ingredient indices only across matching layouts ([#1571](https://github.com/salsa-rs/salsa/pull/1571))
+- keep StorageHandle invariant in the database type ([#1574](https://github.com/salsa-rs/salsa/pull/1574))
+- keep mutable database storage inside Salsa ([#1532](https://github.com/salsa-rs/salsa/pull/1532))
+- inspect tracked entries without blocking updates ([#1555](https://github.com/salsa-rs/salsa/pull/1555))
+- make IngredientCache invariant in the ingredient type ([#1549](https://github.com/salsa-rs/salsa/pull/1549))
+
+### Other
+
+- use monotone queries in cycle regression tests ([#1615](https://github.com/salsa-rs/salsa/pull/1615))
+- remove the redundant ingredient index from SyncTable ([#1607](https://github.com/salsa-rs/salsa/pull/1607))
+- make test logging opt-in ([#1606](https://github.com/salsa-rs/salsa/pull/1606))
+- reuse the refreshed memo header when collecting accumulated values ([#1604](https://github.com/salsa-rs/salsa/pull/1604))
+- use the accumulator ingredient index directly ([#1603](https://github.com/salsa-rs/salsa/pull/1603))
+- share memo cleanup for tracked and interned structs ([#1605](https://github.com/salsa-rs/salsa/pull/1605))
+- share tracked method and interned Debug expansions ([#1602](https://github.com/salsa-rs/salsa/pull/1602))
+- remove unused dummy memo implementations ([#1600](https://github.com/salsa-rs/salsa/pull/1600))
+- run cancellation and panic tests under Shuttle ([#1599](https://github.com/salsa-rs/salsa/pull/1599))
+- simplify query claims and cycle checks ([#1596](https://github.com/salsa-rs/salsa/pull/1596))
+- use `Cell` for interned slot IDs ([#1595](https://github.com/salsa-rs/salsa/pull/1595))
+- keep memo slot lookup in the table module ([#1594](https://github.com/salsa-rs/salsa/pull/1594))
+- use `SyncGuard` in `DependencyGraph::block_on` ([#1591](https://github.com/salsa-rs/salsa/pull/1591))
+- simplify jar registration and ingredient lookup ([#1586](https://github.com/salsa-rs/salsa/pull/1586))
+- narrow the public Salsa plumbing API ([#1581](https://github.com/salsa-rs/salsa/pull/1581))
+- bind query and allocation plumbing to one database handle ([#1572](https://github.com/salsa-rs/salsa/pull/1572))
+- avoid monomorphizing deleted memo storage for each query ([#1561](https://github.com/salsa-rs/salsa/pull/1561))
+- derive the current revision from the database during memo lookup ([#1554](https://github.com/salsa-rs/salsa/pull/1554))
+- replace function pointer transmutes in the slot vtable ([#1552](https://github.com/salsa-rs/salsa/pull/1552))
+- reuse entries when updating the interner LRU ([#1551](https://github.com/salsa-rs/salsa/pull/1551))
+- use Any for checked ingredient downcasts ([#1550](https://github.com/salsa-rs/salsa/pull/1550))
+- return the query value alongside the refreshed memo ([#1548](https://github.com/salsa-rs/salsa/pull/1548))
+- take ownership of memos on insertion ([#1547](https://github.com/salsa-rs/salsa/pull/1547))
+- speed up the query edge retention test under Miri ([#1544](https://github.com/salsa-rs/salsa/pull/1544))
+
 ## [0.29.0](https://github.com/salsa-rs/salsa/compare/salsa-v0.28.7...salsa-v0.29.0) - 2026-12-16
 
 ### Added
