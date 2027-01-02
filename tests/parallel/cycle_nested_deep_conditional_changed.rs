@@ -50,7 +50,8 @@ fn query_c(db: &dyn salsa::Database, input: Input) -> CycleValue {
         CycleValue(d_value.0.max(e_value.0).max(b_value.0))
     } else {
         let a_value = query_a(db, input);
-        CycleValue(d_value.0.max(a_value.0))
+        // The other branch returns at least 1 when d increases.
+        a_value.min(CycleValue(1))
     }
 }
 

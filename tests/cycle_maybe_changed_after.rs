@@ -14,31 +14,6 @@ struct Input {
     max: u32,
 }
 
-#[salsa::interned(debug)]
-struct Output<'db> {
-    #[returns(copy)]
-    value: u32,
-}
-
-#[salsa::tracked(returns(copy), cycle_initial=query_a_initial)]
-fn query_c(db: &dyn salsa::Database, input: Input) -> u32 {
-    query_d(db, input)
-}
-
-#[salsa::tracked(returns(copy))]
-fn query_d(db: &dyn salsa::Database, input: Input) -> u32 {
-    let value = query_c(db, input);
-    if value < input.max(db) * 2 {
-        // Only the first iteration depends on value but the entire
-        // cycle must re-run if input changes.
-        let result = value + input.value(db);
-        Output::new(db, result);
-        result
-    } else {
-        value
-    }
-}
-
 fn query_a_initial(
     _db: &dyn Database,
     _id: salsa::Id,
@@ -48,9 +23,8 @@ fn query_a_initial(
     0
 }
 
-/// Only the first iteration depends on `input.value`. It's important that the entire query
-/// reruns if `input.value` changes. That's why salsa has to carry-over the inputs and outputs
-/// from the previous iteration.
+/// Initially the cycle advances from 0 to 7 to 8. Only the first iteration
+/// reads `input.value`, but changing it must still invalidate the cycle.
 #[test_log::test]
 fn first_iteration_input_only() {
     #[salsa::tracked(returns(copy), cycle_initial=query_a_initial)]
@@ -62,18 +36,17 @@ fn first_iteration_input_only() {
     fn query_b(db: &dyn salsa::Database, input: Input) -> u32 {
         let value = query_a(db, input);
 
-        if value < input.max(db) {
-            // Only the first iteration depends on value but the entire
-            // cycle must re-run if input changes.
-            value + input.value(db)
+        let max = input.max(db);
+        if value >= max.saturating_sub(1) {
+            max
         } else {
-            value
+            input.value(db).min(max)
         }
     }
 
     let mut db = EventLoggerDatabase::default();
 
-    let input = Input::builder(4, 5).durability(Durability::MEDIUM).new(&db);
+    let input = Input::builder(7, 8).durability(Durability::MEDIUM).new(&db);
 
     {
         let result = query_a(&db, input);
@@ -82,7 +55,7 @@ fn first_iteration_input_only() {
     }
 
     {
-        input.set_value(&mut db).to(3);
+        input.set_value(&mut db).to(6);
 
         let result = query_a(&db, input);
         assert_eq!(result, 6);

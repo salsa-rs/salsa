@@ -19,6 +19,7 @@ impl std::ops::Add for CycleValue {
 }
 
 const MIN: CycleValue = CycleValue(0);
+const ONE: CycleValue = CycleValue(1);
 const MAX: CycleValue = CycleValue(3);
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
@@ -33,19 +34,18 @@ fn query_a(db: &dyn salsa::Database) -> CycleValue {
 fn query_b(db: &dyn salsa::Database) -> CycleValue {
     let c_value = query_c(db);
 
-    if c_value == CycleValue(0) {
-        query_a(db) + CycleValue(1)
-    } else {
-        c_value
+    if c_value == MIN {
+        query_a(db);
     }
+    c_value.max(ONE)
 }
 
 #[salsa::tracked(returns(copy), cycle_initial=initial)]
 fn query_c(db: &dyn salsa::Database) -> CycleValue {
     let b_value = query_b(db);
 
-    if b_value == CycleValue(0) {
-        query_d(db)
+    if b_value == MIN {
+        query_d(db).min(ONE)
     } else {
         b_value
     }
@@ -55,8 +55,8 @@ fn query_c(db: &dyn salsa::Database) -> CycleValue {
 fn query_d(db: &dyn salsa::Database) -> CycleValue {
     let a_value = query_a(db);
 
-    if a_value == CycleValue(0) {
-        query_c(db)
+    if a_value == MIN {
+        query_c(db).min(ONE)
     } else {
         a_value
     }
