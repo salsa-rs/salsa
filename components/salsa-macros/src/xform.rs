@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 
 use quote::ToTokens;
+use syn::ext::IdentExt;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::visit::Visit;
@@ -154,7 +155,7 @@ impl syn::visit_mut::VisitMut for ChangeSelfPath<'_> {
             match self.trait_ {
                 // If the next segment's ident is a trait member, replace `Self::` with
                 // `<ActualTy as Trait>::`
-                Some((trait_, member_idents)) if member_idents.contains(&second.ident) => {
+                Some((trait_, member_idents)) if member_idents.contains(&second.ident.unraw()) => {
                     let qself = syn::QSelf {
                         lt_token,
                         ty,

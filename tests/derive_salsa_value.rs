@@ -196,3 +196,11 @@ fn derives_salsa_value() {
     >();
     assert_salsa_value::<salsa::Id>();
 }
+
+#[test]
+fn derives_bounds_for_raw_type_parameters() {
+    #[derive(salsa::SalsaValue)]
+    struct Pair<T, r#U>(r#T, U);
+
+    assert_salsa_value::<Pair<u32, String>>();
+}
