@@ -6,15 +6,11 @@
 //! body no longer reads its inputs. Passing that result to recovery must record
 //! its dependencies, just as an ordinary query read would.
 //!
-//! Here, an iteration of `a` creates a literal from `Input::payload`. A later
-//! iteration returns `None`, but recovery retains the previous literal. Retroactive
-//! cycle-head discovery through `b` makes `a` a cycle head without carrying over
-//! the earlier payload dependency through ordinary dependency flattening.
-//!
-//! Changing `payload` must invalidate the retained result. On recomputation,
-//! `choose` still returns `1`, and the new revision's cycle starts from `None`, so
-//! `a` returns `None`. Without the fix, Salsa loses the payload dependency, and
-//! reading the old literal panics because it was not revalidated for the new revision.
+//! For a fixed input, the literal queries range over `None < Some(payload)`.
+//! When `a` is the head, recovery supplies the literal on its first iteration.
+//! Later, `b` retroactively makes `a` a cycle head without a direct read of
+//! its previous result. Recovery keeps the literal and must retain its inputs.
+//! When entered through `b` or `c`, `c` can supply the same literal instead.
 
 use salsa::Setter;
 
@@ -48,41 +44,43 @@ fn w(db: &dyn salsa::Database, input: Input) -> u32 {
     u(db, input).max(1)
 }
 
-#[salsa::tracked(cycle_initial = |_, _, _, _| ())]
-fn c(db: &dyn salsa::Database, input: Input) {
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None)]
+fn c(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
     if input.phase(db) == 3 {
         // b finishes before c discovers its dependency on the outer a.
         b(db, input);
-        a(db, input);
-    }
-}
-
-#[salsa::tracked(cycle_initial = |_, _, _, _| ())]
-fn b(db: &dyn salsa::Database, input: Input) {
-    c(db, input);
-}
-
-#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None, cycle_fn = recover)]
-fn a(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
-    if choose(db, input) == 0 {
-        a(db, input);
-        Some(Literal::new(db, input.payload(db)))
+        a(db, input).or_else(|| payload(db, input))
     } else {
-        // w's old dependencies validate c, but its fresh execution omits c.
-        // b then adds a as a cycle head without carrying a's previous inputs.
-        w(db, input);
-        b(db, input);
         None
     }
 }
 
-#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 99)]
-fn choose(db: &dyn salsa::Database, input: Input) -> u32 {
-    if choose(db, input) == 99 {
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None)]
+fn b(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
+    c(db, input)
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| None, cycle_fn = recover)]
+fn a(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
+    // choose advances from 0 to 1 to 2. Start at the bottom, then forward b.
+    if choose(db, input) < 2 {
         a(db, input);
-        0
+        None
     } else {
+        // w's old dependencies validate c, but its fresh execution omits c.
+        // b then adds a as a cycle head without carrying a's previous inputs.
+        w(db, input);
+        b(db, input)
+    }
+}
+
+#[salsa::tracked(returns(copy), cycle_initial = |_, _, _, _| 0)]
+fn choose(db: &dyn salsa::Database, input: Input) -> u32 {
+    if choose(db, input) == 0 {
+        a(db, input);
         1
+    } else {
+        2
     }
 }
 
@@ -98,7 +96,11 @@ fn recover<'db>(
     {
         read_previous_literal(db, input, *previous);
     }
-    current.or(*previous)
+    current.or(*previous).or_else(|| payload(db, input))
+}
+
+fn payload(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {
+    (input.phase(db) == 3).then(|| Literal::new(db, input.payload(db)))
 }
 
 #[salsa::tracked(returns(copy))]
@@ -130,10 +132,25 @@ fn check_recovery_retains_inputs(read_previous_in_recovery: bool) {
     // Warm from u, then enter the old cycle from w through a.
     u(&db, input);
     input.set_phase(&mut db).to(3);
-    assert!(a(&db, input).is_some());
+    assert_eq!(a(&db, input).unwrap().value(&db), 666);
 
     // Recovery retained the old literal; its dependency must be revalidated.
     input.set_payload(&mut db).to(444);
     let result = a(&db, input).map(|literal| literal.value(&db));
-    assert_eq!(result, None);
+    assert_eq!(result, Some(444));
+}
+
+#[test]
+fn recovery_agrees_with_other_cycle_entries() {
+    let db = salsa::DatabaseImpl::default();
+    let from_a = Input::new(&db, 3, 444, false);
+    assert_eq!(a(&db, from_a).unwrap().value(&db), 444);
+
+    let from_choose = Input::new(&db, 3, 444, false);
+    choose(&db, from_choose);
+    assert_eq!(a(&db, from_choose).unwrap().value(&db), 444);
+
+    let from_b = Input::new(&db, 3, 444, false);
+    b(&db, from_b);
+    assert_eq!(a(&db, from_b).unwrap().value(&db), 444);
 }

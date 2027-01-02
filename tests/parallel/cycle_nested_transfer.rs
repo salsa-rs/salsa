@@ -7,7 +7,12 @@ use crate::{Knobs, KnobsDatabase};
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]
 fn d(db: &dyn KnobsDatabase) -> u32 {
-    if d(db) == 0 { q(db) } else { a(db) }
+    if d(db) == 0 {
+        q(db)
+    } else {
+        a(db);
+        1
+    }
 }
 
 #[salsa::tracked(returns(copy), cycle_initial = |_, _, _| 0)]

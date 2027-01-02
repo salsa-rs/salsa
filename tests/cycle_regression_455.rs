@@ -12,6 +12,7 @@ fn memoized_a<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
     MyTracked::new(db, 0);
     memoized_b(db, tracked)
 }
+
 fn cycle_initial(
     _db: &dyn Database,
     _id: salsa::Id,
@@ -21,11 +22,15 @@ fn cycle_initial(
     0
 }
 
-#[salsa::tracked(returns(copy))]
+// The original bug assigned the tracked output created by a to b during recovery.
+// Keep recovery enabled on b as well as the entry query a.
+#[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
 fn memoized_b<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
     let incr = tracked.field(db);
     let a = memoized_a(db, tracked);
-    if a > 8 { a } else { a + incr }
+    // With steps 2 and 3 the first multiples above 8 are 10 and 9.
+    let limit = 9_u32.next_multiple_of(incr);
+    a.saturating_add(incr).min(limit)
 }
 
 #[salsa::input]
