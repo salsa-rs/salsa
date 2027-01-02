@@ -116,7 +116,7 @@ impl Clone for CycleHead {
         Self {
             database_key_index: self.database_key_index,
             iteration: self.iteration.load().into(),
-            removed: self.removed.load(Ordering::Relaxed).into(),
+            removed: self.removed.load(Ordering::Acquire).into(),
         }
     }
 }
@@ -185,7 +185,7 @@ pub(crate) struct AtomicIterationStamp(AtomicU16);
 
 impl AtomicIterationStamp {
     pub(crate) fn load(&self) -> IterationStamp {
-        IterationStamp(self.0.load(Ordering::Relaxed))
+        IterationStamp(self.0.load(Ordering::Acquire))
     }
 
     pub(crate) fn load_mut(&mut self) -> IterationStamp {
@@ -245,7 +245,7 @@ impl CycleHeads {
 
     pub(crate) fn contains(&self, key: &DatabaseKeyIndex) -> bool {
         self.slot(*key)
-            .is_ok_and(|i| !self.0[i].removed.load(Ordering::Relaxed))
+            .is_ok_and(|i| !self.0[i].removed.load(Ordering::Acquire))
     }
 
     /// Pairs each live head in `self` with the live head of the same key in `other`, if any.
@@ -263,7 +263,7 @@ impl CycleHeads {
                         right = rest;
                         return (
                             left,
-                            (!head.removed.load(Ordering::Relaxed)).then_some(head),
+                            (!head.removed.load(Ordering::Acquire)).then_some(head),
                         );
                     }
                     std::cmp::Ordering::Greater => break,
@@ -432,7 +432,7 @@ impl serde::Serialize for CycleHeads {
 
         let mut seq = serializer.serialize_seq(None)?;
         for e in self {
-            if e.removed.load(Ordering::Relaxed) {
+            if e.removed.load(Ordering::Acquire) {
                 continue;
             }
 
@@ -474,7 +474,7 @@ impl<'a> Iterator for CycleHeadsIterator<'a> {
         loop {
             let next = self.inner.next()?;
 
-            if next.removed.load(Ordering::Relaxed) {
+            if next.removed.load(Ordering::Acquire) {
                 continue;
             }
 
