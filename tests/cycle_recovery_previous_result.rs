@@ -86,7 +86,7 @@ fn choose(db: &dyn salsa::Database, input: Input) -> u32 {
 
 fn recover<'db>(
     db: &'db dyn salsa::Database,
-    _cycle: &salsa::Cycle,
+    cycle: &salsa::Cycle,
     previous: &Option<Literal<'db>>,
     current: Option<Literal<'db>>,
     input: Input,
@@ -96,7 +96,12 @@ fn recover<'db>(
     {
         read_previous_literal(db, input, *previous);
     }
-    current.or(*previous).or_else(|| payload(db, input))
+    current.or(*previous).or_else(|| {
+        // Recreating the literal in a later iteration would hide a missing previous result.
+        let literal = payload(db, input)?;
+        assert_eq!(cycle.iteration(), 0);
+        Some(literal)
+    })
 }
 
 fn payload(db: &dyn salsa::Database, input: Input) -> Option<Literal<'_>> {

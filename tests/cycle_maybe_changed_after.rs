@@ -23,8 +23,8 @@ fn query_a_initial(
     0
 }
 
-/// With the initial input the first iteration reaches the upper bound.
-/// Later iterations skip `input.value`, but changing it must still invalidate the cycle.
+/// Initially the cycle advances from 0 to 7 to 8. Only the first iteration
+/// reads `input.value`, but changing it must still invalidate the cycle.
 #[test_log::test]
 fn first_iteration_input_only() {
     #[salsa::tracked(returns(copy), cycle_initial=query_a_initial)]
@@ -37,16 +37,16 @@ fn first_iteration_input_only() {
         let value = query_a(db, input);
 
         let max = input.max(db);
-        if value >= max {
-            value
+        if value >= max.saturating_sub(1) {
+            max
         } else {
-            value.max(input.value(db).min(max))
+            input.value(db).min(max)
         }
     }
 
     let mut db = EventLoggerDatabase::default();
 
-    let input = Input::builder(8, 8).durability(Durability::MEDIUM).new(&db);
+    let input = Input::builder(7, 8).durability(Durability::MEDIUM).new(&db);
 
     {
         let result = query_a(&db, input);

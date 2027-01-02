@@ -16,7 +16,10 @@ fn fallback_value(db: &dyn ValueDatabase) -> u32 {
 
 #[salsa::tracked(returns(copy), cycle_fn=cycle_fn, cycle_initial=cycle_initial)]
 fn query(db: &dyn ValueDatabase) -> u32 {
-    let last = query(db);
+    advance(query(db))
+}
+
+fn advance(last: u32) -> u32 {
     if last < 5 { last + 1 } else { last }
 }
 
@@ -31,9 +34,10 @@ fn cycle_initial(
 fn cycle_fn(
     db: &dyn ValueDatabase,
     _cycle: &salsa::Cycle,
-    _last_provisional_value: &u32,
+    last_provisional_value: &u32,
     value: u32,
 ) -> u32 {
+    assert_eq!(value, advance(*last_provisional_value));
     value.max(fallback_value(db))
 }
 

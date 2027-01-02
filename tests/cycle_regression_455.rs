@@ -26,6 +26,12 @@ fn cycle_initial(
 // Keep recovery enabled on b as well as the entry query a.
 #[salsa::tracked(returns(copy), cycle_initial=cycle_initial)]
 fn memoized_b<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
+    increment(db, tracked)
+}
+
+// An ordinary participant must also recompute when a advances to the next iteration.
+#[salsa::tracked(returns(copy))]
+fn increment<'db>(db: &'db dyn Database, tracked: MyTracked<'db>) -> u32 {
     let incr = tracked.field(db);
     let a = memoized_a(db, tracked);
     // With steps 2 and 3 the first multiples above 8 are 10 and 9.
