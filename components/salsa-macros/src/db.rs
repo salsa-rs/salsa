@@ -59,7 +59,7 @@ impl DbMacro {
         let storage = "storage";
         for field in input.fields.iter() {
             if let Some(i) = &field.ident {
-                if i == storage {
+                if i.unraw() == storage {
                     return Ok(i.clone());
                 }
             } else {

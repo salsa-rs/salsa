@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 use proc_macro2::TokenStream;
 use quote::ToTokens;
+use syn::ext::IdentExt;
 use syn::parse::Nothing;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
@@ -61,9 +62,9 @@ impl Macro {
         let member_idents: HashSet<_> = member_items
             .iter()
             .filter_map(|item| match item {
-                syn::ImplItem::Const(it) => Some(it.ident.clone()),
-                syn::ImplItem::Fn(it) => Some(it.sig.ident.clone()),
-                syn::ImplItem::Type(it) => Some(it.ident.clone()),
+                syn::ImplItem::Const(it) => Some(it.ident.unraw()),
+                syn::ImplItem::Fn(it) => Some(it.sig.ident.unraw()),
+                syn::ImplItem::Type(it) => Some(it.ident.unraw()),
                 syn::ImplItem::Macro(_) => None,
                 syn::ImplItem::Verbatim(_) => None,
                 _ => None,

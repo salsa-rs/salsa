@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use proc_macro2::{Span, TokenStream};
-use syn::{Attribute, parse::Parse, spanned::Spanned, visit::Visit};
+use syn::{Attribute, ext::IdentExt, parse::Parse, spanned::Spanned, visit::Visit};
 
 use crate::kw;
 use crate::xform::{ChangeLt, ChangeSelfPath};
@@ -156,7 +156,7 @@ fn add_field_bounds(
 ) -> syn::Generics {
     let type_params = generics
         .type_params()
-        .map(|parameter| parameter.ident.clone())
+        .map(|parameter| parameter.ident.unraw())
         .collect::<HashSet<_>>();
 
     for CheckedField { ty, proof } in checked_fields {
@@ -192,7 +192,7 @@ fn type_uses_type_param(ty: &syn::Type, type_params: &HashSet<syn::Ident>) -> bo
             if path.qself.is_none()
                 && let Some(segment) = path.path.segments.first()
             {
-                self.result |= self.type_params.contains(&segment.ident);
+                self.result |= self.type_params.contains(&segment.ident.unraw());
             }
 
             if !self.result {

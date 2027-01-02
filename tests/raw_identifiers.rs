@@ -45,3 +45,40 @@ fn raw_field_does_not_shadow_generated_cache() {
     let db = salsa::DatabaseImpl::new();
     assert_eq!(*Input::new(&db, 7).r#CACHE_(&db), 7);
 }
+
+#[test]
+fn raw_storage_field() {
+    #[salsa::db]
+    #[derive(Default)]
+    struct Db {
+        r#storage: salsa::Storage<Self>,
+    }
+
+    #[salsa::db]
+    impl salsa::Database for Db {}
+
+    let db = Db::default();
+    assert_eq!(*MyInput::new(&db, 7).r#type(&db), 7);
+}
+
+#[test]
+fn raw_associated_type_in_tracked_method() {
+    trait Read {
+        type Output;
+
+        fn read(self, db: &dyn salsa::Database) -> Self::Output;
+    }
+
+    #[salsa::tracked]
+    impl Read for MyInput {
+        type Output = u32;
+
+        #[salsa::tracked(returns(copy))]
+        fn read(self, db: &dyn salsa::Database) -> Self::r#Output {
+            *self.r#type(db)
+        }
+    }
+
+    let db = salsa::DatabaseImpl::new();
+    assert_eq!(MyInput::new(&db, 7).read(&db), 7);
+}
