@@ -7,7 +7,7 @@ use syn::parse::Nothing;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 
-use crate::hygiene::Hygiene;
+use crate::hygiene::{Hygiene, lifetime_name};
 use crate::tracked_fn::FnArgs;
 use crate::xform::{ChangeLt, ChangeSelfPath};
 
@@ -618,6 +618,6 @@ struct UsedLifetimes(HashSet<String>);
 
 impl<'ast> syn::visit::Visit<'ast> for UsedLifetimes {
     fn visit_lifetime(&mut self, i: &'ast syn::Lifetime) {
-        self.0.insert(i.ident.to_string());
+        self.0.insert(lifetime_name(i));
     }
 }

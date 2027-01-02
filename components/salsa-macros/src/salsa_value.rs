@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use proc_macro2::{Span, TokenStream};
 use syn::{Attribute, ext::IdentExt, parse::Parse, spanned::Spanned, visit::Visit};
 
+use crate::hygiene::lifetime_name;
 use crate::kw;
 use crate::xform::{ChangeLt, ChangeSelfPath};
 
@@ -419,6 +420,6 @@ fn is_db_reference(ty: &syn::Type, db_lt: &syn::Lifetime) -> bool {
             if reference
                 .lifetime
                 .as_ref()
-                .is_some_and(|lifetime| lifetime.ident == db_lt.ident)
+                .is_some_and(|lifetime| lifetime_name(lifetime) == lifetime_name(db_lt))
     )
 }

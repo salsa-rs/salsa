@@ -3,3 +3,9 @@ error: a reference tied to the database lifetime does not implement `SalsaValue`
   |
 3 |     value: &'db str,
   |            ^^^^^^^^
+
+error: a reference tied to the database lifetime does not implement `SalsaValue`; store owned data or a Salsa struct instead
+ --> tests/compile-fail/derive_salsa_value_ref.rs:4:10
+  |
+4 |     raw: &'r#db str,
+  |          ^^^^^^^^^^

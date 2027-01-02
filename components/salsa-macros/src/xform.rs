@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use quote::ToTokens;
@@ -7,6 +8,8 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 
+use crate::hygiene::lifetime_name;
+
 /// Rewrites elided lifetimes (`'_`) to a concrete `'db` lifetime.
 ///
 /// Higher-ranked lifetimes introduced by `for<..>` binders on function pointers
@@ -14,7 +17,7 @@ use syn::visit_mut::VisitMut;
 /// binder is either bound by it or higher-ranked, and so is never the database
 /// lifetime.
 pub(crate) struct ChangeLt {
-    from: syn::Ident,
+    from: Cow<'static, str>,
     to: syn::Lifetime,
     skip_higher_ranked: bool,
 }
@@ -22,7 +25,7 @@ pub(crate) struct ChangeLt {
 impl ChangeLt {
     pub fn elided_to(db_lt: &syn::Lifetime) -> Self {
         ChangeLt {
-            from: syn::Ident::new("_", db_lt.span()),
+            from: Cow::Borrowed("_"),
             to: db_lt.clone(),
             skip_higher_ranked: true,
         }
@@ -30,7 +33,7 @@ impl ChangeLt {
 
     pub fn named_to(from: &syn::Lifetime, to: &syn::Lifetime) -> Self {
         ChangeLt {
-            from: from.ident.clone(),
+            from: Cow::Owned(lifetime_name(from)),
             to: to.clone(),
             skip_higher_ranked: false,
         }
@@ -45,7 +48,7 @@ impl ChangeLt {
 
 impl syn::visit_mut::VisitMut for ChangeLt {
     fn visit_lifetime_mut(&mut self, i: &mut syn::Lifetime) {
-        if i.ident == self.from {
+        if lifetime_name(i) == self.from {
             *i = self.to.clone();
         }
     }
@@ -75,7 +78,7 @@ pub(crate) fn uses_elided_lifetime(ty: &syn::Type) -> bool {
 /// Returns `true` if `ty` mentions `lifetime` outside a higher-ranked
 /// `for<..>` binder.
 pub(crate) fn uses_lifetime(ty: &syn::Type, lifetime: &syn::Lifetime) -> bool {
-    finds_lifetime(ty, &lifetime.ident.to_string())
+    finds_lifetime(ty, &lifetime_name(lifetime))
 }
 
 fn finds_lifetime(ty: &syn::Type, lifetime: &str) -> bool {
@@ -94,7 +97,7 @@ struct LifetimeFinder<'a> {
 
 impl<'ast> syn::visit::Visit<'ast> for LifetimeFinder<'_> {
     fn visit_lifetime(&mut self, i: &'ast syn::Lifetime) {
-        if i.ident == self.lifetime {
+        if lifetime_name(i) == self.lifetime {
             self.found = true;
         }
     }
